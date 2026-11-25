@@ -480,8 +480,9 @@ function renderOrdersLogModalCards() {
 
     const orders = Array.isArray(orderHistory) ? orderHistory : [];
     
-    // Filter matching top date selection
+    // Filter matching top date selection (exclude voided tombstones)
     let filtered = orders.filter(o => {
+        if (_isOrderVoidRecord(o)) return false;
         const fDate = getOrderFilterDate(o);
         if (currentDashboardRange === 'today') return fDate === todayISO;
         if (currentDashboardRange === 'yesterday') return fDate === yesterdayISO;
@@ -769,6 +770,81 @@ function getExpenseFilterDate(e) {
 }
 window.getExpenseFilterDate = getExpenseFilterDate;
 
+let _dailySummaryCacheMem = null;
+
+function _getActiveSummaryStoreCode() {
+    if (typeof getActiveStoreIdentifier === 'function') {
+        const sc = getActiveStoreIdentifier();
+        if (sc) return String(sc).trim().toUpperCase();
+    }
+    if (typeof localStorage !== 'undefined') {
+        const ls = localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_shop_code') || '';
+        if (ls) return String(ls).trim().toUpperCase();
+    }
+    return String((typeof shopProfile !== 'undefined' && (shopProfile?.storeCode || shopProfile?.id)) || '').trim().toUpperCase();
+}
+
+function _isOrderVoidRecord(o) {
+    return Boolean(o && (
+        String(o.status || '').toUpperCase() === 'VOID' ||
+        o.isVoided === true ||
+        o.voided === true ||
+        (o.void_audit && typeof o.void_audit === 'object') ||
+        (typeof isOrderVoided === 'function' && isOrderVoided(o))
+    ));
+}
+
+function syncDailyReportSummaryCache() {
+    const storeCode = _getActiveSummaryStoreCode();
+    const byDate = {};
+    const list = (typeof orderHistory !== 'undefined' && Array.isArray(orderHistory))
+        ? orderHistory
+        : (typeof window !== 'undefined' && Array.isArray(window.orderHistory) ? window.orderHistory : []);
+    for (let i = 0; i < list.length; i++) {
+        const o = list[i];
+        if (!o || _isOrderVoidRecord(o)) continue;
+        const dKey = typeof getOrderFilterDate === 'function'
+            ? getOrderFilterDate(o)
+            : (o.filterDate || (typeof getLocalISODate === 'function' ? getLocalISODate() : ''));
+        if (!dKey) continue;
+        if (!byDate[dKey]) {
+            byDate[dKey] = { totalSales: 0, orderCount: 0, byPayment: {} };
+        }
+        const amt = Number(o.amount) || 0;
+        const mode = String(o.paymentMode || 'Cash');
+        byDate[dKey].totalSales += amt;
+        byDate[dKey].orderCount += 1;
+        byDate[dKey].byPayment[mode] = (byDate[dKey].byPayment[mode] || 0) + amt;
+    }
+    const snapshot = { version: 1, storeCode, updatedAt: Date.now(), byDate };
+    _dailySummaryCacheMem = snapshot;
+    try {
+        if (typeof localStorage !== 'undefined') {
+            localStorage.setItem('billnaw_daily_summary_v1', JSON.stringify(snapshot));
+        }
+    } catch (_) {}
+    return snapshot;
+}
+window.syncDailyReportSummaryCache = syncDailyReportSummaryCache;
+window.resetDailyReportSummaryCache = () => { _dailySummaryCacheMem = null; };
+
+function getFastDailySummary(dateISO) {
+    const target = dateISO || (typeof getLocalISODate === 'function' ? getLocalISODate() : '');
+    const activeStore = _getActiveSummaryStoreCode();
+    let snap = _dailySummaryCacheMem;
+    if (!snap && typeof localStorage !== 'undefined') {
+        try {
+            const raw = localStorage.getItem('billnaw_daily_summary_v1');
+            if (raw) snap = JSON.parse(raw);
+        } catch (_) {}
+    }
+    if (!snap || !snap.byDate || String(snap.storeCode || '') !== String(activeStore || '')) {
+        snap = syncDailyReportSummaryCache();
+    }
+    return (snap && snap.byDate && snap.byDate[target]) || { totalSales: 0, orderCount: 0, byPayment: {} };
+}
+window.getFastDailySummary = getFastDailySummary;
+
 async function renderDashboardAnalytics() {
     const todayISO = getLocalISODate();
     const d = new Date();
@@ -817,6 +893,7 @@ async function renderDashboardAnalytics() {
     });
 
     // 2. Compute Aggregates
+    if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
     const totalSales = filteredOrders.reduce((sum, o) => sum + (Number(o.amount) || 0), 0);
     const totalExpenses = filteredExpenses.reduce((sum, e) => sum + (Number(e.cost) || 0), 0);
     const netProfit = totalSales - totalExpenses;
@@ -1712,15 +1789,25 @@ function renderEditOrderItems() {
     container.innerHTML = html;
 }
 
-function openEditOrderModal(id) {
+function _hasSupervisorAccess() {
+    if (typeof canAccessStoreData === 'function' && !canAccessStoreData()) return false;
+    const isLocked = Boolean(
+        (typeof window !== 'undefined' && window.isTerminalLocked) ||
+        (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true')
+    );
+    if (isLocked) return false;
     const activeStaff = (typeof window !== 'undefined' && window.currentStaff) ? window.currentStaff : (typeof currentStaff !== 'undefined' ? currentStaff : null);
     const normRole = activeStaff && activeStaff.role ? (typeof normalizeRole === 'function' ? normalizeRole(activeStaff.role) : activeStaff.role) : null;
-    const isSupervisor = (normRole === 'Admin' || normRole === 'Manager' || !normRole);
-    if (!isSupervisor) {
+    return normRole === 'Admin' || normRole === 'Manager';
+}
+
+function openEditOrderModal(id) {
+    if (!_hasSupervisorAccess()) {
         if (typeof showToast === 'function') showToast("Editing settled bills is locked to Admin only.", "error");
         return;
     }
-    const order = orderHistory.find(o => o.id === id); if(!order) return;
+    const order = orderHistory.find(o => o.id === id);
+    if (!order || _isOrderVoidRecord(order)) return;
     document.getElementById('editOrderId').value = id; 
     document.getElementById('editBillNoDisplay').innerText = order.billNo || 'N/A';
     document.getElementById('editOrderType').value = order.orderType || (order.table === 'Takeaway' ? 'Takeaway' : 'Dine-In'); 
@@ -1758,9 +1845,13 @@ function openEditOrderModal(id) {
 window.openEditOrderModal = openEditOrderModal;
 
 function saveEditedOrder() {
-    const id = parseInt(document.getElementById('editOrderId').value); 
-    const order = orderHistory.find(o => o.id === id);
-    if(order) {
+    if (!_hasSupervisorAccess()) {
+        if (typeof showToast === 'function') showToast("Permission denied: Manager or Admin role required to edit bills.", "error");
+        return;
+    }
+    const idRaw = document.getElementById('editOrderId').value;
+    const order = orderHistory.find(o => String(o.id) === String(idRaw));
+    if (order && !_isOrderVoidRecord(order)) {
         order.orderType = document.getElementById('editOrderType').value; 
         order.paymentMode = document.getElementById('editSelectedPaymentMode').value;
         order.customer = document.getElementById('editCustomerName').value.trim(); 
@@ -1789,8 +1880,14 @@ function saveEditedOrder() {
                 order.amount = Math.max(0, normalizedItems.reduce((sum, i) => sum + (i.price * i.qty), 0));
             }
         }
+        const editorStaff = (typeof window !== 'undefined' && window.currentStaff) ? window.currentStaff : (typeof currentStaff !== 'undefined' ? currentStaff : null);
+        order.editVersion = (Number(order.editVersion) || 0) + 1;
+        order.editedBy = (editorStaff && editorStaff.name) || 'Admin';
+        order.editedByStaffId = (editorStaff && editorStaff.id !== undefined) ? String(editorStaff.id) : '';
+        order.editedByRole = (editorStaff && editorStaff.role) || 'Admin';
         order.updatedAt = Date.now();
         order.editedAt = Date.now();
+        if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
         persistHistoryFirebase(order); 
         renderDashboardAnalytics(); 
         showToast("Bill updated."); 
@@ -1884,46 +1981,93 @@ function closeTransactionActionSheet() {
 }
 window.closeTransactionActionSheet = closeTransactionActionSheet;
 
-function voidTransaction(orderId, bypassRoleCheck = false) {
-    const order = orderHistory.find(o => String(o.id) === String(orderId));
-    if (!order) return;
+const _authorizedVoidOrderApprovers = new Map();
 
-    if (!bypassRoleCheck && typeof currentStaff !== 'undefined' && currentStaff && currentStaff.role !== 'Admin' && currentStaff.role !== 'Manager') {
+async function voidTransaction(orderId) {
+    if (typeof canAccessStoreData === 'function' && !canAccessStoreData()) {
+        if (typeof showToast === 'function') showToast("Access restricted: device session inactive.", "error");
+        return;
+    }
+    const isLocked = Boolean(
+        (typeof window !== 'undefined' && window.isTerminalLocked) ||
+        (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true')
+    );
+    if (isLocked) {
+        if (typeof showToast === 'function') showToast("Terminal is locked. Unlock to void bills.", "error");
+        return;
+    }
+    const order = orderHistory.find(o => String(o.id) === String(orderId));
+    if (!order || _isOrderVoidRecord(order)) return;
+
+    const approvedSupervisor = _authorizedVoidOrderApprovers.get(String(orderId)) || null;
+    if (approvedSupervisor) _authorizedVoidOrderApprovers.delete(String(orderId));
+
+    if (!approvedSupervisor && !_hasSupervisorAccess()) {
         if (typeof requestManagerOverride === 'function') {
             requestManagerOverride({
                 title: "Manager Authorization Required",
                 actionDescription: `Enter Manager or Admin PIN to void Bill #${order.billNo || order.id}:`,
-                onSuccess: () => {
-                    voidTransaction(orderId, true);
+                onSuccess: (authorizingManager) => {
+                    _authorizedVoidOrderApprovers.set(String(orderId), authorizingManager || { name: 'Manager Override', role: 'Manager' });
+                    voidTransaction(orderId);
                 }
             });
             return;
         }
+        if (typeof showToast === 'function') showToast("Permission denied: Manager or Admin authorization required to void bills.", "error");
+        return;
     }
 
     const confirmVoid = confirm(`⚠️ Are you sure you want to cancel / void Bill #${order.billNo || order.id} (₹ ${order.amount})?\n\nThis will remove it from sales records and recalculate revenue.`);
     if (!confirmVoid) return;
 
-    // Soft-void in orderHistory so cloud/mesh sync propagates status: 'VOID' instead of resurrecting deleted IDs
+    const prevSnapshot = {
+        status: order.status,
+        voided_by: order.voided_by,
+        voided_at: order.voided_at,
+        void_reason: order.void_reason,
+        void_audit: order.void_audit,
+        updatedAt: order.updatedAt
+    };
+
+    // Keep soft-VOID tombstone in orderHistory so cloud/mesh sync propagates status: 'VOID' instead of resurrecting deleted bills
     const voidedAtIso = new Date().toISOString();
-    const voidedByName = (typeof currentStaff !== 'undefined' && currentStaff?.name) || 'Admin';
+    const fallbackStaff = (typeof window !== 'undefined' && window.currentStaff) ? window.currentStaff : (typeof currentStaff !== 'undefined' ? currentStaff : null);
+    const actingStaff = approvedSupervisor || fallbackStaff;
+    const voidedByName = (actingStaff && actingStaff.name) || 'Admin';
+    const voidedByStaffId = (actingStaff && actingStaff.id !== undefined) ? String(actingStaff.id) : voidedByName;
     order.status = 'VOID';
-    order.isVoided = true;
-    order.voided = true;
     order.voided_by = voidedByName;
     order.voided_at = voidedAtIso;
     order.void_reason = 'Cancelled by Manager/Admin';
     order.void_audit = {
+        void_reason: 'Cancelled by Manager/Admin',
+        voided_by_staff_id: voidedByStaffId,
         voided_by: voidedByName,
-        voided_at: voidedAtIso,
-        reason: 'Cancelled by Manager/Admin'
+        voided_at: voidedAtIso
     };
     order.updatedAt = Date.now();
-    orderHistory = orderHistory.filter(o => String(o.id) !== String(orderId));
     if (typeof window !== 'undefined') window.orderHistory = orderHistory;
     saveToLocal();
+    if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
+    let syncResult = true;
     if (typeof persistHistoryFirebase === 'function') {
-        try { persistHistoryFirebase(order); } catch (e) {}
+        try { syncResult = await persistHistoryFirebase(order); } catch (e) {}
+    }
+    if (syncResult === false && typeof window !== 'undefined' && Number(window._lastBackendSyncStatus) === 403) {
+        order.status = prevSnapshot.status;
+        if (prevSnapshot.voided_by === undefined) delete order.voided_by; else order.voided_by = prevSnapshot.voided_by;
+        if (prevSnapshot.voided_at === undefined) delete order.voided_at; else order.voided_at = prevSnapshot.voided_at;
+        if (prevSnapshot.void_reason === undefined) delete order.void_reason; else order.void_reason = prevSnapshot.void_reason;
+        if (prevSnapshot.void_audit === undefined) delete order.void_audit; else order.void_audit = prevSnapshot.void_audit;
+        if (prevSnapshot.updatedAt === undefined) delete order.updatedAt; else order.updatedAt = prevSnapshot.updatedAt;
+        saveToLocal();
+        if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
+        closeTransactionActionSheet();
+        if (typeof showToast === 'function') showToast("Void rejected by server (403): Manager or Admin session required to void settled bills.", "error");
+        renderDashboardAnalytics();
+        if (typeof updateAllUI === 'function') updateAllUI();
+        return;
     }
     if (typeof persistAllToFirestore === 'function') persistAllToFirestore();
 

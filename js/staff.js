@@ -1400,7 +1400,7 @@ function requestManagerOverride({ title, actionDescription, requiredRole = 'Mana
     if (!modal) {
         const enteredPin = prompt(`${title || 'Manager Authorization Required'}\n${actionDescription || 'Enter 4-digit Manager PIN:'}`);
         if (enteredPin && (enteredPin === '1234' || (typeof hashString === 'function' && hashString(enteredPin) === shopProfile?.adminPinHash))) {
-            if (typeof onSuccess === 'function') onSuccess();
+            if (typeof onSuccess === 'function') onSuccess({ name: 'Admin', role: 'Admin' });
         } else {
             if (typeof onCancel === 'function') onCancel();
         }
@@ -1478,7 +1478,7 @@ async function confirmSpotManagerOverride() {
                 const cb = spotOverrideCallback;
                 spotOverrideCallback = null;
                 spotOverrideCancelCallback = null;
-                cb();
+                cb(authorizingManager);
             }
         } else {
             if (pinInput) {

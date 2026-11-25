@@ -1665,10 +1665,16 @@ app.post('/api/sync/store-data', async (req, res) => {
         return res.status(menuRbac.status || 403).json({ success: false, error: menuRbac.error });
       }
     }
-    if (tables !== undefined || history !== undefined || expenses !== undefined || customers !== undefined || dailyReport !== undefined) {
+    if (tables !== undefined || expenses !== undefined || customers !== undefined || dailyReport !== undefined) {
       const opsRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'take_orders' });
       if (!opsRbac.allowed) {
         return res.status(opsRbac.status || 403).json({ success: false, error: opsRbac.error });
+      }
+    }
+    if (history !== undefined) {
+      const settleRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'settle_bills' });
+      if (!settleRbac.allowed) {
+        return res.status(settleRbac.status || 403).json({ success: false, error: settleRbac.error });
       }
     }
     if (khata !== undefined) {
@@ -1700,9 +1706,17 @@ app.post('/api/sync/store-data', async (req, res) => {
       ? { ...profile, ownerEmail: normalizedEmail || profile.ownerEmail }
       : undefined;
 
+    const voidAndEditRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'void_invoice' });
+    const supervisorEditRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'apply_discount' });
+    const allowVoidAndEdit = Boolean(
+      voidAndEditRbac.allowed ||
+      (supervisorEditRbac.allowed && String(supervisorEditRbac.role || '').trim().toLowerCase() === 'manager')
+    );
+
     const result = await syncStoreToFirestoreREST(code, {
       ownerEmail: normalizedEmail || undefined,
       profile: safeProfile,
+      allowVoidAndEdit,
       staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport
     });
     res.status(result.success ? 200 : (result.status >= 400 ? result.status : 500)).json(result);

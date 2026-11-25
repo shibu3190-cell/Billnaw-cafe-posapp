@@ -23,10 +23,8 @@ function showCloudSyncOverlay(message = 'Syncing Shop Profile, Menu & Active Tab
         overlay.id = 'cloudSyncOverlay';
         overlay.style.cssText = 'position:fixed;inset:0;z-index:1000040;background:linear-gradient(135deg,#0F3D33 0%,#0B2E26 100%);display:flex;flex-direction:column;align-items:center;justify-content:center;color:#FFFFFF;font-family:inherit;padding:24px;box-sizing:border-box;text-align:center;';
         overlay.innerHTML = `
-            <div style="width:72px;height:72px;border-radius:20px;background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.15);display:flex;align-items:center;justify-content:center;margin-bottom:20px;box-shadow:0 12px 30px rgba(0,0,0,0.3);">
-                <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#34D399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>
-                </svg>
+            <div style="width:72px;height:72px;border-radius:20px;overflow:hidden;background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.15);display:flex;align-items:center;justify-content:center;margin-bottom:20px;box-shadow:0 12px 30px rgba(0,0,0,0.3);">
+                <img src="icon-192.png" alt="Billnaw POS" style="width:100%;height:100%;object-fit:cover;border-radius:inherit;display:block;">
             </div>
             <h2 style="font-size:22px;font-weight:800;margin:0 0 8px 0;letter-spacing:0.2px;">${_csEsc(activeShopName)} Cloud Sync</h2>
             <p id="cloudSyncStatus" style="font-size:14px;color:rgba(255,255,255,0.78);margin:0 0 24px 0;max-width:320px;line-height:1.4;">${_csEsc(message)}</p>

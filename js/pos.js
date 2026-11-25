@@ -892,6 +892,8 @@ function modifyQty(itemId, delta, event) {
             if (rawKots) {
                 const kotList = JSON.parse(rawKots);
                 let changed = false;
+                const activeNames = tInfo.items.map(it => it.name);
+                const matchingKots = [];
                 kotList.forEach(k => {
                     const matches = (
                         k.table_id === currentTName ||
@@ -906,12 +908,37 @@ function modifyQty(itemId, delta, event) {
                             k.updated_at = new Date().toISOString();
                             changed = true;
                         } else if (isDishRemoved && Array.isArray(k.items)) {
-                            const activeNames = tInfo.items.map(it => it.name);
+                            const prevLen = k.items.length;
                             k.items = k.items.filter(it => activeNames.includes(it.name));
-                            k.items.forEach(kIt => {
-                                const cartIt = tInfo.items.find(it => it.name === kIt.name);
-                                if (cartIt) kIt.quantity = cartIt.qty;
-                            });
+                            if (k.items.length !== prevLen) {
+                                if (k.items.length === 0) {
+                                    k.status = 'CANCELLED';
+                                    k.cancellation_reason = 'Dishes removed from order';
+                                }
+                                k.updated_at = new Date().toISOString();
+                                changed = true;
+                            }
+                        } else if (delta < 0 && Array.isArray(k.items)) {
+                            matchingKots.push(k);
+                        }
+                    }
+                });
+                if (!isDishRemoved && delta < 0 && matchingKots.length > 0) {
+                    const totalKotQty = matchingKots.reduce((sum, k) => {
+                        const row = k.items.find(it => it.name === item.name);
+                        return sum + (row ? (Number(row.quantity) || 0) : 0);
+                    }, 0);
+                    let excess = totalKotQty - item.qty;
+                    for (let i = 0; i < matchingKots.length && excess > 0; i++) {
+                        const k = matchingKots[i];
+                        const row = k.items.find(it => it.name === item.name);
+                        if (!row) continue;
+                        const curQty = Number(row.quantity) || 0;
+                        const take = Math.min(excess, curQty);
+                        if (take > 0) {
+                            row.quantity = curQty - take;
+                            excess -= take;
+                            k.items = k.items.filter(it => (Number(it.quantity) || 0) > 0);
                             if (k.items.length === 0) {
                                 k.status = 'CANCELLED';
                                 k.cancellation_reason = 'Dishes removed from order';
@@ -920,7 +947,7 @@ function modifyQty(itemId, delta, event) {
                             changed = true;
                         }
                     }
-                });
+                }
                 if (changed) {
                     localStorage.setItem('billnaw_active_kots', JSON.stringify(kotList));
                     window.dispatchEvent(new CustomEvent('billnaw:kot-status-changed', { detail: { table: currentTName } }));
@@ -2407,8 +2434,19 @@ async function confirmCheckout() {
             if (shopProfile) shopProfile.lastBillNo = generatedBillNo;
         }
 
+        const nowTs = Date.now();
+        if (typeof window !== 'undefined') {
+            window._lastGeneratedOrderId = Math.max(nowTs, (Number(window._lastGeneratedOrderId) || 0) + 1);
+        }
+        const generatedOrderId = (typeof window !== 'undefined' && window._lastGeneratedOrderId) ? window._lastGeneratedOrderId : nowTs;
+        const resolvedDeviceId = (typeof getOrCreateDeviceId === 'function')
+            ? getOrCreateDeviceId()
+            : (typeof getDeviceIdentity === 'function' && getDeviceIdentity() && getDeviceIdentity().deviceId)
+                ? getDeviceIdentity().deviceId
+                : (typeof localStorage !== 'undefined' ? (localStorage.getItem('billnaw_device_id') || '') : '');
+
         const newOrder = { 
-            id: Date.now(), 
+            id: generatedOrderId, 
             billNo: generatedBillNo, 
             date: fullDateStr, 
             filterDate: safeFilterDate, 
@@ -2418,6 +2456,9 @@ async function confirmCheckout() {
             paymentMode: pMode, 
             amountTendered: amountTendered,
             changeReturned: changeReturned,
+            deviceId: resolvedDeviceId,
+            updatedAt: nowTs,
+            editVersion: 0,
             customer: cName, 
             biller: bName, 
             billerId: bId,
@@ -2592,6 +2633,7 @@ async function confirmCheckout() {
         }
         orderHistory.unshift(newOrder); 
         persistHistoryFirebase(newOrder); 
+        if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
         if (typeof deductInventoryForOrder === 'function') deductInventoryForOrder(newOrder);
         const settledAtTs = Date.now();
         tablesInfo[activeTable] = { items: [], status: 'empty', savedTime: null, lastReminder: null, kotPrintedMap: {}, clearedAt: settledAtTs, updatedAt: settledAtTs }; 
@@ -2658,11 +2700,17 @@ async function confirmCheckout() {
         }
         if (!didAttemptExecution) {
             if (typeof _isCheckoutInFlight !== 'undefined') _isCheckoutInFlight = false;
-            if (typeof window !== 'undefined') window._isCheckoutInFlight = false;
+            if (typeof window !== 'undefined') {
+                window._isCheckoutInFlight = false;
+                window.dispatchEvent(new CustomEvent('billnaw:checkout-settled'));
+            }
         } else {
             setTimeout(() => {
                 if (typeof _isCheckoutInFlight !== 'undefined') _isCheckoutInFlight = false;
-                if (typeof window !== 'undefined') window._isCheckoutInFlight = false;
+                if (typeof window !== 'undefined') {
+                    window._isCheckoutInFlight = false;
+                    window.dispatchEvent(new CustomEvent('billnaw:checkout-settled'));
+                }
             }, 800);
         }
     }
@@ -4376,11 +4424,17 @@ async function printKitchenTicket() {
         }
         if (!didAttemptExecution) {
             if (typeof _isKotDispatchInFlight !== 'undefined') _isKotDispatchInFlight = false;
-            if (typeof window !== 'undefined') window._isKotDispatchInFlight = false;
+            if (typeof window !== 'undefined') {
+                window._isKotDispatchInFlight = false;
+                window.dispatchEvent(new CustomEvent('billnaw:kot-dispatched'));
+            }
         } else {
             setTimeout(() => {
                 if (typeof _isKotDispatchInFlight !== 'undefined') _isKotDispatchInFlight = false;
-                if (typeof window !== 'undefined') window._isKotDispatchInFlight = false;
+                if (typeof window !== 'undefined') {
+                    window._isKotDispatchInFlight = false;
+                    window.dispatchEvent(new CustomEvent('billnaw:kot-dispatched'));
+                }
             }, 800);
         }
     }

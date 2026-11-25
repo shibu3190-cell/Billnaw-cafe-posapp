@@ -1650,7 +1650,7 @@
                 // R1.4 & tombstone / queue keys
                 'billnaw_menu_version', 'billnaw_deleted_menu_ids', 'billnaw_deleted_menu_names',
                 'billnaw_menu_customized', 'billnaw_offline_sync_queue', 'billnaw_deleted_staff_ids',
-                'billnaw_active_kots', 'billnaw_last_kot_no',
+                'billnaw_active_kots', 'billnaw_last_kot_no', 'billnaw_daily_summary_v1',
                 // Shop profile & legacy keys
                 'billnaw_shop_name', 'billnaw_store_profile', 'billnaw_shop_phone', 'billnaw_shop_address',
                 'billnaw_shop_logo', 'billnaw_admin_pin_hash', 'billnaw_shop_fssai', 'billnaw_shop_gstin',
@@ -1686,6 +1686,7 @@
             window.tablesInfo = {};
             if (typeof orderHistory !== 'undefined') { orderHistory = []; }
             window.orderHistory = [];
+            if (typeof window.resetDailyReportSummaryCache === 'function') { try { window.resetDailyReportSummaryCache(); } catch (e) {} }
             if (typeof dailyExpenses !== 'undefined') { dailyExpenses = []; }
             window.dailyExpenses = [];
             if (typeof customersList !== 'undefined') { customersList = []; }

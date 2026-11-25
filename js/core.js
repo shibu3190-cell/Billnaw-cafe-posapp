@@ -2016,7 +2016,39 @@ function isBillingAlertEligibleRole() {
 }
 
 function isOrderVoided(o) {
-    return Boolean(o && (String(o.status || '').toUpperCase() === 'VOID' || Boolean(o.void_audit)));
+    return Boolean(o && (
+        String(o.status || '').toUpperCase() === 'VOID' ||
+        o.isVoided === true ||
+        o.voided === true ||
+        Boolean(o.void_audit)
+    ));
+}
+
+function _parseOrderComparableTs(o) {
+    const raw = o && (o.updatedAt ?? o.editedAt ?? o.settled_at ?? o.created_at ?? o.createdAt);
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    if (typeof raw === 'string' && raw.trim() !== '') {
+        const num = Number(raw);
+        if (Number.isFinite(num) && num > 0) return num;
+        const parsed = Date.parse(raw);
+        if (Number.isFinite(parsed)) return parsed;
+    }
+    return 0;
+}
+
+function _shouldAcceptIncomingOrder(existing, incoming) {
+    if (!incoming) return false;
+    if (!existing) return true;
+    const incomingVoid = isOrderVoided(incoming);
+    const existingVoid = isOrderVoided(existing);
+    if (incomingVoid && !existingVoid) return true;
+    if (existingVoid && !incomingVoid) return false;
+    const rawIncVer = Number(incoming.editVersion);
+    const rawExVer = Number(existing.editVersion);
+    const incVer = (Number.isFinite(rawIncVer) && rawIncVer >= 0) ? rawIncVer : 0;
+    const exVer = (Number.isFinite(rawExVer) && rawExVer >= 0) ? rawExVer : 0;
+    if (incVer !== exVer) return incVer > exVer;
+    return _parseOrderComparableTs(incoming) > _parseOrderComparableTs(existing);
 }
 
 function sanitizeStaffRecordForCloud(staffRecord) {
@@ -2200,15 +2232,28 @@ if (posMeshChannel) {
                 }
             } catch(e) {}
         } else if (data.type === 'HISTORY_UPDATED' && Array.isArray(data.history)) {
+            const activeSc = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+            if (data.storeCode && activeSc && String(data.storeCode).trim().toUpperCase() !== String(activeSc).trim().toUpperCase()) {
+                return;
+            }
             const histMap = new Map((orderHistory || []).map(o => [String(o.id || o.billNo || ''), o]));
             data.history.forEach(o => {
                 if (o) {
                     const k = String(o.id || o.billNo || '');
-                    if (k) histMap.set(k, o);
+                    if (!k) return;
+                    const existing = histMap.get(k);
+                    if (_shouldAcceptIncomingOrder(existing, o)) {
+                        if (isOrderVoided(o) && existing) {
+                            histMap.set(k, { ...existing, ...o, status: 'VOID', void_audit: o.void_audit || existing.void_audit });
+                        } else {
+                            histMap.set(k, o);
+                        }
+                    }
                 }
             });
             orderHistory = Array.from(histMap.values()).sort((a,b) => (Number(b.id || b.billNo || 0) - Number(a.id || a.billNo || 0)));
             window.orderHistory = orderHistory;
+            if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
             if (typeof idb !== 'undefined' && idb.set) idb.set('cafe_history', orderHistory);
             if (typeof renderDashboardAnalytics === 'function') {
                 const dashTab = document.getElementById('dashboard');
@@ -3217,7 +3262,7 @@ function handleRemoteFirestoreUpdate(data) {
     if (Array.isArray(data.history) || (data.history && typeof data.history === 'object')) {
         const remoteList = Array.isArray(data.history) ? data.history : Object.values(data.history);
         const orderMap = new Map();
-        remoteList.forEach(o => {
+        (orderHistory || []).forEach(o => {
             if (o) {
                 const key = String(o.id || o.billNo || o.bill_no || Math.random());
                 if (!o.filterDate || !/^\d{4}-\d{2}-\d{2}$/.test(o.filterDate)) {
@@ -3226,19 +3271,17 @@ function handleRemoteFirestoreUpdate(data) {
                 orderMap.set(key, o);
             }
         });
-        (orderHistory || []).forEach(o => {
+        remoteList.forEach(o => {
             if (o) {
                 const key = String(o.id || o.billNo || o.bill_no || Math.random());
-                if (!orderMap.has(key)) {
-                    if (!o.filterDate || !/^\d{4}-\d{2}-\d{2}$/.test(o.filterDate)) {
-                        o.filterDate = (typeof getOrderFilterDate === 'function') ? getOrderFilterDate(o) : (o.date ? o.date.split(',')[0].trim() : getLocalISODate());
-                    }
-                    orderMap.set(key, o);
-                } else {
-                    const existing = orderMap.get(key);
-                    if (isOrderVoided(o) && !isOrderVoided(existing)) {
+                if (!o.filterDate || !/^\d{4}-\d{2}-\d{2}$/.test(o.filterDate)) {
+                    o.filterDate = (typeof getOrderFilterDate === 'function') ? getOrderFilterDate(o) : (o.date ? o.date.split(',')[0].trim() : getLocalISODate());
+                }
+                const existing = orderMap.get(key);
+                if (_shouldAcceptIncomingOrder(existing, o)) {
+                    if (isOrderVoided(o) && existing) {
                         orderMap.set(key, { ...existing, ...o, status: 'VOID', void_audit: o.void_audit || existing.void_audit });
-                    } else if (!isOrderVoided(existing) && !isOrderVoided(o) && Number(o.updatedAt || o.editedAt || 0) > Number(existing.updatedAt || existing.editedAt || 0)) {
+                    } else {
                         orderMap.set(key, o);
                     }
                 }
@@ -3248,6 +3291,7 @@ function handleRemoteFirestoreUpdate(data) {
         window.orderHistory = orderHistory;
         _changed.history = true;
         if (typeof recordHighestBillNumber === 'function') recordHighestBillNumber(orderHistory);
+        if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
         if (typeof idb !== 'undefined' && idb.set) {
             idb.set('cafe_history', orderHistory);
         }
@@ -3921,9 +3965,11 @@ function subscribeInvoicesCloudListener(targetStoreCode = null) {
                                 voided_at: inv.voided_at || inv.void_audit?.voided_at || existing.voided_at
                             });
                         } else if (!isOrderVoided(existing) && !isOrderVoided(inv)) {
-                            const invTs = Number(inv.updatedAt || inv.editedAt || 0);
-                            const exTs = Number(existing.updatedAt || existing.editedAt || 0);
-                            if (invTs > exTs) {
+                            const invTs = _parseOrderComparableTs(inv);
+                            const exTs = _parseOrderComparableTs(existing);
+                            const invEditVer = Number(inv.editVersion || 0);
+                            const exEditVer = Number(existing.editVersion || 0);
+                            if (invEditVer > exEditVer || (invEditVer === exEditVer && invTs > exTs)) {
                                 hasNewInvoices = true;
                                 const totalAmount = inv.amount !== undefined ? Number(inv.amount) : (inv.final_payable_paise !== undefined ? inv.final_payable_paise / 100 : existing.amount);
                                 const rawItems = inv.rawItems || inv.items || existing.rawItems || [];
@@ -3941,6 +3987,7 @@ function subscribeInvoicesCloudListener(targetStoreCode = null) {
                 if (hasNewInvoices) {
                     orderHistory = Array.from(orderMap.values()).sort((a,b) => (Number(b.id || b.billNo || 0) - Number(a.id || a.billNo || 0)));
                     window.orderHistory = orderHistory;
+                    if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
                     if (typeof idb !== 'undefined' && idb.set) {
                         idb.set('cafe_history', orderHistory);
                     }
@@ -4824,6 +4871,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
     }
 
     const doSync = async (targetStoreCode = activeStoreCode) => {
+        if (typeof window !== 'undefined') window._lastBackendSyncStatus = 0;
         const dispatchGen = (typeof window !== 'undefined' && window._syncQueueGenByStore)
             ? (window._syncQueueGenByStore[targetStoreCode] || 0)
             : 0;
@@ -4857,23 +4905,65 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
         const queuedForStore = existingQueueKey ? qMapBefore[existingQueueKey] : null;
         const finalPayload = _mergePendingPayloads(queuedForStore, payloadToSend, targetStoreCode);
 
-        // Role-aware payload sanitization: prevent queued Admin-only fields (like staff/profile) from causing 403 on Cashier/Server table/menu/expense syncs
+        // Role-aware payload sanitization: prevent queued Admin-only fields (like staff/profile) from causing 403 or bypassing locked terminals
+        let preservedRestrictedFields = null;
+        const _persistDeferredQueueSnapshot = () => {
+            try {
+                const qMapDefer = readOfflineSyncQueueMap();
+                const qKeyDefer = existingQueueKey || targetStoreCode;
+                qMapDefer[qKeyDefer] = _mergePendingPayloads(qMapDefer[qKeyDefer], payloadToSend, targetStoreCode);
+                writeOfflineSyncQueueMap(qMapDefer);
+            } catch (_) {}
+        };
         try {
+            const isLocked = Boolean(
+                (typeof window !== 'undefined' && window.isTerminalLocked) ||
+                (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true')
+            );
+            if (isLocked) {
+                _persistDeferredQueueSnapshot();
+                return false;
+            }
             const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
             const isPinElevated = pinAuthUntil > Date.now();
             const activeStaffObj = (typeof window !== 'undefined' && window.currentStaff) || (typeof currentStaff !== 'undefined' ? currentStaff : null);
-            const normStaffRole = activeStaffObj && activeStaffObj.role ? String(activeStaffObj.role).trim().toLowerCase() : 'admin';
+            const hasActiveStaff = Boolean(activeStaffObj && activeStaffObj.role);
+            const isOwnerSetupSession = !hasActiveStaff && (typeof staffList === 'undefined' || !Array.isArray(staffList) || staffList.length === 0) &&
+                (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') !== 'staff');
+            const normStaffRole = hasActiveStaff
+                ? String(activeStaffObj.role).trim().toLowerCase()
+                : (isOwnerSetupSession ? 'admin' : '');
             const isAdminStaff = normStaffRole === 'admin' || normStaffRole === 'owner';
+            const preserveKey = (key) => {
+                if (finalPayload[key] !== undefined) {
+                    if (!preservedRestrictedFields) preservedRestrictedFields = { storeCode: targetStoreCode };
+                    preservedRestrictedFields[key] = finalPayload[key];
+                    delete finalPayload[key];
+                }
+            };
             const hasOperationalFields = finalPayload.tables !== undefined || finalPayload.menu !== undefined || finalPayload.history !== undefined || finalPayload.kots !== undefined || finalPayload.customers !== undefined || finalPayload.expenses !== undefined || finalPayload.dailyReport !== undefined || finalPayload.khata !== undefined;
             if (!isAdminStaff && hasOperationalFields) {
+                preserveKey('staff');
+                preserveKey('replaceStaff');
+                preserveKey('deletedStaffId');
+                preserveKey('deletedStaffIds');
+                preserveKey('profile');
                 delete finalPayload.staff;
                 delete finalPayload.replaceStaff;
                 delete finalPayload.deletedStaffId;
                 delete finalPayload.deletedStaffIds;
                 delete finalPayload.profile;
             }
-            const canSyncMenu = isAdminStaff || isPinElevated || normStaffRole === 'manager' || normStaffRole === 'cashier' || (typeof canCurrentStaffManageMenu === 'function' && canCurrentStaffManageMenu());
+            if (!isAdminStaff && !hasOperationalFields && (finalPayload.staff !== undefined || finalPayload.profile !== undefined || finalPayload.replaceStaff !== undefined)) {
+                return false;
+            }
+            const canSyncMenu = isAdminStaff || isPinElevated || normStaffRole === 'manager' || normStaffRole === 'cashier' || (hasActiveStaff && typeof canCurrentStaffManageMenu === 'function' && canCurrentStaffManageMenu());
             if (!canSyncMenu) {
+                preserveKey('menu');
+                preserveKey('menuVersion');
+                preserveKey('deletedMenuIds');
+                preserveKey('deletedMenuNames');
+                preserveKey('categories');
                 delete finalPayload.menu;
                 delete finalPayload.menuVersion;
                 delete finalPayload.deletedMenuIds;
@@ -4884,7 +4974,11 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                     return false;
                 }
             }
-        } catch (e) {}
+        } catch (sanErr) {
+            console.warn('[BACKEND SYNC] Sanitization error; deferring sync:', sanErr?.message || sanErr);
+            _persistDeferredQueueSnapshot();
+            return false;
+        }
 
         let timeoutId = null;
         let signal = undefined;
@@ -4914,6 +5008,9 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
             reqHeaders['x-session-token'] = activeToken;
         }
 
+        if (typeof window !== 'undefined') {
+            window._inFlightBackendSyncCount = (Number(window._inFlightBackendSyncCount) || 0) + 1;
+        }
         try {
             const res = await fetch('/api/sync/store-data', {
                 method: 'POST',
@@ -4922,6 +5019,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                 signal
             });
             if (timeoutId) clearTimeout(timeoutId);
+            if (typeof window !== 'undefined') window._lastBackendSyncStatus = res ? Number(res.status || 0) : 0;
             if (res && res.ok) {
                 let respJson = null;
                 if (typeof res.json === 'function') {
@@ -4959,6 +5057,10 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                             delete qMapAfter[k];
                         }
                     });
+                    if (preservedRestrictedFields) {
+                        const qKey = existingQueueKey || targetStoreCode;
+                        qMapAfter[qKey] = preservedRestrictedFields;
+                    }
                     writeOfflineSyncQueueMap(qMapAfter);
                 }
                 return true;
@@ -4979,13 +5081,17 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                         openShopAuthModal(true);
                     }
                 } else {
-                    // 403 Forbidden (role boundary rejection): only retain operational bill/table data, drop restricted admin fields so queue never deadlocks
+                    // 403 Forbidden (role boundary rejection): drop rejected fields but retain earlier restricted Admin/Menu changes so queue never wipes pending Admin sync
                     const qMapErr = readOfflineSyncQueueMap();
                     Object.keys(qMapErr).forEach(k => {
                         if (String(qMapErr[k]?.storeCode || k).trim().toUpperCase() === String(targetStoreCode).trim().toUpperCase()) {
                             delete qMapErr[k];
                         }
                     });
+                    if (preservedRestrictedFields) {
+                        const qKey = existingQueueKey || targetStoreCode;
+                        qMapErr[qKey] = preservedRestrictedFields;
+                    }
                     writeOfflineSyncQueueMap(qMapErr);
                 }
                 return false;
@@ -5000,6 +5106,13 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
             qMapErr[qKey] = _mergePendingPayloads(qMapErr[qKey], finalPayload, targetStoreCode);
             writeOfflineSyncQueueMap(qMapErr);
             setCloudSyncStatus('offline', 'Offline (Saved Locally)');
+        } finally {
+            if (typeof window !== 'undefined') {
+                window._inFlightBackendSyncCount = Math.max(0, (Number(window._inFlightBackendSyncCount) || 1) - 1);
+                if (window._inFlightBackendSyncCount === 0 && typeof window.dispatchEvent === 'function') {
+                    window.dispatchEvent(new CustomEvent('billnaw:backend-sync-idle'));
+                }
+            }
         }
         return false;
     };
@@ -5029,7 +5142,7 @@ async function flushPendingBackendSyncs() {
         }
     }
     if (typeof flushOfflineSyncQueue === 'function') {
-        await flushOfflineSyncQueue().catch(() => false);
+        await flushOfflineSyncQueue(true).catch(() => false);
     }
     try {
         const q = readOfflineSyncQueueMap();
@@ -5040,8 +5153,52 @@ async function flushPendingBackendSyncs() {
 }
 window.flushPendingBackendSyncs = flushPendingBackendSyncs;
 
-async function flushOfflineSyncQueue() {
+let _offlineQueueRetryCount = 0;
+let _offlineQueueBackoffMs = 0;
+let _offlineQueueNextRetryAt = 0;
+let _offlineQueueFlushPromise = null;
+let _offlineOnlineListenerAttached = false;
+
+function _attachOfflineOnlineListener() {
+    if (_offlineOnlineListenerAttached || typeof window === 'undefined' || !window.addEventListener) return;
+    _offlineOnlineListenerAttached = true;
+    window.addEventListener('online', () => {
+        _offlineQueueNextRetryAt = 0;
+        if (typeof setCloudSyncStatus === 'function') {
+            setCloudSyncStatus('syncing', 'Reconnected • Syncing...');
+        }
+        if (typeof flushOfflineSyncQueue === 'function') {
+            flushOfflineSyncQueue(true).catch(() => {});
+        }
+    });
+    window.addEventListener('offline', () => {
+        if (typeof setCloudSyncStatus === 'function') {
+            setCloudSyncStatus('offline', 'Offline (Saved Locally)');
+        }
+    });
+}
+_attachOfflineOnlineListener();
+
+async function flushOfflineSyncQueue(forceImmediate = false) {
+    if (!forceImmediate && _offlineQueueNextRetryAt > Date.now()) {
+        return false;
+    }
+    if (_offlineQueueFlushPromise) {
+        return _offlineQueueFlushPromise;
+    }
+    _offlineQueueFlushPromise = _executeOfflineSyncQueueFlush();
     try {
+        return await _offlineQueueFlushPromise;
+    } finally {
+        _offlineQueueFlushPromise = null;
+    }
+}
+
+async function _executeOfflineSyncQueueFlush() {
+    try {
+        if (typeof canAccessStoreData === 'function' && !canAccessStoreData()) {
+            return false;
+        }
         const activeStoreCode = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) ||
                                 localStorage.getItem('billnaw_store_code') ||
                                 localStorage.getItem('billnaw_shop_code') ||
@@ -5056,15 +5213,27 @@ async function flushOfflineSyncQueue() {
             const entryCode = String(entry.storeCode || k || '').trim().toUpperCase();
             return entryCode !== '' && entryCode === String(activeStoreCode).trim().toUpperCase();
         });
-        if (!matchedKey) return false;
+        if (!matchedKey) {
+            _offlineQueueRetryCount = 0;
+            _offlineQueueBackoffMs = 0;
+            _offlineQueueNextRetryAt = 0;
+            return false;
+        }
 
         const matchedEntry = qMap[matchedKey];
         if (matchedEntry && typeof matchedEntry === 'object' && Object.keys(matchedEntry).length > 0) {
             console.info(`[OFFLINE SYNC] Resuming connectivity: flushing queued changes for ${activeStoreCode} to cloud...`);
             const syncResult = await dispatchBackendStoreSync({ ...matchedEntry, storeCode: activeStoreCode }, true);
             if (syncResult) {
+                _offlineQueueRetryCount = 0;
+                _offlineQueueBackoffMs = 0;
+                _offlineQueueNextRetryAt = 0;
+                const activeStaffObj = (typeof window !== 'undefined' && window.currentStaff) || (typeof currentStaff !== 'undefined' ? currentStaff : null);
+                const normStaffRole = activeStaffObj && activeStaffObj.role ? String(activeStaffObj.role).trim().toLowerCase() : '';
+                const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
+                const canPublishMenu = normStaffRole === 'admin' || normStaffRole === 'owner' || normStaffRole === 'manager' || normStaffRole === 'cashier' || (pinAuthUntil > Date.now()) || (activeStaffObj && typeof canCurrentStaffManageMenu === 'function' && canCurrentStaffManageMenu());
                 // If menu/catalog was part of the flushed payload, ensure menu_meta/version and peer mesh are notified
-                if (matchedEntry.menu || matchedEntry.menuVersion || matchedEntry.categories) {
+                if (canPublishMenu && (matchedEntry.menu || matchedEntry.menuVersion || matchedEntry.categories)) {
                     const flushedVer = Number(matchedEntry.menuVersion || localStorage.getItem('billnaw_menu_version') || 1);
                     const flushedMenu = Array.isArray(matchedEntry.menu) ? matchedEntry.menu : (window.menuItems || []);
                     if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
@@ -5094,11 +5263,18 @@ async function flushOfflineSyncQueue() {
                         } catch(e) {}
                     }
                 }
+            } else {
+                _offlineQueueRetryCount = Math.min(6, _offlineQueueRetryCount + 1);
+                _offlineQueueBackoffMs = Math.min(60000, 2000 * Math.pow(2, _offlineQueueRetryCount - 1));
+                _offlineQueueNextRetryAt = Date.now() + _offlineQueueBackoffMs;
             }
             return syncResult;
         }
         return false;
     } catch (e) {
+        _offlineQueueRetryCount = Math.min(6, _offlineQueueRetryCount + 1);
+        _offlineQueueBackoffMs = Math.min(60000, 2000 * Math.pow(2, _offlineQueueRetryCount - 1));
+        _offlineQueueNextRetryAt = Date.now() + _offlineQueueBackoffMs;
         return false;
     }
 }
@@ -5147,16 +5323,7 @@ async function reconcileExistingShopCloudSync() {
 }
 window.reconcileExistingShopCloudSync = reconcileExistingShopCloudSync;
 
-// Smooth Multi-Device Network Recovery Listeners
-if (typeof window !== 'undefined') {
-    window.addEventListener('online', () => {
-        setCloudSyncStatus('syncing', 'Reconnected • Syncing...');
-        flushOfflineSyncQueue();
-    });
-    window.addEventListener('offline', () => {
-        setCloudSyncStatus('offline', 'Offline (Saved Locally)');
-    });
-}
+// Smooth Multi-Device Network Recovery Listeners are consolidated inside _attachOfflineOnlineListener()
 
 async function persistAllToFirestore() {
     setCloudSyncStatus('syncing', 'Backing up to Cloud...');
@@ -5760,19 +5927,30 @@ function persistCustomersFirebase(newCust = null) {
 }
 window.persistCustomersFirebase = persistCustomersFirebase;
 
-function persistHistoryFirebase(newOrder = null) { 
+async function persistHistoryFirebase(newOrder = null) { 
     if (newOrder && typeof recordHighestBillNumber === 'function') {
         recordHighestBillNumber(newOrder);
     }
     if (typeof pruneClientTransactionalCache === 'function') {
         pruneClientTransactionalCache(10).catch(() => {});
     }
-    // Retain 100% full historical orders in local client IndexedDB
-    idb.set('cafe_history', orderHistory); 
 
     // Cap root document orders to latest 50 to prevent Firestore 1MB single-document limit
     const MAX_ROOT_ORDERS = 50;
     const cappedHistory = Array.isArray(orderHistory) ? orderHistory.slice(0, MAX_ROOT_ORDERS) : [];
+
+    // For privileged VOID transitions, require explicit backend clearance BEFORE touching Firestore SDK / BroadcastChannel
+    let syncPromise = null;
+    if (newOrder && isOrderVoided(newOrder) && typeof dispatchBackendStoreSync === 'function') {
+        const syncOk = await dispatchBackendStoreSync({ history: cappedHistory }, true);
+        if (syncOk !== true) {
+            return false;
+        }
+        syncPromise = Promise.resolve(true);
+    }
+
+    // Retain 100% full historical orders in local client IndexedDB
+    idb.set('cafe_history', orderHistory); 
 
     if(window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
         const storeDocRef = getStoreDocRef();
@@ -5794,14 +5972,28 @@ function persistHistoryFirebase(newOrder = null) {
                         }
                         if (!safeCreatedAt) safeCreatedAt = new Date().toISOString();
 
-                        const invoiceRecord = {
-                            ...newOrder,
-                            id: newOrder.id || invId,
-                            billNo: newOrder.billNo || invId,
-                            created_at: safeCreatedAt,
-                            updatedAt: new Date().toISOString(),
-                            status: newOrder.status || 'PAID'
-                        };
+                        const invoiceRecord = isOrderVoided(newOrder)
+                            ? {
+                                status: 'VOID',
+                                void_audit: newOrder.void_audit || {
+                                    void_reason: newOrder.void_reason || 'Cancelled by Manager/Admin',
+                                    voided_by_staff_id: String(newOrder.voided_by || 'admin'),
+                                    voided_at: newOrder.voided_at || new Date().toISOString()
+                                },
+                                void_reason: newOrder.void_reason || 'Cancelled by Manager/Admin',
+                                voided_by: newOrder.voided_by || 'Admin',
+                                voided_at: newOrder.voided_at || new Date().toISOString(),
+                                updatedAt: new Date().toISOString(),
+                                updated_at: new Date().toISOString()
+                            }
+                            : {
+                                ...newOrder,
+                                id: newOrder.id || invId,
+                                billNo: newOrder.billNo || invId,
+                                created_at: safeCreatedAt,
+                                updatedAt: new Date().toISOString(),
+                                status: newOrder.status || 'PAID'
+                            };
                         window.firestoreSetDoc(invDocRef, invoiceRecord, { merge: true }).catch(() => {});
                     }
                 }
@@ -5810,12 +6002,18 @@ function persistHistoryFirebase(newOrder = null) {
             }
         }
     }
-    if (typeof dispatchBackendStoreSync === 'function') {
-        dispatchBackendStoreSync({ history: cappedHistory }, true);
+    if (!syncPromise) {
+        syncPromise = (typeof dispatchBackendStoreSync === 'function')
+            ? dispatchBackendStoreSync({ history: cappedHistory }, true)
+            : Promise.resolve(true);
     }
     if (typeof posMeshChannel !== 'undefined' && posMeshChannel && typeof posMeshChannel.postMessage === 'function') {
-        try { posMeshChannel.postMessage({ type: 'HISTORY_UPDATED', history: orderHistory }); } catch(e) {}
+        try {
+            const sc = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+            posMeshChannel.postMessage({ type: 'HISTORY_UPDATED', storeCode: sc || '', history: orderHistory });
+        } catch(e) {}
     }
+    return syncPromise;
 }
 window.persistHistoryFirebase = persistHistoryFirebase;
 
@@ -6526,10 +6724,27 @@ function startBackgroundSync() {
     }
     runBackgroundHealthCheck(true);
 
-    const SYNC_ACTIVE_INTERVAL = 4000;  // 4s for active foreground terminal
+    const SYNC_ACTIVE_INTERVAL = 4000;  // 4s fast fallback when realtime listeners are disconnected
+    const SYNC_REALTIME_FALLBACK_INTERVAL = 20000; // 20s low-network heartbeat when Firestore realtime listeners are streaming
     const SYNC_IDLE_INTERVAL = 30000;   // 30s for backgrounded terminal (30000ms idle fallback)
 
-    const getInterval = () => (typeof document !== 'undefined' && document.hidden) ? SYNC_IDLE_INTERVAL : SYNC_ACTIVE_INTERVAL;
+    const _hasPendingOfflineQueue = () => {
+        try {
+            const q = (typeof readOfflineSyncQueueMap === 'function') ? readOfflineSyncQueueMap() : null;
+            return Boolean(q && Object.keys(q).length > 0);
+        } catch (_) {
+            return false;
+        }
+    };
+    const _hasRealtimeListenersActive = () => Boolean(
+        (typeof firestoreInvoicesUnsubscribe === 'function' || typeof firestoreTablesUnsubscribe === 'function' || typeof firestoreUnsubscribe === 'function') &&
+        !_hasPendingOfflineQueue()
+    );
+    const getInterval = () => {
+        if (typeof document !== 'undefined' && document.hidden) return SYNC_IDLE_INTERVAL;
+        if (_hasRealtimeListenersActive()) return SYNC_REALTIME_FALLBACK_INTERVAL;
+        return SYNC_ACTIVE_INTERVAL;
+    };
 
     const scheduleNextSync = () => {
         if (!_bgSyncActive || currentGen !== _bgSyncGen) return;
@@ -6587,6 +6802,7 @@ const TENANT_CACHE_LOCALSTORAGE_KEYS = [
     'billnaw_menu_customized', 'billnaw_offline_sync_queue',
     // Tombstones & KOT/Menu/History/POS caches
     'billnaw_deleted_staff_ids', 'billnaw_active_kots', 'billnaw_last_kot_no',
+    'billnaw_daily_summary_v1',
     'billnaw_menu', 'billnaw_active_cart', 'billnaw_offline_orders',
     'billnaw_authorized_devices', 'billnaw_active_sessions', 'billnaw_active_staff',
     'billnaw_last_staff_id', 'billnaw_current_session_id', 'billnaw_terminal_locked',
@@ -6688,7 +6904,15 @@ function clearAllTenantLocalData() {
         if (typeof menuCategories !== 'undefined') menuCategories = ["All", "Snacks", "Beverages", "Main Course"];
         if (typeof window !== 'undefined') window.menuCategories = menuCategories;
         if (typeof orderHistory !== 'undefined') orderHistory = [];
-        if (typeof window !== 'undefined') window.orderHistory = [];
+        if (typeof window !== 'undefined') {
+            window.orderHistory = [];
+            if (typeof window.resetDailyReportSummaryCache === 'function') {
+                try { window.resetDailyReportSummaryCache(); } catch (e) {}
+            }
+        }
+        _offlineQueueRetryCount = 0;
+        _offlineQueueBackoffMs = 0;
+        _offlineQueueNextRetryAt = 0;
         if (typeof dailyExpenses !== 'undefined') dailyExpenses = [];
         if (typeof window !== 'undefined') window.dailyExpenses = [];
         if (typeof customersList !== 'undefined') customersList = [];

@@ -1158,10 +1158,16 @@ export async function handler(event, context) {
         return jsonResponse(menuRbac.status || 403, { success: false, error: menuRbac.error });
       }
     }
-    if (tables !== undefined || history !== undefined || expenses !== undefined || customers !== undefined || dailyReport !== undefined) {
+    if (tables !== undefined || expenses !== undefined || customers !== undefined || dailyReport !== undefined) {
       const opsRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'take_orders' });
       if (!opsRbac.allowed) {
         return jsonResponse(opsRbac.status || 403, { success: false, error: opsRbac.error });
+      }
+    }
+    if (history !== undefined) {
+      const settleRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'settle_bills' });
+      if (!settleRbac.allowed) {
+        return jsonResponse(settleRbac.status || 403, { success: false, error: settleRbac.error });
       }
     }
     if (khata !== undefined) {
@@ -1192,10 +1198,18 @@ export async function handler(event, context) {
       ? { ...profile, ownerEmail: normalizedEmail || profile.ownerEmail }
       : undefined;
 
+    const voidAndEditRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'void_invoice' });
+    const supervisorEditRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'apply_discount' });
+    const allowVoidAndEdit = Boolean(
+      voidAndEditRbac.allowed ||
+      (supervisorEditRbac.allowed && String(supervisorEditRbac.role || '').trim().toLowerCase() === 'manager')
+    );
+
     try {
       const result = await syncStoreToFirestoreREST(storeCode, {
         ownerEmail: normalizedEmail || undefined,
         profile: safeProfile,
+        allowVoidAndEdit,
         staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport
       });
       return jsonResponse(result.success ? 200 : (result.status >= 400 ? result.status : 500), result, extraHeaders);

@@ -21,8 +21,8 @@
     <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
     
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" defer></script>
-    <script src="js/defensive-stubs.js?v=3002"></script>
-    <link rel="stylesheet" href="style.css?v=3002">
+    <script src="js/defensive-stubs.js?v=3003"></script>
+    <link rel="stylesheet" href="style.css?v=3003">
 </head>
 <body>
     <svg xmlns="http://www.w3.org/2000/svg" style="display: none;" aria-hidden="true">
@@ -47,8 +47,8 @@
 
             <div class="shop-auth-header">
                 <div class="shop-auth-brand">
-                    <div class="shop-auth-logo-badge">
-                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#FAF7F4" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>
+                    <div class="shop-auth-logo-badge" style="overflow:hidden;">
+                        <img src="icon-192.png" alt="Billnaw POS" style="width:100%;height:100%;object-fit:cover;border-radius:inherit;display:block;">
                     </div>
                     <div>
                         <div class="shop-auth-brand-name">
@@ -3573,6 +3573,7 @@
 
     <div class="sidebar">
         <div class="sidebar-brand desktop-only">
+            <img id="sidebarDefaultBrandLogo" src="icon-192.png" alt="Billnaw POS" style="display:block;">
             <img id="sidebarLogo" src="" alt="Logo" style="display:none;">
             <h2 id="displayShopName">billnaw</h2>
         </div>
@@ -6298,22 +6299,22 @@
         </div>
     </div>
 
-    <script type="module" src="js/firebase-init.js?v=3002"></script>
+    <script type="module" src="js/firebase-init.js?v=3003"></script>
     
-    <script src="js/sw-register.js?v=3002" defer></script>
-    <script src="js/device-identity.js?v=3002" defer></script>
-    <script src="js/core.js?v=3002" defer></script>
-    <script src="js/staff.js?v=3002" defer></script>
-    <script src="js/pos.js?v=3002" defer></script>
-    <script src="js/menu.js?v=3002" defer></script>
-    <script src="js/customers.js?v=3002" defer></script>
-    <script src="js/dashboard.js?v=3002" defer></script>
-    <script src="js/marketing_inventory.js?v=3002" defer></script>
-    <script src="js/culinary_inventory.js?v=3002" defer></script>
-    <script src="js/settings.js?v=3002" defer></script>
-    <script src="app.js?v=3002" defer></script>
+    <script src="js/sw-register.js?v=3003" defer></script>
+    <script src="js/device-identity.js?v=3003" defer></script>
+    <script src="js/core.js?v=3003" defer></script>
+    <script src="js/staff.js?v=3003" defer></script>
+    <script src="js/pos.js?v=3003" defer></script>
+    <script src="js/menu.js?v=3003" defer></script>
+    <script src="js/customers.js?v=3003" defer></script>
+    <script src="js/dashboard.js?v=3003" defer></script>
+    <script src="js/marketing_inventory.js?v=3003" defer></script>
+    <script src="js/culinary_inventory.js?v=3003" defer></script>
+    <script src="js/settings.js?v=3003" defer></script>
+    <script src="app.js?v=3003" defer></script>
 
-    <script src="js/shop-auth.js?v=3002" defer></script>
+    <script src="js/shop-auth.js?v=3003" defer></script>
 
     <div id="appUpdatePopup" class="app-update-popup" style="display: none; position: fixed; bottom: 20px; right: 20px; z-index: 10000000; background: #0F3D33; color: #FFFFFF; padding: 14px 16px; border-radius: 16px; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.24); border: 1px solid rgba(255, 255, 255, 0.14); max-width: 340px;">
         <div style="display: flex; align-items: flex-start; gap: 12px;">
@@ -6358,10 +6359,8 @@
 
     <!-- Cloud Sync Loading Overlay -->
     <div id="cloudSyncOverlay" style="display: none; position: fixed; inset: 0; z-index: 1000040; background: linear-gradient(135deg, #0F3D33 0%, #0B2E26 100%); flex-direction: column; align-items: center; justify-content: center; color: #FFFFFF; padding: 24px; box-sizing: border-box; text-align: center;">
-        <div style="width: 68px; height: 68px; border-radius: 18px; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16); display: flex; align-items: center; justify-content: center; margin-bottom: 18px; box-shadow: 0 12px 30px rgba(15, 23, 42, 0.28);">
-            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#34D399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>
-            </svg>
+        <div style="width: 68px; height: 68px; border-radius: 18px; overflow: hidden; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16); display: flex; align-items: center; justify-content: center; margin-bottom: 18px; box-shadow: 0 12px 30px rgba(15, 23, 42, 0.28);">
+            <img src="icon-192.png" alt="Billnaw POS" style="width: 100%; height: 100%; object-fit: cover; border-radius: inherit; display: block;">
         </div>
         <h2 style="font-size: 20px; font-weight: 800; color: #FFFFFF; margin: 0 0 8px 0; letter-spacing: -0.02em;">Billnaw Cafe Cloud Sync</h2>
         <p id="cloudSyncStatus" style="font-size: 13.5px; color: rgba(255,255,255,0.8); margin: 0 0 22px 0; max-width: 320px; line-height: 1.4;">Syncing Shop Profile, Menu &amp; Active Tables...</p>
@@ -6432,10 +6431,10 @@
         </div>
     </div>
 
-    <script src="js/cloud-sync.js?v=3002" defer></script>
-    <script type="module" src="js/feature-controllers.js?v=3002"></script>
+    <script src="js/cloud-sync.js?v=3003" defer></script>
+    <script type="module" src="js/feature-controllers.js?v=3003"></script>
     <script type="module">
-        import { ThermalPrinterBridge } from './src/core/platform-bridge.js?v=3002';
+        import { ThermalPrinterBridge } from './src/core/platform-bridge.js?v=3003';
         window.ThermalPrinterBridge = ThermalPrinterBridge;
         if (typeof ThermalPrinterBridge.init === 'function') {
             ThermalPrinterBridge.init();

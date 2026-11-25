@@ -490,7 +490,8 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
   // Single optional GET rootUrl fetch + persistent cache read in PARALLEL (eliminates ~300ms sequential RTT)
   const needsMenuVersionCheck = Array.isArray(payload.menu) || Array.isArray(payload.categories) || payload.menuVersion !== undefined;
   const needsKhataMerge = Array.isArray(payload.khata);
-  const needsRootRead = needsStaffMerge || hasTablesPayload || needsDeletedStaffMerge || needsProfileMerge || needsMenuVersionCheck || needsKhataMerge;
+  const needsHistoryMerge = Array.isArray(payload.history);
+  const needsRootRead = needsStaffMerge || hasTablesPayload || needsDeletedStaffMerge || needsProfileMerge || needsMenuVersionCheck || needsKhataMerge || needsHistoryMerge;
   let existingRootFields = null;
   let rootReadSucceeded = false;
 
@@ -709,14 +710,109 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
     fieldsToPatch.tables = {};
   }
 
+  const _parseServerOrderTs = (o) => {
+    const raw = o?.updatedAt ?? o?.editedAt ?? o?.settled_at ?? o?.created_at ?? o?.createdAt ?? o?.date;
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    if (typeof raw === 'string' && raw.trim() !== '') {
+      const num = Number(raw);
+      if (Number.isFinite(num) && num > 0) return num;
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return 0;
+  };
+  const _finiteEditVer = (o) => {
+    const n = Number(o?.editVersion);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  };
+  const _isServerOrderVoid = (o) => Boolean(o && (String(o.status || '').toUpperCase() === 'VOID' || o.isVoided === true || o.voided === true || Boolean(o.void_audit)));
+  // Baseline merge combines existing Firestore root history + server persistent cache without RBAC downgrade
+  const _mergeBaselineOrderEntry = (existing, incoming) => {
+    if (!existing) return incoming;
+    if (!incoming) return existing;
+    const incomingVoid = _isServerOrderVoid(incoming);
+    const existingVoid = _isServerOrderVoid(existing);
+    if (incomingVoid && !existingVoid) return incoming;
+    if (existingVoid && !incomingVoid) return existing;
+    const incVer = _finiteEditVer(incoming);
+    const exVer = _finiteEditVer(existing);
+    if (incVer !== exVer) return incVer > exVer ? incoming : existing;
+    return _parseServerOrderTs(incoming) > _parseServerOrderTs(existing) ? incoming : existing;
+  };
+  let unauthorizedOrderMutationAttempted = false;
+  // Client merge enforces VOID & settled-bill edit authorization cleanly
+  const _mergeClientOrderEntry = (existing, incoming) => {
+    if (!incoming) return existing || null;
+    const incomingVoid = _isServerOrderVoid(incoming);
+    const incVer = _finiteEditVer(incoming);
+    if (!existing) {
+      if ((incomingVoid || incVer > 0) && payload.allowVoidAndEdit === false) {
+        unauthorizedOrderMutationAttempted = true;
+        return null;
+      }
+      return incoming;
+    }
+    const existingVoid = _isServerOrderVoid(existing);
+    if (existingVoid && !incomingVoid) return existing;
+    if (incomingVoid && !existingVoid) {
+      if (payload.allowVoidAndEdit === false) {
+        unauthorizedOrderMutationAttempted = true;
+        return existing;
+      }
+      return incoming;
+    }
+    const exVer = _finiteEditVer(existing);
+    if (incVer !== exVer) {
+      if (incVer > exVer) {
+        if (payload.allowVoidAndEdit === false) {
+          unauthorizedOrderMutationAttempted = true;
+          return existing;
+        }
+        return incoming;
+      }
+      return existing;
+    }
+    if (payload.allowVoidAndEdit === false) {
+      return existing;
+    }
+    return _parseServerOrderTs(incoming) > _parseServerOrderTs(existing) ? incoming : existing;
+  };
+
   let sortedHistory = null;
   if (Array.isArray(payload.history)) {
-    sortedHistory = [...payload.history].sort((a, b) => {
+    const rootExistingHist = existingRootFields?.history ? firestoreValueToJson(existingRootFields.history) : [];
+    const cachedExistingHist = Array.isArray(cachedStore?.history) ? cachedStore.history : [];
+    const rootHistMap = new Map();
+    [...(Array.isArray(rootExistingHist) ? rootExistingHist : []), ...cachedExistingHist].forEach(item => {
+      if (!item) return;
+      const key = String(item.id || item.billNo || item.bill_no || item.invoiceNo || '').trim();
+      if (key) rootHistMap.set(key, _mergeBaselineOrderEntry(rootHistMap.get(key), item));
+    });
+    payload.history.forEach(item => {
+      if (!item) return;
+      const key = String(item.id || item.billNo || item.bill_no || item.invoiceNo || '').trim();
+      if (key) {
+        const merged = _mergeClientOrderEntry(rootHistMap.get(key), item);
+        if (merged) rootHistMap.set(key, merged);
+      } else {
+        if (payload.allowVoidAndEdit === false && (_isServerOrderVoid(item) || _finiteEditVer(item) > 0)) {
+          unauthorizedOrderMutationAttempted = true;
+          return;
+        }
+        rootHistMap.set(String(Math.random()), item);
+      }
+    });
+    if (unauthorizedOrderMutationAttempted && payload.allowVoidAndEdit === false) {
+      return { success: false, status: 403, error: 'Manager or Admin role required to edit or void settled invoices.' };
+    }
+    sortedHistory = Array.from(rootHistMap.values()).sort((a, b) => {
       const tA = new Date(a?.created_at || a?.createdAt || a?.settled_at || a?.date || a?.id || 0).getTime();
       const tB = new Date(b?.created_at || b?.createdAt || b?.settled_at || b?.date || b?.id || 0).getTime();
       return (Number.isFinite(tB) ? tB : 0) - (Number.isFinite(tA) ? tA : 0);
     });
-    fieldsToPatch.history = sortedHistory.slice(0, MAX_ROOT_HISTORY_COUNT);
+    if (rootReadSucceeded || cachedExistingHist.length > 0 || payload.allowVoidAndEdit !== false) {
+      fieldsToPatch.history = sortedHistory.slice(0, MAX_ROOT_HISTORY_COUNT);
+    }
   }
   if (Array.isArray(payload.expenses)) fieldsToPatch.expenses = payload.expenses;
   if (Array.isArray(payload.customers)) fieldsToPatch.customers = payload.customers;
@@ -810,26 +906,10 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
   }
 
   // Merge history for persistent cache so server retains full historical ledger without 1MB single-document limit
-  let fullMergedHistory = fieldsToPatch.history || cachedStore?.history || [];
-  if (Array.isArray(payload.history)) {
-    const historyMap = new Map();
-    if (Array.isArray(cachedStore?.history)) {
-      cachedStore.history.forEach(item => {
-        const key = String(item?.id || item?.billNo || item?.bill_no || item?.invoiceNo || '').trim();
-        if (key) historyMap.set(key, item);
-      });
-    }
-    payload.history.forEach(item => {
-      const key = String(item?.id || item?.billNo || item?.bill_no || item?.invoiceNo || '').trim();
-      if (key) historyMap.set(key, item);
-      else historyMap.set(String(Math.random()), item);
-    });
-    fullMergedHistory = Array.from(historyMap.values()).sort((a, b) => {
-      const tA = new Date(a?.created_at || a?.createdAt || a?.settled_at || a?.date || a?.id || 0).getTime();
-      const tB = new Date(b?.created_at || b?.createdAt || b?.settled_at || b?.date || b?.id || 0).getTime();
-      return (Number.isFinite(tB) ? tB : 0) - (Number.isFinite(tA) ? tA : 0);
-    });
-  }
+  const allowPersistIncomingHistory = rootReadSucceeded || (Array.isArray(cachedStore?.history) && cachedStore.history.length > 0) || payload.allowVoidAndEdit !== false;
+  let fullMergedHistory = allowPersistIncomingHistory
+    ? (sortedHistory || fieldsToPatch.history || cachedStore?.history || [])
+    : (cachedStore?.history || []);
 
   if (rootPatchError) {
     if (rootPatchStatus === 429) {
@@ -1023,9 +1103,14 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
         if (!key) return false;
         const cached = cachedHistoryMap.get(key);
         if (!cached) return true;
-        const incomingTs = Date.parse(order.updatedAt || order.created_at || order.createdAt || order.settled_at || order.date || 0) || 0;
-        const cachedTs = Date.parse(cached.updatedAt || cached.created_at || cached.createdAt || cached.settled_at || cached.date || 0) || 0;
-        return incomingTs > cachedTs;
+        const incomingVoid = _isServerOrderVoid(order);
+        const cachedVoid = _isServerOrderVoid(cached);
+        if (incomingVoid && !cachedVoid) return true;
+        if (cachedVoid && !incomingVoid) return false;
+        const incVer = _finiteEditVer(order);
+        const cacVer = _finiteEditVer(cached);
+        if (incVer !== cacVer) return incVer > cacVer;
+        return _parseServerOrderTs(order) > _parseServerOrderTs(cached);
       })
       .slice(0, 50);
 
@@ -1042,16 +1127,55 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
       }
       if (!safeCreatedAt) safeCreatedAt = timestamp;
 
-      const orderData = {
-        ...order,
-        id: order.id || invId,
-        billNo: order.billNo || order.bill_no || invId,
-        created_at: safeCreatedAt,
-        updatedAt: timestamp,
-        status: order.status || 'PAID'
+      const isVoidArchive = _isServerOrderVoid(order);
+      const hasCachedOrder = Boolean(cachedHistoryMap.get(String(rawId)));
+      const voidMaskParams = ['status', 'void_audit', 'void_reason', 'voided_by', 'voided_at', 'updatedAt', 'updated_at']
+        .map(f => `updateMask.fieldPaths=${f}`)
+        .join('&');
+      let targetInvoiceUrl = (isVoidArchive && hasCachedOrder) ? `${invoiceDocUrl}?${voidMaskParams}` : invoiceDocUrl;
+      if (!isVoidArchive && !hasCachedOrder && payload.allowVoidAndEdit === false) {
+        targetInvoiceUrl = `${invoiceDocUrl}?currentDocument.exists=false`;
+      }
+      const voidAuditPayload = order.void_audit || {
+        void_reason: order.void_reason || 'Cancelled by Manager/Admin',
+        voided_by_staff_id: String(order.voided_by || 'admin'),
+        voided_at: order.voided_at || timestamp
       };
+      const orderData = (isVoidArchive && hasCachedOrder)
+        ? {
+            status: 'VOID',
+            void_audit: voidAuditPayload,
+            void_reason: order.void_reason || 'Cancelled by Manager/Admin',
+            voided_by: order.voided_by || 'Admin',
+            voided_at: order.voided_at || timestamp,
+            updatedAt: timestamp,
+            updated_at: timestamp
+          }
+        : isVoidArchive
+          ? {
+              ...order,
+              id: order.id || invId,
+              billNo: order.billNo || order.bill_no || invId,
+              created_at: safeCreatedAt,
+              status: 'VOID',
+              void_audit: voidAuditPayload,
+              void_reason: order.void_reason || 'Cancelled by Manager/Admin',
+              voided_by: order.voided_by || 'Admin',
+              voided_at: order.voided_at || timestamp,
+              updatedAt: timestamp,
+              updated_at: timestamp
+            }
+          : {
+              ...order,
+              id: order.id || invId,
+              billNo: order.billNo || order.bill_no || invId,
+              created_at: safeCreatedAt,
+              updatedAt: timestamp,
+              updated_at: timestamp,
+              status: order.status || 'PAID'
+            };
       postRootTasks.push(
-        fetch(invoiceDocUrl, {
+        fetch(targetInvoiceUrl, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ fields: jsonToFirestoreFields(orderData) })
