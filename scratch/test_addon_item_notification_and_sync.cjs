@@ -528,10 +528,12 @@ async function run() {
   });
 
   test('10. CSS glowing yellow styles, reduced-motion safety & HTML checkout banner invariants', () => {
+    const respCss = fs.readFileSync(path.join(ROOT, 'css', 'responsive.css'), 'utf8');
     assert.ok(cssSrc.includes('.table-btn.item-added'), 'css/pos.css must define .table-btn.item-added');
     assert.ok(cssSrc.includes('@keyframes pulseItemAdded'), 'css/pos.css must define @keyframes pulseItemAdded');
     assert.ok(cssSrc.includes('.tofb-status-tag.item-added'), 'css/pos.css must define .tofb-status-tag.item-added');
     assert.ok(cssSrc.includes('.checkout-addon-notice'), 'css/pos.css must define .checkout-addon-notice');
+    assert.ok(respCss.includes('.table-btn.item-added') && respCss.includes('animation: none !important;'), 'css/responsive.css must use static zero-repaint golden glow on <=640px mobile devices');
     assert.ok(htmlSrc.includes('id="checkoutAddonNoticeBanner"'), 'index.html must include #checkoutAddonNoticeBanner inside #checkoutModal');
 
     // Repo invariants

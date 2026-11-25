@@ -2136,6 +2136,16 @@ body.cart-drawer-from-tables #pos {
     #kds .kds-card {
         box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08) !important;
     }
+
+    /* Zero continuous repaint cost on old/low-RAM phones: crisp static golden glow instead of infinite box-shadow keyframes */
+    .table-btn.item-added,
+    .table-btn.item-added.selected,
+    .tables-view-container .table-view-card.item-added,
+    .tables-view-container .table-view-card.item-added.selected {
+        animation: none !important;
+        border-color: #EAB308 !important;
+        box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.8), 0 0 10px rgba(234, 179, 8, 0.45) !important;
+    }
 }
 
 /* Honor OS reduced-motion preference on older/accessibility devices */

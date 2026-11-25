@@ -363,7 +363,7 @@ Previously, the reports section offered a confusing toggle between cards and tab
 
 - **Single-Source Table Visual State (`js/pos.js`)**:
   - `hasUnprintedAddonItems(tInfo)` and `getTableVisualState(tableId, tInfo)` drive `#tableGridUI` (POS strip), `#tablesViewGridUI` (dedicated Tables page), `syncTableUI()`, and `#tableOrderFloatingBar` identically.
-  - Adding a new dish or `+qty` after a prior KOT print switches the table to `.item-added` (glowing yellow border `#EAB308`, halo, `"ITEM ADDED"` tag) on both selected and unselected cards (`css/pos.css` & `css/responsive.css`).
+  - Adding a new dish or `+qty` after a prior KOT print switches the table to `.item-added` (glowing yellow border `#EAB308`, halo, `"ITEM ADDED"` tag) on both selected and unselected cards (`css/pos.css` & `css/responsive.css`; on $\le 640\text{px}$ mobile screens uses a crisp static golden glow with `animation: none` for zero continuous GPU repaint cost on old phones).
   - Adding an add-on to a `BILL READY` (`ready_for_billing`) table automatically clears `ready_for_billing` (`status -> 'kot'`, `readyForBillingTime/By -> null`) and switches to `ITEM ADDED`. Un-KOTed `BILL READY`/`BILLED` tables remain unaffected.
   - Deducting add-on items back to printed qty OR printing the add-on KOT (`markTableKotItemsPrinted`) auto-reverts to normal `.kot` and clears `addonAddedAt` / `addonAddedBy` / `lastAddonItemName`.
 - **Role-Gated Cashier Toasts (`js/core.js`)**:
