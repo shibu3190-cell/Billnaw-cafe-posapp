@@ -68,6 +68,14 @@ function checkAndRolloverStaleTables(options = {}) {
             tInfo.savedTime = null;
             tInfo.cartDiscount = 0;
             tInfo.customer = null;
+            tInfo.kotPrintedMap = {};
+            tInfo.addonAddedAt = null;
+            tInfo.addonAddedBy = '';
+            tInfo.lastAddonItemName = '';
+            tInfo.readyForBillingTime = null;
+            tInfo.readyForBillingBy = null;
+            tInfo.clearedAt = now;
+            tInfo.updatedAt = now;
         }
     }
 
@@ -120,45 +128,14 @@ function renderTables() {
     for (let i = 1; i <= totalTables; i++) {
         const tInfo = tablesInfo[i];
         const tableName = getTableName(i);
-        let classes = 'table-btn';
-        let statusTag = 'VACANT';
         const hasItems = tInfo && tInfo.items && tInfo.items.length > 0;
-        if (hasItems) {
-            if (tInfo.status === 'ready_for_billing') {
-                classes += ' ready-billing';
-                statusTag = 'BILL READY';
-            } else if (tInfo.status === 'billed' || tInfo.status === 'served') {
-                classes += ' billed';
-                statusTag = 'BILLED';
-            } else {
-                classes += ' occupied';
-                if (tInfo.status === 'alert') {
-                    classes += ' alert';
-                } else if (tInfo.status === 'saved' || tInfo.status === 'kot') {
-                    classes += ' kot';
-                }
-                const elapsedMinutes = tInfo.savedTime 
-                    ? Math.max(1, Math.floor((Date.now() - tInfo.savedTime) / 60000)) 
-                    : 1;
-                let formattedTimer = `${elapsedMinutes}m`;
-                if (elapsedMinutes >= 1440) {
-                    formattedTimer = 'Yesterday';
-                    classes += ' stale-table';
-                } else if (elapsedMinutes >= 60) {
-                    const hrs = Math.floor(elapsedMinutes / 60);
-                    const mins = elapsedMinutes % 60;
-                    formattedTimer = `${hrs}h ${mins}m`;
-                }
-                statusTag = formattedTimer;
-            }
-        } else {
-            classes += ' empty';
-            statusTag = 'VACANT';
-        }
+        const vState = getTableVisualState(i, tInfo);
+        let classes = vState.classes;
+        const statusTag = vState.statusTag;
         if (i === activeTable) classes += ' selected';
         
         const itemCount = hasItems 
-            ? tInfo.items.reduce((s, it) => s + it.qty, 0) 
+            ? tInfo.items.reduce((s, it) => s + (Number(it?.qty) || 0), 0) 
             : 0;
         const countBadge = itemCount > 0 ? `<span class="table-item-badge">${itemCount}</span>` : '';
 
@@ -276,38 +253,10 @@ function renderTablesView(filter) {
                 const sub = tInfo.items.reduce((s, it) => s + ((it.price || 0) * (it.qty || 1)), 0);
                 totals = { finalTotal: sub };
             }
-            
-            if (tInfo.status === 'ready_for_billing') {
-                classes += ' ready-billing';
-                statusTag = 'BILL READY';
-            } else if (tInfo.status === 'billed' || tInfo.status === 'served') {
-                classes += ' billed';
-                statusTag = 'BILLED';
-            } else {
-                classes += ' occupied';
-                if (tInfo.status === 'alert') {
-                    classes += ' alert';
-                } else if (tInfo.status === 'saved' || tInfo.status === 'kot') {
-                    classes += ' kot';
-                }
-                const elapsedMinutes = tInfo.savedTime 
-                    ? Math.max(1, Math.floor((Date.now() - tInfo.savedTime) / 60000)) 
-                    : 1;
-                let formattedTimer = `${elapsedMinutes}m`;
-                if (elapsedMinutes >= 1440) {
-                    formattedTimer = 'Yesterday';
-                    classes += ' stale-table';
-                } else if (elapsedMinutes >= 60) {
-                    const hrs = Math.floor(elapsedMinutes / 60);
-                    const mins = elapsedMinutes % 60;
-                    formattedTimer = `${hrs}h ${mins}m`;
-                }
-                statusTag = formattedTimer;
-            }
-        } else {
-            classes += ' empty';
-            statusTag = 'VACANT';
         }
+        const vState = getTableVisualState(i, tInfo);
+        classes = vState.classes + ' table-view-card';
+        statusTag = vState.statusTag;
         
         if (i === activeTable) classes += ' selected';
         
@@ -317,7 +266,7 @@ function renderTablesView(filter) {
         if (currentFilter === 'vacant' && hasItems) continue;
         
         const itemCount = hasItems 
-            ? tInfo.items.reduce((s, it) => s + it.qty, 0) 
+            ? tInfo.items.reduce((s, it) => s + (Number(it?.qty) || 0), 0) 
             : 0;
         const countBadge = itemCount > 0 ? `<span class="table-item-badge">${itemCount}</span>` : '';
         const amountDisplay = hasItems ? `₹ ${totals.finalTotal.toFixed(2)}` : 'Vacant';
@@ -435,17 +384,15 @@ function updateTableOrderFloatingBar() {
     const totalQty = tInfo.items.reduce((s, it) => s + (Number(it.qty) || 1), 0);
     if (countEl) countEl.innerText = `${totalQty} ${totalQty === 1 ? 'ITEM' : 'ITEMS'}`;
     
-    let statusText = 'OCCUPIED';
-    if (tInfo.status === 'ready_for_billing') statusText = 'BILL READY';
-    else if (tInfo.status === 'billed' || tInfo.status === 'served') statusText = 'BILLED';
-    else if (tInfo.status === 'saved' || tInfo.status === 'kot') statusText = 'KOT SENT';
+    const vState = getTableVisualState(curT, tInfo);
+    const statusText = vState.floatingStatusText;
     
     if (tagEl) {
         tagEl.innerText = statusText;
-        tagEl.className = 'tofb-status-tag ' + (tInfo.status === 'ready_for_billing' ? 'ready-billing' : 'occupied');
+        tagEl.className = 'tofb-status-tag ' + vState.floatingTagClass;
     }
     
-    const waiter = tInfo.readyForBillingBy || tInfo.serverName || '';
+    const waiter = tInfo.readyForBillingBy || tInfo.addonAddedBy || tInfo.serverName || '';
     if (serverEl) {
         if (waiter) {
             serverEl.innerText = `• Server: ${waiter}`;
@@ -585,40 +532,9 @@ function syncTableUI() {
 
         const tBtn = document.getElementById(`table-btn-${i}`);
         if (tBtn) {
-            let classes = 'table-btn';
-            let statusTag = 'VACANT';
-            if (hasItems) {
-                if (tInfo.status === 'ready_for_billing') {
-                    classes += ' ready-billing';
-                    statusTag = 'BILL READY';
-                } else if (tInfo.status === 'billed' || tInfo.status === 'served') {
-                    classes += ' billed';
-                    statusTag = 'BILLED';
-                } else {
-                    classes += ' occupied';
-                    if (tInfo.status === 'alert') {
-                        classes += ' alert';
-                    } else if (tInfo.status === 'saved' || tInfo.status === 'kot') {
-                        classes += ' kot';
-                    }
-                    const elapsedMinutes = tInfo.savedTime 
-                        ? Math.max(1, Math.floor((Date.now() - tInfo.savedTime) / 60000)) 
-                        : 1;
-                    let formattedTimer = `${elapsedMinutes}m`;
-                    if (elapsedMinutes >= 1440) {
-                        formattedTimer = 'Yesterday';
-                        classes += ' stale-table';
-                    } else if (elapsedMinutes >= 60) {
-                        const hrs = Math.floor(elapsedMinutes / 60);
-                        const mins = elapsedMinutes % 60;
-                        formattedTimer = `${hrs}h ${mins}m`;
-                    }
-                    statusTag = formattedTimer;
-                }
-            } else {
-                classes += ' empty';
-                statusTag = 'VACANT';
-            }
+            const vState = getTableVisualState(i, tInfo);
+            let classes = vState.classes;
+            const statusTag = vState.statusTag;
             if (i === activeTable) classes += ' selected';
             if (tBtn.className !== classes) tBtn.className = classes;
 
@@ -634,7 +550,7 @@ function syncTableUI() {
 
             // Item count badge update
             const itemCount = hasItems 
-                ? tInfo.items.reduce((s, it) => s + it.qty, 0) 
+                ? tInfo.items.reduce((s, it) => s + (Number(it?.qty) || 0), 0) 
                 : 0;
             const existingBadge = tBtn.querySelector('.table-item-badge');
             if (itemCount > 0) {
@@ -686,6 +602,34 @@ function syncTableUI() {
     // Sync Floor Table View if active
     if (document.getElementById('tables')?.classList.contains('active')) {
         if (typeof renderTablesView === 'function') renderTablesView();
+    }
+
+    // Live-refresh open checkout modal if active table changed remotely (e.g. add-on item arrived mid-checkout)
+    const openCheckoutEl = document.getElementById('checkoutModal');
+    if (openCheckoutEl && openCheckoutEl.style.display === 'flex') {
+        const activeTInfo = tablesInfo[activeTable];
+        if (activeTInfo && Array.isArray(activeTInfo.items) && activeTInfo.items.length > 0 && typeof calculateOrderTotals === 'function') {
+            const liveTotals = calculateOrderTotals(activeTInfo.items, activeTInfo.discount);
+            const liveTotEl = document.getElementById('checkoutTotal');
+            if (liveTotEl) liveTotEl.innerText = liveTotals.finalTotal.toFixed(2);
+            const liveItemsEl = document.getElementById('checkoutTotalItems');
+            if (liveItemsEl) liveItemsEl.innerText = activeTInfo.items.length;
+            const liveAddonBanner = document.getElementById('checkoutAddonNoticeBanner');
+            const liveAddonText = document.getElementById('checkoutAddonNoticeText');
+            if (liveAddonBanner) {
+                const liveAddon = hasUnprintedAddonItems(activeTInfo);
+                if (liveAddon.hasAddon) {
+                    liveAddonBanner.style.display = 'flex';
+                    if (liveAddonText) liveAddonText.innerText = `Includes unprinted add-on items (${liveAddon.unprintedCount} qty)`;
+                } else {
+                    liveAddonBanner.style.display = 'none';
+                }
+            }
+            const cashInput = document.getElementById('checkoutCashTenderedInput');
+            if (cashInput && typeof onCashTenderedChange === 'function') {
+                onCashTenderedChange(cashInput.value);
+            }
+        }
     }
 }
 window.syncTableUI = syncTableUI;
@@ -830,6 +774,9 @@ function addToCart(itemId, event) {
     if(!tInfo.savedTime) tInfo.savedTime = Date.now();
     tInfo.updatedAt = Date.now();
     tInfo.clearedAt = null;
+    if (typeof _syncTableAddonStateAfterMutation === 'function') {
+        _syncTableAddonStateAfterMutation(activeTable, tInfo, menuItem.name, true);
+    }
     debouncedPersistTables(350); 
     syncTableUI(); 
     updateCartUI(); 
@@ -874,11 +821,21 @@ function modifyQty(itemId, delta, event) {
             tInfo.savedTime = null; 
             tInfo.lastReminder = null; 
             tInfo.kotPrintedMap = {};
+            tInfo.addonAddedAt = null;
+            tInfo.addonAddedBy = '';
+            tInfo.lastAddonItemName = '';
+            tInfo.readyForBillingTime = null;
+            tInfo.readyForBillingBy = null;
             tInfo.clearedAt = nowTs;
-        } else if (tInfo.items.length > 0 && !tInfo.savedTime) {
-            tInfo.savedTime = nowTs;
-            if (tInfo.status === 'empty') tInfo.status = 'occupied';
-            tInfo.clearedAt = null;
+        } else if (tInfo.items.length > 0) {
+            if (!tInfo.savedTime) {
+                tInfo.savedTime = nowTs;
+                if (tInfo.status === 'empty') tInfo.status = 'occupied';
+                tInfo.clearedAt = null;
+            }
+            if (typeof _syncTableAddonStateAfterMutation === 'function') {
+                _syncTableAddonStateAfterMutation(activeTable, tInfo, item.name, delta > 0);
+            }
         }
         debouncedPersistTables(350); 
         syncTableUI(); 
@@ -970,7 +927,7 @@ function clearTable() {
     if(confirm("Clear this entire order?")) {
         const nowTs = Date.now();
         const currentTName = typeof getTableName === 'function' ? getTableName(activeTable) : `Table ${activeTable}`;
-        tablesInfo[activeTable] = { items: [], status: 'empty', savedTime: null, lastReminder: null, kotPrintedMap: {}, clearedAt: nowTs, updatedAt: nowTs };
+        tablesInfo[activeTable] = { items: [], status: 'empty', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, clearedAt: nowTs, updatedAt: nowTs };
         persistTables();
         syncTableUI();
         updateCartUI();
@@ -1625,6 +1582,185 @@ setInterval(() => {
 // 3. DELTA-KOT ENGINE (Smart Incremental KOT Printing)
 // ============================================================================
 
+function hasUnprintedAddonItems(tInfo) {
+    if (!tInfo || !Array.isArray(tInfo.items) || tInfo.items.length === 0) {
+        return { hasAddon: false, unprintedCount: 0, isPriorKotOrSaved: false };
+    }
+    const printedMap = (tInfo.kotPrintedMap && typeof tInfo.kotPrintedMap === 'object' && !Array.isArray(tInfo.kotPrintedMap)) ? tInfo.kotPrintedMap : {};
+    const statusNorm = String(tInfo.status || '').trim().toLowerCase();
+    let isPriorKotOrSaved = (
+        statusNorm === 'kot' ||
+        Object.keys(printedMap).some(k => {
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') return false;
+            const v = Number(printedMap[k] || 0);
+            return Number.isFinite(v) && v > 0;
+        })
+    );
+    let unprintedCount = 0;
+
+    for (let idx = 0; idx < tInfo.items.length; idx++) {
+        const item = tInfo.items[idx];
+        if (!item || typeof item !== 'object') continue;
+        const rawOrdered = Number(item.qty ?? item.quantity ?? 0);
+        const ordered = (Number.isFinite(rawOrdered) && rawOrdered > 0) ? rawOrdered : 0;
+        const rawPrintedItem = Number(item.qtyKotPrinted || 0);
+        const printedFromItem = (Number.isFinite(rawPrintedItem) && rawPrintedItem > 0) ? rawPrintedItem : 0;
+        const idKey = (item.id !== undefined && item.id !== null) ? String(item.id) : '';
+        const nameKey = (item.name && typeof item.name === 'string') ? item.name : '';
+        let rawPrintedMap = 0;
+        if (idKey && Object.prototype.hasOwnProperty.call(printedMap, idKey)) {
+            rawPrintedMap = Number(printedMap[idKey] || 0);
+        } else if (nameKey && Object.prototype.hasOwnProperty.call(printedMap, nameKey)) {
+            rawPrintedMap = Number(printedMap[nameKey] || 0);
+        }
+        const printedFromMap = (Number.isFinite(rawPrintedMap) && rawPrintedMap > 0) ? rawPrintedMap : 0;
+        const printed = Math.max(printedFromItem, printedFromMap);
+        if (printed > 0) isPriorKotOrSaved = true;
+        if (ordered > printed) {
+            unprintedCount += (ordered - printed);
+        }
+    }
+
+    return {
+        hasAddon: Boolean(isPriorKotOrSaved && unprintedCount > 0),
+        unprintedCount,
+        isPriorKotOrSaved
+    };
+}
+window.hasUnprintedAddonItems = hasUnprintedAddonItems;
+
+function getTableVisualState(tableId, tInfo) {
+    const hasItems = Boolean(tInfo && Array.isArray(tInfo.items) && tInfo.items.length > 0);
+    if (!hasItems) {
+        return {
+            classes: 'table-btn empty',
+            cssClasses: 'table-btn empty',
+            statusTag: 'VACANT',
+            floatingStatusText: 'VACANT',
+            floatingTagClass: 'occupied',
+            isItemAdded: false,
+            unprintedCount: 0,
+            hasItems: false
+        };
+    }
+
+    const addonInfo = hasUnprintedAddonItems(tInfo);
+    if (addonInfo.hasAddon) {
+        const classes = 'table-btn occupied kot item-added';
+        return {
+            classes,
+            cssClasses: classes,
+            statusTag: 'ITEM ADDED',
+            floatingStatusText: 'ITEM ADDED',
+            floatingTagClass: 'item-added',
+            isItemAdded: true,
+            unprintedCount: addonInfo.unprintedCount,
+            hasItems: true
+        };
+    }
+
+    if (tInfo.status === 'ready_for_billing') {
+        const classes = 'table-btn ready-billing';
+        return {
+            classes,
+            cssClasses: classes,
+            statusTag: 'BILL READY',
+            floatingStatusText: 'BILL READY',
+            floatingTagClass: 'ready-billing',
+            isItemAdded: false,
+            unprintedCount: 0,
+            hasItems: true
+        };
+    }
+
+    if (tInfo.status === 'billed' || tInfo.status === 'served') {
+        const classes = 'table-btn billed';
+        return {
+            classes,
+            cssClasses: classes,
+            statusTag: 'BILLED',
+            floatingStatusText: 'BILLED',
+            floatingTagClass: 'occupied',
+            isItemAdded: false,
+            unprintedCount: 0,
+            hasItems: true
+        };
+    }
+
+    let classes = 'table-btn occupied';
+    if (tInfo.status === 'alert') {
+        classes += ' alert';
+    } else if (tInfo.status === 'saved' || tInfo.status === 'kot') {
+        classes += ' kot';
+    }
+    const savedTs = Number(tInfo.savedTime);
+    const elapsedMinutes = (Number.isFinite(savedTs) && savedTs > 0)
+        ? Math.max(1, Math.floor((Date.now() - savedTs) / 60000))
+        : 1;
+    let formattedTimer = `${elapsedMinutes}m`;
+    if (elapsedMinutes >= 1440) {
+        formattedTimer = 'Yesterday';
+        classes += ' stale-table';
+    } else if (elapsedMinutes >= 60) {
+        const hrs = Math.floor(elapsedMinutes / 60);
+        const mins = elapsedMinutes % 60;
+        formattedTimer = `${hrs}h ${mins}m`;
+    }
+
+    return {
+        classes,
+        cssClasses: classes,
+        statusTag: formattedTimer,
+        floatingStatusText: (tInfo.status === 'saved' || tInfo.status === 'kot') ? 'KOT SENT' : 'OCCUPIED',
+        floatingTagClass: 'occupied',
+        isItemAdded: false,
+        unprintedCount: 0,
+        hasItems: true
+    };
+}
+window.getTableVisualState = getTableVisualState;
+
+function _syncTableAddonStateAfterMutation(tableId, tInfo, itemName, isIncrease) {
+    if (!tInfo || typeof tInfo !== 'object') return;
+    const addonInfo = hasUnprintedAddonItems(tInfo);
+    if (isIncrease && tInfo.status === 'ready_for_billing') {
+        tInfo.status = addonInfo.isPriorKotOrSaved ? 'kot' : 'occupied';
+        tInfo.readyForBillingTime = null;
+        tInfo.readyForBillingBy = null;
+    }
+    if (isIncrease && addonInfo.hasAddon) {
+        const nowTs = Date.now();
+        const staffObj = (typeof currentStaff !== 'undefined' && currentStaff) ? currentStaff : (typeof window !== 'undefined' ? window.currentStaff : null);
+        const staffName = (staffObj && staffObj.name) ? staffObj.name : 'Staff';
+        const cleanItemName = String(itemName || '').trim() || 'Item';
+        tInfo.addonAddedAt = nowTs;
+        tInfo.addonAddedBy = staffName;
+        tInfo.lastAddonItemName = cleanItemName;
+
+        try {
+            const mesh = (typeof posMeshChannel !== 'undefined' && posMeshChannel) ? posMeshChannel : (typeof window !== 'undefined' ? window.posMeshChannel : null);
+            if (mesh && typeof mesh.postMessage === 'function') {
+                const tableName = (typeof getTableName === 'function') ? getTableName(tableId) : `Table ${tableId}`;
+                const storeCode = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+                mesh.postMessage({
+                    type: 'ITEM_ADDED',
+                    storeCode,
+                    tableNumber: tableId,
+                    tableName,
+                    itemName: cleanItemName,
+                    staffName,
+                    addonAddedAt: nowTs,
+                    unprintedCount: addonInfo.unprintedCount
+                });
+            }
+        } catch (_) {}
+    } else if (!addonInfo.hasAddon) {
+        tInfo.addonAddedAt = null;
+        tInfo.addonAddedBy = '';
+        tInfo.lastAddonItemName = '';
+    }
+}
+
 function markTableKotItemsPrinted(tableId) {
     const tInfo = (typeof tablesInfo !== 'undefined') ? tablesInfo[tableId] : null;
     if (!tInfo || !Array.isArray(tInfo.items)) return;
@@ -1640,6 +1776,9 @@ function markTableKotItemsPrinted(tableId) {
         }
     });
     tInfo.status = 'kot';
+    tInfo.addonAddedAt = null;
+    tInfo.addonAddedBy = '';
+    tInfo.lastAddonItemName = '';
     tInfo.updatedAt = Date.now();
 }
 window.markTableKotItemsPrinted = markTableKotItemsPrinted;
@@ -2115,6 +2254,20 @@ function openCheckoutModal(bypassRoleCheck = false) {
     const cItems = document.getElementById('checkoutTotalItems'); if (cItems) cItems.innerText = tInfo.items.length;
     const cType = document.getElementById('checkoutOrderType'); if (cType) cType.value = "Dine-In"; 
 
+    const addonNoticeBanner = document.getElementById('checkoutAddonNoticeBanner');
+    const addonNoticeText = document.getElementById('checkoutAddonNoticeText');
+    if (addonNoticeBanner) {
+        const addonInfo = (typeof hasUnprintedAddonItems === 'function') ? hasUnprintedAddonItems(tInfo) : { hasAddon: false, unprintedCount: 0 };
+        if (addonInfo.hasAddon) {
+            addonNoticeBanner.style.display = 'flex';
+            if (addonNoticeText) {
+                addonNoticeText.innerText = `Includes unprinted add-on items (${addonInfo.unprintedCount} qty)`;
+            }
+        } else {
+            addonNoticeBanner.style.display = 'none';
+        }
+    }
+
     // Checkout Discount Breakdown
     const discBox = document.getElementById('checkoutDiscountBreakdown');
     const discPrompt = document.getElementById('checkoutAddDiscountPrompt');
@@ -2261,7 +2414,7 @@ function onCheckoutTableSelect(newTableNo) {
         // Target is vacant: Move / Transfer active table order to target table
         const transferTs = Date.now();
         tablesInfo[newTableNo] = { ...JSON.parse(JSON.stringify(currentTInfo)), updatedAt: transferTs, clearedAt: null };
-        tablesInfo[activeTable] = { items: [], status: 'vacant', notes: '', savedTime: null, lastReminder: null, kotPrintedMap: {}, clearedAt: transferTs, updatedAt: transferTs };
+        tablesInfo[activeTable] = { items: [], status: 'vacant', notes: '', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, clearedAt: transferTs, updatedAt: transferTs };
         activeTable = newTableNo;
         window.activeTable = newTableNo;
         persistTables();
@@ -2690,7 +2843,7 @@ async function confirmCheckout() {
         persistHistoryFirebase(newOrder); 
         if (typeof deductInventoryForOrder === 'function') deductInventoryForOrder(newOrder);
         const settledAtTs = Date.now();
-        tablesInfo[activeTable] = { items: [], status: 'empty', savedTime: null, lastReminder: null, kotPrintedMap: {}, clearedAt: settledAtTs, updatedAt: settledAtTs }; 
+        tablesInfo[activeTable] = { items: [], status: 'empty', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, clearedAt: settledAtTs, updatedAt: settledAtTs }; 
         persistTables();
         if (cModal) cModal.style.display = 'none'; 
 

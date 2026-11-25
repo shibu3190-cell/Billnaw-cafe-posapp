@@ -2005,13 +2005,67 @@ function triggerBillingReadyAlert(tableId, tableName, staffName) {
 }
 window.triggerBillingReadyAlert = triggerBillingReadyAlert;
 
+const _recentAddonAlerts = new Map();
+function triggerItemAddedAlert(tableId, tableName, itemName, staffName, addonAddedAt, opts) {
+    if (typeof isBillingAlertEligibleRole === 'function' && !isBillingAlertEligibleRole()) return;
+    const now = Date.now();
+    if (typeof addonAddedAt === 'number' && Number.isFinite(addonAddedAt) && addonAddedAt > 0 && (now - addonAddedAt) > 90000) {
+        return;
+    }
+    const key = String(tableId || tableName || 'unknown');
+    const last = _recentAddonAlerts.get(key) || 0;
+    if (now - last < 8000) return;
+    if (_recentAddonAlerts.size > 100) {
+        for (const [k, ts] of _recentAddonAlerts.entries()) {
+            if (now - ts >= 8000) _recentAddonAlerts.delete(k);
+        }
+    }
+    _recentAddonAlerts.set(key, now);
+
+    const rawName = String(tableName || (tableId ? `Table ${tableId}` : 'Table')).trim();
+    const displayTable = /^table\b/i.test(rawName) ? rawName : `Table ${rawName}`;
+    const cleanItem = String(itemName || '').trim();
+    const by = String(staffName || 'Staff').trim();
+    const itemPart = cleanItem ? `${cleanItem} added` : 'item added';
+
+    // Subtle toast notification only (reserve audio bell strictly for Ready for Billing)
+    if (typeof showToast === 'function') {
+        showToast(`${displayTable}: ${itemPart} by ${by}`, 'info');
+    }
+    if (!(opts && opts.skipSyncUI) && typeof syncTableUI === 'function') {
+        syncTableUI();
+    }
+}
+window.triggerItemAddedAlert = triggerItemAddedAlert;
+
+function clearAlertDedupeCaches() {
+    if (typeof _recentBillingAlerts !== 'undefined' && _recentBillingAlerts && typeof _recentBillingAlerts.clear === 'function') {
+        _recentBillingAlerts.clear();
+    }
+    if (typeof _recentAddonAlerts !== 'undefined' && _recentAddonAlerts && typeof _recentAddonAlerts.clear === 'function') {
+        _recentAddonAlerts.clear();
+    }
+}
+window.clearAlertDedupeCaches = clearAlertDedupeCaches;
+
 function isBillingAlertEligibleRole() {
-    if (typeof isBluetoothPrinterConnected === 'function' && isBluetoothPrinterConnected()) return true;
+    if (typeof window !== 'undefined' && window.isTerminalLocked) return false;
+    try {
+        if (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true') return false;
+    } catch (_) {}
+    if (typeof canAccessStoreData === 'function' && !canAccessStoreData()) return false;
     const activeStaffObj = (typeof window !== 'undefined' && window.currentStaff) || (typeof currentStaff !== 'undefined' ? currentStaff : null);
     const rawRole = (activeStaffObj && activeStaffObj.role)
         ? activeStaffObj.role
-        : ((typeof window !== 'undefined' && window.currentRole) ? window.currentRole : 'Admin');
+        : ((typeof window !== 'undefined' && window.currentRole) ? window.currentRole : '');
     const norm = String(rawRole || '').trim().toLowerCase();
+    if (!norm) return false;
+    const isFloorOrKitchen = (
+        norm === 'floor server' || norm === 'server' || norm === 'waiter' ||
+        norm === 'kitchen chef' || norm === 'chef' || norm === 'kitchen'
+    );
+    if (isFloorOrKitchen) return false;
+    if (typeof isBluetoothPrinterConnected === 'function' && isBluetoothPrinterConnected()) return true;
     return norm === 'cashier' || norm === 'admin' || norm === 'manager' || norm === 'owner' || norm === 'billing cashier';
 }
 
@@ -2064,21 +2118,37 @@ if (posMeshChannel) {
     posMeshChannel.onmessage = (event) => {
         const data = event?.data;
         if (!data || !data.type) return;
+        if (typeof canAccessStoreData === 'function' && !canAccessStoreData()) return;
+        if (data.storeCode && typeof getActiveStoreIdentifier === 'function') {
+            const activeStore = getActiveStoreIdentifier();
+            if (activeStore && String(data.storeCode) !== String(activeStore)) return;
+        }
         if (data.type === 'READY_FOR_BILLING') {
             if (isBillingAlertEligibleRole()) {
                 triggerBillingReadyAlert(data.tableNumber, data.tableName, data.staffName);
             }
-        } else if (data.type === 'TABLES_UPDATED' && data.tables && typeof data.tables === 'object') {
+        } else if (data.type === 'ITEM_ADDED') {
+            if (isBillingAlertEligibleRole() && typeof triggerItemAddedAlert === 'function') {
+                triggerItemAddedAlert(data.tableNumber, data.tableName, data.itemName, data.staffName, data.addonAddedAt);
+            }
+        } else if (data.type === 'TABLES_UPDATED' && data.tables && typeof data.tables === 'object' && !Array.isArray(data.tables)) {
             // Merge per-table key so partial delta broadcasts never overwrite untouched sibling tables in peer tabs
             if (!tablesInfo || typeof tablesInfo !== 'object') tablesInfo = {};
             for (const [tId, tVal] of Object.entries(data.tables)) {
-                if (tVal && typeof tVal === 'object') {
-                    tablesInfo[tId] = tVal;
+                if (tId === '__proto__' || tId === 'constructor' || tId === 'prototype') continue;
+                if (tVal && typeof tVal === 'object' && !Array.isArray(tVal)) {
+                    const nextTbl = { ...tVal };
+                    if (typeof hasUnprintedAddonItems === 'function' && !hasUnprintedAddonItems(nextTbl).hasAddon) {
+                        nextTbl.addonAddedAt = null;
+                        nextTbl.addonAddedBy = '';
+                        nextTbl.lastAddonItemName = '';
+                    }
+                    tablesInfo[tId] = nextTbl;
                     if (typeof _lastPersistedTableState === 'object' && typeof _computeTableSyncHash === 'function') {
                         _lastPersistedTableState[tId] = {
-                            hasItems: Array.isArray(tVal.items) && tVal.items.length > 0,
-                            status: tVal.status || '',
-                            hash: _computeTableSyncHash(tVal)
+                            hasItems: Array.isArray(nextTbl.items) && nextTbl.items.length > 0,
+                            status: nextTbl.status || '',
+                            hash: _computeTableSyncHash(nextTbl)
                         };
                     }
                 }
@@ -2096,8 +2166,16 @@ if (posMeshChannel) {
             if (typeof syncMenuUIQuantities === 'function') syncMenuUIQuantities();
         } else if (data.type === 'TABLE_DELTA' && data.tableId !== undefined) {
             const tId = String(data.tableId);
+            if (tId === '__proto__' || tId === 'constructor' || tId === 'prototype') return;
+            if (!data.tableData || typeof data.tableData !== 'object' || Array.isArray(data.tableData)) return;
             if (!tablesInfo || typeof tablesInfo !== 'object') tablesInfo = {};
-            tablesInfo[tId] = { ...(tablesInfo[tId] || {}), ...(data.tableData || {}) };
+            const nextDeltaTbl = { ...(tablesInfo[tId] || {}), ...data.tableData };
+            if (typeof hasUnprintedAddonItems === 'function' && !hasUnprintedAddonItems(nextDeltaTbl).hasAddon) {
+                nextDeltaTbl.addonAddedAt = null;
+                nextDeltaTbl.addonAddedBy = '';
+                nextDeltaTbl.lastAddonItemName = '';
+            }
+            tablesInfo[tId] = nextDeltaTbl;
             window.tablesInfo = tablesInfo;
             if (typeof idb !== 'undefined' && idb.set) idb.set('cafe_tables', tablesInfo);
             if (typeof renderTables === 'function') renderTables();
@@ -3093,6 +3171,7 @@ function handleRemoteFirestoreUpdate(data) {
         if (!tablesInfo || typeof tablesInfo !== 'object') tablesInfo = {};
 
         const newlyReadyTables = [];
+        const newlyAddonTables = [];
         const isAdminOrCashier = isBillingAlertEligibleRole();
         const remoteHistoryList = Array.isArray(data.history)
             ? data.history
@@ -3110,7 +3189,8 @@ function handleRemoteFirestoreUpdate(data) {
         };
 
         for (const [tId, tData] of Object.entries(data.tables)) {
-            if (!tData || typeof tData !== 'object') continue;
+            if (tId === '__proto__' || tId === 'constructor' || tId === 'prototype') continue;
+            if (!tData || typeof tData !== 'object' || Array.isArray(tData)) continue;
             const prevTable = tablesInfo[tId];
             const prevStatus = prevTable?.status;
             const newStatus = tData.status;
@@ -3142,23 +3222,34 @@ function handleRemoteFirestoreUpdate(data) {
                 }
             }
 
-            // Detect remote table transitioning to ready_for_billing
-            if (newStatus === 'ready_for_billing' && prevStatus !== 'ready_for_billing') {
-                newlyReadyTables.push({
-                    tableId: tId,
-                    tableName: tData.name || (typeof getTableName === 'function' ? getTableName(tId) : `Table ${tId}`),
-                    staffName: tData.readyForBillingBy || 'Floor Server'
-                });
-            }
-
             const rTime = Math.max(_parseTableTs(tData.updatedAt), _parseTableTs(tData.savedTime));
             const lTime = Math.max(_parseTableTs(prevTable?.updatedAt), _parseTableTs(prevTable?.savedTime));
             const useLocalAsBase = Boolean(prevTable && prevItems.length > 0 && lTime > 0 && (rTime === 0 || lTime > rTime));
+            const isRemoteClear = (remoteItems.length === 0 && (newStatus === 'empty' || newStatus === 'vacant' || newStatus === 'cleared' || newStatus === 'billed' || !newStatus));
 
             // Non-mutating clone for merge (respecting LWW base table metadata)
-            let mergedTable = prevTable
-                ? (useLocalAsBase ? { ...tData, ...prevTable } : { ...prevTable, ...tData })
-                : { ...tData };
+            let mergedTable;
+            if (isRemoteClear && !useLocalAsBase) {
+                mergedTable = {
+                    items: [],
+                    status: newStatus || 'empty',
+                    savedTime: null,
+                    lastReminder: null,
+                    kotPrintedMap: {},
+                    addonAddedAt: null,
+                    addonAddedBy: '',
+                    lastAddonItemName: '',
+                    readyForBillingTime: null,
+                    readyForBillingBy: null,
+                    clearedAt: tData.clearedAt || tData.updatedAt || Date.now(),
+                    updatedAt: tData.updatedAt || Date.now()
+                };
+                if (tData.name || prevTable?.name) mergedTable.name = tData.name || prevTable.name;
+            } else {
+                mergedTable = prevTable
+                    ? (useLocalAsBase ? { ...tData, ...prevTable } : { ...prevTable, ...tData })
+                    : { ...tData };
+            }
             if (prevTable?.clearedAt && (!remoteItems || remoteItems.length === 0) && (!prevItems || prevItems.length === 0)) {
                 const pClear = _parseTableTs(prevTable.clearedAt);
                 const rClear = _parseTableTs(tData.clearedAt);
@@ -3167,27 +3258,38 @@ function handleRemoteFirestoreUpdate(data) {
 
             // Preserve qtyKotPrinted, kotPrintedMap & frozen price snapshots across devices for running orders
             if (remoteItems.length > 0 && newStatus !== 'empty' && newStatus !== 'billed') {
-                const mergedMap = { ...(prevTable?.kotPrintedMap || {}), ...(tData.kotPrintedMap || {}) };
+                const lookupMap = Object.create(null);
+                const prevKMap = (prevTable?.kotPrintedMap && typeof prevTable.kotPrintedMap === 'object' && !Array.isArray(prevTable.kotPrintedMap)) ? prevTable.kotPrintedMap : {};
+                const remKMap = (tData.kotPrintedMap && typeof tData.kotPrintedMap === 'object' && !Array.isArray(tData.kotPrintedMap)) ? tData.kotPrintedMap : {};
+                for (const [k, v] of Object.entries(prevKMap)) {
+                    if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') lookupMap[k] = Number(v || 0);
+                }
+                for (const [k, v] of Object.entries(remKMap)) {
+                    if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') lookupMap[k] = Math.max(Number(lookupMap[k] || 0), Number(v || 0));
+                }
+                const prunedMap = {};
                 const baseItems = useLocalAsBase ? prevItems : remoteItems;
                 const otherItems = useLocalAsBase ? remoteItems : prevItems;
 
                 mergedTable.items = baseItems.map(baseItem => {
                     if (!baseItem || typeof baseItem !== 'object') return baseItem;
-                    const otherItem = otherItems.find(oi => oi && ((oi.id !== undefined && String(oi.id) === String(baseItem.id)) || oi.name === baseItem.name));
+                    const otherItem = otherItems.find(oi => oi && ((oi.id !== undefined && String(oi.id) === String(baseItem.id)) || (oi.name && baseItem.name && oi.name === baseItem.name)));
                     const lItem = useLocalAsBase ? baseItem : otherItem;
                     const rItem = useLocalAsBase ? otherItem : baseItem;
 
-                    const mapQty = Number(mergedMap[String(baseItem.id)] ?? mergedMap[baseItem.name] ?? 0);
+                    const idKey = (baseItem.id !== undefined && baseItem.id !== null) ? String(baseItem.id) : '';
+                    const nameKey = (baseItem.name && typeof baseItem.name === 'string') ? baseItem.name : '';
+                    const mapQty = Number((idKey && lookupMap[idKey] !== undefined) ? lookupMap[idKey] : ((nameKey && lookupMap[nameKey] !== undefined) ? lookupMap[nameKey] : 0));
                     const maxPrinted = Math.max(
                         Number(lItem?.qtyKotPrinted || 0),
                         Number(rItem?.qtyKotPrinted || 0),
-                        mapQty
+                        Number.isFinite(mapQty) ? mapQty : 0
                     );
                     const orderedQty = Number(baseItem.qty || baseItem.quantity || 1);
                     const clampedPrinted = maxPrinted > 0 ? Math.min(orderedQty, maxPrinted) : Number(baseItem.qtyKotPrinted || 0);
                     if (clampedPrinted > 0) {
-                        if (baseItem.id !== undefined) mergedMap[String(baseItem.id)] = clampedPrinted;
-                        if (baseItem.name) mergedMap[baseItem.name] = clampedPrinted;
+                        if (idKey && idKey !== '__proto__' && idKey !== 'constructor' && idKey !== 'prototype') prunedMap[idKey] = clampedPrinted;
+                        if (nameKey && nameKey !== '__proto__' && nameKey !== 'constructor' && nameKey !== 'prototype') prunedMap[nameKey] = clampedPrinted;
                     }
 
                     // Preserve frozen price/rate/priceSnapshotAt (earliest active order price snapshot wins)
@@ -3211,12 +3313,51 @@ function handleRemoteFirestoreUpdate(data) {
                     if (clampedPrinted > 0) nextItem.qtyKotPrinted = clampedPrinted;
                     return nextItem;
                 });
-                mergedTable.kotPrintedMap = mergedMap;
+                mergedTable.kotPrintedMap = prunedMap;
                 if (useLocalAsBase && prevTable.status) {
                     mergedTable.status = prevTable.status;
                 }
             } else if (!Array.isArray(mergedTable.items)) {
                 mergedTable.items = [];
+            }
+
+            if (String(mergedTable.status || '').trim().toLowerCase() !== 'ready_for_billing') {
+                mergedTable.readyForBillingTime = null;
+                mergedTable.readyForBillingBy = null;
+            }
+
+            // Detect remote table transitioning to ready_for_billing AFTER LWW resolution
+            if (!useLocalAsBase && mergedTable.status === 'ready_for_billing' && prevStatus !== 'ready_for_billing') {
+                newlyReadyTables.push({
+                    tableId: tId,
+                    tableName: mergedTable.name || (typeof getTableName === 'function' ? getTableName(tId) : `Table ${tId}`),
+                    staffName: mergedTable.readyForBillingBy || 'Floor Server'
+                });
+            }
+
+            if (typeof hasUnprintedAddonItems === 'function') {
+                const mergedAddon = hasUnprintedAddonItems(mergedTable);
+                if (!mergedAddon.hasAddon) {
+                    mergedTable.addonAddedAt = null;
+                    mergedTable.addonAddedBy = '';
+                    mergedTable.lastAddonItemName = '';
+                } else {
+                    const prevAddonAt = Number(prevTable?.addonAddedAt || 0);
+                    const nextAddonAt = Number(mergedTable.addonAddedAt || 0);
+                    const hadPriorTableState = Boolean(
+                        prevTable && ((Array.isArray(prevTable.items) && prevTable.items.length > 0) || prevTable.updatedAt || prevTable.clearedAt)
+                    );
+                    const isFreshAddon = !useLocalAsBase && nextAddonAt > prevAddonAt && (hadPriorTableState || (Date.now() - nextAddonAt) < 90000);
+                    if (isFreshAddon) {
+                        newlyAddonTables.push({
+                            tableId: tId,
+                            tableName: mergedTable.name || (typeof getTableName === 'function' ? getTableName(tId) : `Table ${tId}`),
+                            itemName: mergedTable.lastAddonItemName || '',
+                            staffName: mergedTable.addonAddedBy || 'Floor Server',
+                            addonAddedAt: nextAddonAt
+                        });
+                    }
+                }
             }
 
             tablesInfo[tId] = mergedTable;
@@ -3251,6 +3392,11 @@ function handleRemoteFirestoreUpdate(data) {
                         showToast(`🔔 ${t.tableName} is Ready for Billing! (${t.staffName})`, 'info');
                     }
                 }
+            });
+        }
+        if (isAdminOrCashier && newlyAddonTables.length > 0 && typeof triggerItemAddedAlert === 'function') {
+            newlyAddonTables.forEach(t => {
+                triggerItemAddedAlert(t.tableId, t.tableName, t.itemName, t.staffName, t.addonAddedAt, { skipSyncUI: true });
             });
         }
 
@@ -4140,6 +4286,7 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
             if (!tablesInfo || typeof tablesInfo !== 'object') tablesInfo = {};
             let anyApplied = false;
             const newlyReadyTables = [];
+            const newlyAddonTables = [];
             const isAdminOrCashier = typeof isBillingAlertEligibleRole === 'function' ? isBillingAlertEligibleRole() : false;
 
             for (const { id: docId, data: tData } of entries) {
@@ -4147,7 +4294,7 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                 if (tData._writerId === _syncClientInstanceId) continue;
 
                 const tId = String(tData.id || docId || '').trim();
-                if (!tId) continue;
+                if (!tId || tId === '__proto__' || tId === 'constructor' || tId === 'prototype') continue;
 
                 const prevTable = tablesInfo[tId];
                 const prevItems = Array.isArray(prevTable?.items) ? prevTable.items : [];
@@ -4179,14 +4326,6 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                 delete cleanRemote._writerId;
                 delete cleanRemote._syncedAt;
 
-                if (newStatus === 'ready_for_billing' && prevTable?.status !== 'ready_for_billing') {
-                    newlyReadyTables.push({
-                        tableId: tId,
-                        tableName: cleanRemote.name || (typeof getTableName === 'function' ? getTableName(tId) : `Table ${tId}`),
-                        staffName: cleanRemote.readyForBillingBy || 'Floor Server'
-                    });
-                }
-
                 let mergedTable;
                 if (isRemoteClear) {
                     // Clean reset on empty/cleared/billed transition: never carry over stale kotPrintedMap, notes, discount, or readyForBillingBy
@@ -4196,23 +4335,39 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                         savedTime: null,
                         lastReminder: null,
                         kotPrintedMap: {},
+                        addonAddedAt: null,
+                        addonAddedBy: '',
+                        lastAddonItemName: '',
+                        readyForBillingTime: null,
+                        readyForBillingBy: null,
                         clearedAt: cleanRemote.clearedAt || cleanRemote.updatedAt || Date.now(),
                         updatedAt: cleanRemote.updatedAt || Date.now()
                     };
                     if (cleanRemote.name || prevTable?.name) mergedTable.name = cleanRemote.name || prevTable.name;
                 } else {
                     mergedTable = prevTable ? { ...prevTable, ...cleanRemote } : { ...cleanRemote };
-                    const mergedMap = { ...(prevTable?.kotPrintedMap || {}), ...(cleanRemote.kotPrintedMap || {}) };
+                    const lookupMap = Object.create(null);
+                    const prevKMap = (prevTable?.kotPrintedMap && typeof prevTable.kotPrintedMap === 'object' && !Array.isArray(prevTable.kotPrintedMap)) ? prevTable.kotPrintedMap : {};
+                    const remKMap = (cleanRemote.kotPrintedMap && typeof cleanRemote.kotPrintedMap === 'object' && !Array.isArray(cleanRemote.kotPrintedMap)) ? cleanRemote.kotPrintedMap : {};
+                    for (const [k, v] of Object.entries(prevKMap)) {
+                        if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') lookupMap[k] = Number(v || 0);
+                    }
+                    for (const [k, v] of Object.entries(remKMap)) {
+                        if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') lookupMap[k] = Math.max(Number(lookupMap[k] || 0), Number(v || 0));
+                    }
+                    const prunedMap = {};
                     mergedTable.items = remoteItems.map((rItem) => {
                         if (!rItem || typeof rItem !== 'object') return rItem;
-                        const lItem = prevItems.find((li) => li && ((li.id !== undefined && String(li.id) === String(rItem.id)) || li.name === rItem.name));
-                        const mapQty = Number(mergedMap[String(rItem.id)] ?? mergedMap[rItem.name] ?? 0);
-                        const maxPrinted = Math.max(Number(lItem?.qtyKotPrinted || 0), Number(rItem.qtyKotPrinted || 0), mapQty);
+                        const lItem = prevItems.find((li) => li && ((li.id !== undefined && String(li.id) === String(rItem.id)) || (li.name && rItem.name && li.name === rItem.name)));
+                        const idKey = (rItem.id !== undefined && rItem.id !== null) ? String(rItem.id) : '';
+                        const nameKey = (rItem.name && typeof rItem.name === 'string') ? rItem.name : '';
+                        const mapQty = Number((idKey && lookupMap[idKey] !== undefined) ? lookupMap[idKey] : ((nameKey && lookupMap[nameKey] !== undefined) ? lookupMap[nameKey] : 0));
+                        const maxPrinted = Math.max(Number(lItem?.qtyKotPrinted || 0), Number(rItem.qtyKotPrinted || 0), Number.isFinite(mapQty) ? mapQty : 0);
                         const orderedQty = Number(rItem.qty || rItem.quantity || 1);
                         const clampedPrinted = maxPrinted > 0 ? Math.min(orderedQty, maxPrinted) : Number(rItem.qtyKotPrinted || 0);
                         if (clampedPrinted > 0) {
-                            if (rItem.id !== undefined) mergedMap[String(rItem.id)] = clampedPrinted;
-                            if (rItem.name) mergedMap[rItem.name] = clampedPrinted;
+                            if (idKey && idKey !== '__proto__' && idKey !== 'constructor' && idKey !== 'prototype') prunedMap[idKey] = clampedPrinted;
+                            if (nameKey && nameKey !== '__proto__' && nameKey !== 'constructor' && nameKey !== 'prototype') prunedMap[nameKey] = clampedPrinted;
                         }
                         let frozenPrice = rItem.price;
                         let frozenRate = rItem.rate !== undefined ? rItem.rate : rItem.price;
@@ -4229,11 +4384,51 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                         if (clampedPrinted > 0) nextItem.qtyKotPrinted = clampedPrinted;
                         return nextItem;
                     });
-                    mergedTable.kotPrintedMap = mergedMap;
+                    mergedTable.kotPrintedMap = prunedMap;
+                    if (String(mergedTable.status || '').trim().toLowerCase() !== 'ready_for_billing') {
+                        mergedTable.readyForBillingTime = null;
+                        mergedTable.readyForBillingBy = null;
+                    }
+                }
+
+                let mergedHasAddon = false;
+                if (typeof hasUnprintedAddonItems === 'function') {
+                    const mergedAddon = hasUnprintedAddonItems(mergedTable);
+                    mergedHasAddon = mergedAddon.hasAddon;
+                    if (!mergedHasAddon) {
+                        mergedTable.addonAddedAt = null;
+                        mergedTable.addonAddedBy = '';
+                        mergedTable.lastAddonItemName = '';
+                    }
                 }
 
                 const nextHash = _computeTableSyncHash(mergedTable);
                 if (_lastPersistedTableState[tId]?.hash === nextHash) continue;
+
+                if (mergedTable.status === 'ready_for_billing' && prevTable?.status !== 'ready_for_billing') {
+                    newlyReadyTables.push({
+                        tableId: tId,
+                        tableName: mergedTable.name || (typeof getTableName === 'function' ? getTableName(tId) : `Table ${tId}`),
+                        staffName: mergedTable.readyForBillingBy || 'Floor Server'
+                    });
+                }
+                if (mergedHasAddon) {
+                    const prevAddonAt = Number(prevTable?.addonAddedAt || 0);
+                    const nextAddonAt = Number(mergedTable.addonAddedAt || 0);
+                    const hadPriorTableState = Boolean(
+                        prevTable && ((Array.isArray(prevTable.items) && prevTable.items.length > 0) || prevTable.updatedAt || prevTable.clearedAt)
+                    );
+                    const isFreshAddon = nextAddonAt > prevAddonAt && (hadPriorTableState || (Date.now() - nextAddonAt) < 90000);
+                    if (isFreshAddon) {
+                        newlyAddonTables.push({
+                            tableId: tId,
+                            tableName: mergedTable.name || (typeof getTableName === 'function' ? getTableName(tId) : `Table ${tId}`),
+                            itemName: mergedTable.lastAddonItemName || '',
+                            staffName: mergedTable.addonAddedBy || 'Floor Server',
+                            addonAddedAt: nextAddonAt
+                        });
+                    }
+                }
 
                 tablesInfo[tId] = mergedTable;
                 _lastPersistedTableState[tId] = {
@@ -4263,6 +4458,11 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                         }
                     });
                 }
+                if (isAdminOrCashier && newlyAddonTables.length > 0 && typeof triggerItemAddedAlert === 'function') {
+                    newlyAddonTables.forEach((t) => {
+                        triggerItemAddedAlert(t.tableId, t.tableName, t.itemName, t.staffName, t.addonAddedAt, { skipSyncUI: true });
+                    });
+                }
             }
         }, (err) => {
             const code = err && err.code ? String(err.code) : '';
@@ -4290,6 +4490,9 @@ function _computeTableSyncHash(tbl) {
         clearedAt: tbl.clearedAt || 0,
         readyForBillingBy: tbl.readyForBillingBy || '',
         readyForBillingTime: tbl.readyForBillingTime || 0,
+        addonAddedAt: tbl.addonAddedAt || 0,
+        addonAddedBy: tbl.addonAddedBy || '',
+        lastAddonItemName: tbl.lastAddonItemName || '',
         customer: tbl.customer || '',
         customerPhone: tbl.customerPhone || '',
         discount: tbl.discount || null,
@@ -7077,6 +7280,8 @@ function clearAllTenantLocalData() {
         }
         if (typeof myClientID !== 'undefined') myClientID = null;
         if (typeof window !== 'undefined' && typeof window.clearCart === 'function') window.clearCart();
+        if (typeof _recentBillingAlerts !== 'undefined' && _recentBillingAlerts && typeof _recentBillingAlerts.clear === 'function') _recentBillingAlerts.clear();
+        if (typeof _recentAddonAlerts !== 'undefined' && _recentAddonAlerts && typeof _recentAddonAlerts.clear === 'function') _recentAddonAlerts.clear();
         if (typeof sessionStorage !== 'undefined') sessionStorage.clear();
 
         if (typeof idb !== 'undefined' && idb.clear) {

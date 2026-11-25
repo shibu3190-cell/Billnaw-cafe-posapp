@@ -525,6 +525,16 @@
         border-color: var(--em-dark, #0F3D33) !important;
         color: #FFFFFF !important;
     }
+    .tables-view-container .table-view-card.item-added {
+        background: #FEF9C3 !important;
+        border-color: #EAB308 !important;
+        color: #854D0E !important;
+        box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.65), 0 0 14px rgba(234, 179, 8, 0.55) !important;
+    }
+    .tables-view-container .table-view-card.item-added.selected {
+        border-color: #EAB308 !important;
+        box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.75), 0 0 16px rgba(234, 179, 8, 0.65) !important;
+    }
 
     /* Mobile AI Menu Review Row */
     .ai-review-item {

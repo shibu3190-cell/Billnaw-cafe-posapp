@@ -318,10 +318,31 @@ function isExplicitTableReset(tData) {
   return ['empty', 'available', 'vacant', 'cleared', 'billed'].includes(status);
 }
 
+export function isSafeTableId(key) {
+  return (
+    typeof key === 'string' &&
+    /^[A-Za-z0-9_-]{1,64}$/.test(key) &&
+    key !== '__proto__' &&
+    key !== 'constructor' &&
+    key !== 'prototype'
+  );
+}
+
+function isSafeObjectKey(key) {
+  return (
+    typeof key === 'string' &&
+    key.length > 0 &&
+    key !== '__proto__' &&
+    key !== 'constructor' &&
+    key !== 'prototype'
+  );
+}
+
 export function mergeTableEntry(existingTable, incomingTable) {
   if (!incomingTable || typeof incomingTable !== 'object' || Array.isArray(incomingTable)) {
     return existingTable ?? incomingTable;
   }
+
   if (!existingTable || typeof existingTable !== 'object' || Array.isArray(existingTable)) {
     return { ...incomingTable };
   }
@@ -341,7 +362,12 @@ export function mergeTableEntry(existingTable, incomingTable) {
       id: incomingTable.id ?? existingTable.id,
       name: incomingTable.name ?? existingTable.name,
       items: [],
-      kotPrintedMap: {}
+      kotPrintedMap: {},
+      addonAddedAt: null,
+      addonAddedBy: '',
+      lastAddonItemName: '',
+      readyForBillingTime: null,
+      readyForBillingBy: null
     };
   }
 
@@ -365,8 +391,14 @@ export function mergeTableEntry(existingTable, incomingTable) {
       ? incomingTable.kotPrintedMap
       : {};
 
-    const combinedLookupMap = { ...existingMap };
+    const combinedLookupMap = Object.create(null);
+    for (const [k, val] of Object.entries(existingMap)) {
+      if (!isSafeObjectKey(k)) continue;
+      const nPrev = Number(val || 0);
+      if (Number.isFinite(nPrev) && nPrev > 0) combinedLookupMap[k] = nPrev;
+    }
     for (const [k, val] of Object.entries(incomingMap)) {
+      if (!isSafeObjectKey(k)) continue;
       const nPrev = Number(combinedLookupMap[k] || 0);
       const nInc = Number(val || 0);
       combinedLookupMap[k] = Math.max(Number.isFinite(nPrev) ? nPrev : 0, Number.isFinite(nInc) ? nInc : 0);
@@ -386,8 +418,8 @@ export function mergeTableEntry(existingTable, incomingTable) {
       const qty = (Number.isFinite(rawQty) && rawQty >= 0) ? rawQty : 1;
       const prevPrinted = Number(prevItem?.qtyKotPrinted || 0);
       const incPrinted = Number(item.qtyKotPrinted || 0);
-      const mapById = itemIdStr ? Number(combinedLookupMap[itemIdStr] ?? 0) : 0;
-      const mapByName = item.name ? Number(combinedLookupMap[item.name] ?? 0) : 0;
+      const mapById = (itemIdStr && isSafeObjectKey(itemIdStr)) ? Number(combinedLookupMap[itemIdStr] ?? 0) : 0;
+      const mapByName = (item.name && isSafeObjectKey(item.name)) ? Number(combinedLookupMap[item.name] ?? 0) : 0;
       const maxPrinted = Math.max(
         Number.isFinite(prevPrinted) ? prevPrinted : 0,
         Number.isFinite(incPrinted) ? incPrinted : 0,
@@ -397,14 +429,20 @@ export function mergeTableEntry(existingTable, incomingTable) {
 
       if (maxPrinted > 0) {
         const clamped = Math.min(qty, maxPrinted);
-        if (itemIdStr) prunedMap[itemIdStr] = Math.max(prunedMap[itemIdStr] || 0, clamped);
-        if (item.name) prunedMap[item.name] = Math.max(prunedMap[item.name] || 0, clamped);
+        if (itemIdStr && isSafeObjectKey(itemIdStr)) prunedMap[itemIdStr] = Math.max(prunedMap[itemIdStr] || 0, clamped);
+        if (item.name && isSafeObjectKey(item.name)) prunedMap[item.name] = Math.max(prunedMap[item.name] || 0, clamped);
         return { ...item, qtyKotPrinted: clamped };
       }
       return { ...item };
     });
 
-    const anyKotPrinted = mergedItems.some(it => Number(it?.qtyKotPrinted || 0) > 0);
+    const anyKotPrinted = mergedItems.some(it => it && typeof it === 'object' && Number(it.qtyKotPrinted || 0) > 0);
+    const hasUnprintedQty = mergedItems.some(it => {
+      if (!it || typeof it !== 'object') return false;
+      const q = Number(it.qty ?? it.quantity ?? 1);
+      const p = Number(it.qtyKotPrinted || 0);
+      return Number.isFinite(q) && Number.isFinite(p) && q > p;
+    });
     const existingStatus = String(existingTable.status || '').trim().toLowerCase();
     const incomingStatus = String(incomingTable.status || '').trim().toLowerCase();
     let finalStatus = baseTable.status ?? otherTable.status;
@@ -412,13 +450,23 @@ export function mergeTableEntry(existingTable, incomingTable) {
       finalStatus = 'kot';
     }
 
-    return {
+    const mergedResult = {
       ...otherTable,
       ...baseTable,
       status: finalStatus,
       items: mergedItems,
       kotPrintedMap: prunedMap
     };
+    if (String(finalStatus || '').trim().toLowerCase() !== 'ready_for_billing') {
+      mergedResult.readyForBillingTime = null;
+      mergedResult.readyForBillingBy = null;
+    }
+    if (!hasUnprintedQty) {
+      mergedResult.addonAddedAt = null;
+      mergedResult.addonAddedBy = '';
+      mergedResult.lastAddonItemName = '';
+    }
+    return mergedResult;
   }
 
   if (existingItems.length > 0 && existingTs !== null && (incomingTs === null || incomingTs < existingTs)) {
@@ -679,7 +727,9 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
   let perTableMaskKeys = [];
   if (hasTablesPayload) {
     const hasAuthoritativeExistingTables = rootReadSucceeded || Boolean(cachedStore?.tables && typeof cachedStore.tables === 'object' && Object.keys(cachedStore.tables).length > 0);
-    const incomingTableKeys = Object.keys(payload.tables).filter(k => payload.tables[k] !== undefined && payload.tables[k] !== null);
+    const incomingTableKeys = Object.keys(payload.tables).filter(
+      k => isSafeTableId(k) && payload.tables[k] !== undefined && payload.tables[k] !== null && !Array.isArray(payload.tables[k])
+    );
     const allKeysDotSafe = incomingTableKeys.length > 0 && incomingTableKeys.every(k => /^[A-Za-z0-9_]+$/.test(k));
 
     if (!payload.replaceTables && !hasAuthoritativeExistingTables && allKeysDotSafe) {
@@ -687,22 +737,24 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
       // Use Firestore per-table dot-path field masks (tables.<tId>) so we NEVER wipe other occupied tables!
       mergedTables = {};
       for (const tId of incomingTableKeys) {
-        mergedTables[tId] = { ...payload.tables[tId] };
+        mergedTables[tId] = (typeof payload.tables[tId] === 'object') ? { ...payload.tables[tId] } : payload.tables[tId];
       }
       usePerTableDotMask = true;
       perTableMaskKeys = incomingTableKeys;
       fieldsToPatch.tables = mergedTables;
-    } else {
+    } else if (incomingTableKeys.length > 0) {
       const existingTablesRaw = (cachedStore?._quotaFallbackActive && cachedStore.tables)
         ? cachedStore.tables
         : (existingRootFields?.tables ? firestoreValueToJson(existingRootFields.tables) : (cachedStore?.tables || {}));
-      mergedTables = (existingTablesRaw && typeof existingTablesRaw === 'object' && !Array.isArray(existingTablesRaw))
-        ? { ...existingTablesRaw }
-        : {};
-      for (const [tId, tData] of Object.entries(payload.tables)) {
-        if (tData !== undefined && tData !== null) {
-          mergedTables[tId] = mergeTableEntry(mergedTables[tId], tData);
+      mergedTables = {};
+      if (existingTablesRaw && typeof existingTablesRaw === 'object' && !Array.isArray(existingTablesRaw)) {
+        for (const [eKey, eVal] of Object.entries(existingTablesRaw)) {
+          if (isSafeTableId(eKey)) mergedTables[eKey] = eVal;
         }
+      }
+      for (const tId of incomingTableKeys) {
+        const tData = payload.tables[tId];
+        mergedTables[tId] = mergeTableEntry(mergedTables[tId], tData);
       }
       fieldsToPatch.tables = mergedTables;
     }
@@ -1045,10 +1097,11 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
   // 3. Sync Tables Subcollection (/{collection}/{storeCode}/tables/{tableId})
   if (hasTablesPayload) {
     for (const [tId, tData] of Object.entries(payload.tables)) {
-      if (tData !== undefined && tData !== null) {
-        const mergedTData = (mergedTables && mergedTables[tId] !== undefined) ? mergedTables[tId] : tData;
+      if (!isSafeTableId(tId)) continue;
+      if (tData !== undefined && tData !== null && !Array.isArray(tData)) {
+        const mergedTData = (mergedTables && Object.prototype.hasOwnProperty.call(mergedTables, tId)) ? mergedTables[tId] : tData;
         const tableDocUrl = `${base}/${collection}/${encodeURIComponent(code)}/tables/${encodeURIComponent(tId)}`;
-        const itemPayload = (typeof mergedTData === 'object')
+        const itemPayload = (typeof mergedTData === 'object' && !Array.isArray(mergedTData))
           ? { id: String(tId), ...mergedTData, updatedAt: timestamp }
           : { id: String(tId), status: mergedTData, updatedAt: timestamp };
         postRootTasks.push(

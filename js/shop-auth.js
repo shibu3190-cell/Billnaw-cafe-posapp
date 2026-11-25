@@ -1704,6 +1704,10 @@
             window.currentSessionId = null;
             window.currentStaff = null;
             window.currentRole = null;
+            window._spotCheckoutOverrideActive = false;
+            if (typeof window.clearAlertDedupeCaches === 'function') {
+                window.clearAlertDedupeCaches();
+            }
             if (typeof sessionStorage !== 'undefined') {
                 sessionStorage.clear();
             }

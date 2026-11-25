@@ -61,7 +61,11 @@ test('js/core.js posMeshChannel triggers billing ready alert for Admin/Cashier/M
 });
 
 test('js/core.js handleRemoteFirestoreUpdate detects remote ready_for_billing transition and fires alert', () => {
-    assert.ok(coreJs.includes("newStatus === 'ready_for_billing' && prevStatus !== 'ready_for_billing'"), 'Must detect table transition to ready_for_billing');
+    assert.ok(
+      coreJs.includes("mergedTable.status === 'ready_for_billing' && prevStatus !== 'ready_for_billing'") ||
+      coreJs.includes("newStatus === 'ready_for_billing' && prevStatus !== 'ready_for_billing'"),
+      'Must detect table transition to ready_for_billing'
+    );
     assert.ok(coreJs.includes('triggerBillingReadyAlert(t.tableId'), 'Must trigger alert for newly ready tables on Firestore snapshot');
 });
 
