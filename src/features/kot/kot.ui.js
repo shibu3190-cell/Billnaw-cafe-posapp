@@ -87,8 +87,9 @@ export class KotUI {
 
     showToast(`Ticket #${res.data.kot_id} sent to kitchen!`, 'success');
 
-    if (typeof window !== 'undefined' && typeof window.persistAllToFirestore === 'function') {
-      window.persistAllToFirestore();
+    if (typeof window !== 'undefined') {
+      if (typeof window.persistKots === 'function') window.persistKots();
+      else if (typeof window.persistTables === 'function') window.persistTables();
     }
 
     return { success: true, kot: res.data };
@@ -106,8 +107,9 @@ export class KotUI {
       target.status = newStatus;
       this.render();
     }
-    if (typeof window !== 'undefined' && typeof window.persistAllToFirestore === 'function') {
-      window.persistAllToFirestore();
+    if (typeof window !== 'undefined') {
+      if (typeof window.persistKots === 'function') window.persistKots();
+      else if (typeof window.persistTables === 'function') window.persistTables();
     }
   }
 
@@ -123,8 +125,9 @@ export class KotUI {
       target.status = 'CANCELLED';
       this.render();
     }
-    if (typeof window !== 'undefined' && typeof window.persistAllToFirestore === 'function') {
-      window.persistAllToFirestore();
+    if (typeof window !== 'undefined') {
+      if (typeof window.persistKots === 'function') window.persistKots();
+      else if (typeof window.persistTables === 'function') window.persistTables();
     }
     return true;
   }

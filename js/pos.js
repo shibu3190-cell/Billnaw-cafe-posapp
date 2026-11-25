@@ -1698,6 +1698,7 @@ function computeKotDelta(tableId) {
 window.computeKotDelta = computeKotDelta;
 
 let _pendingKotRelayPayload = null;
+let _pendingKotRollbackState = null;
 
 function promptKotRelayFallback(kotPayload) {
     _pendingKotRelayPayload = kotPayload;
@@ -1707,26 +1708,72 @@ function promptKotRelayFallback(kotPayload) {
     }
 }
 
+function _restorePendingKotRollback(snap, toastMsg) {
+    if (!snap) return;
+    try {
+        const tbl = (typeof tablesInfo !== 'undefined') ? tablesInfo[snap.activeTable] : null;
+        if (tbl) {
+            tbl.items = snap.items;
+            tbl.kotPrintedMap = snap.kotPrintedMap;
+            tbl.status = snap.status || 'saved';
+            tbl.updatedAt = Date.now();
+        }
+        const rawK = localStorage.getItem('billnaw_active_kots');
+        if (rawK && snap.kotId) {
+            const list = JSON.parse(rawK);
+            if (Array.isArray(list)) {
+                localStorage.setItem('billnaw_active_kots', JSON.stringify(list.filter(k => k && k.kot_id !== snap.kotId)));
+            }
+        }
+        if (typeof persistTables === 'function') persistTables();
+        if (typeof syncTableUI === 'function') syncTableUI();
+        if (typeof updateCartUI === 'function') updateCartUI();
+        if (window.kotUIInstance && typeof window.kotUIInstance.loadKots === 'function') window.kotUIInstance.loadKots();
+        if (toastMsg && typeof showToast === 'function') showToast(toastMsg, 'info');
+    } catch (_) {}
+}
+
 async function confirmKotRelayFallback() {
     const modal = document.getElementById('kotRelayFallbackModal');
     if (modal) modal.style.display = 'none';
 
     if (!_pendingKotRelayPayload) return;
     const payload = _pendingKotRelayPayload;
+    const rollbackSnap = _pendingKotRollbackState;
     _pendingKotRelayPayload = null;
+    _pendingKotRollbackState = null;
 
     const cloudEnqueue = window.enqueueCloudKotPrintJob || (window.ThermalPrinterBridge && window.ThermalPrinterBridge.enqueueCloudKotPrintJob);
-    if (typeof cloudEnqueue === 'function') {
-        try {
-            const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (window.shopProfile && window.shopProfile.id) || 'default_shop';
-            await cloudEnqueue(payload, { shopId });
-            if (typeof showToast === 'function') {
-                showToast("KOT queued to Cashier device!", 'success');
-            }
-        } catch (err) {
-            console.error("Cloud print relay enqueue failed:", err);
-            if (typeof showToast === 'function') showToast("Failed to queue KOT to Cashier.", 'error');
+    if (typeof cloudEnqueue !== 'function') {
+        _restorePendingKotRollback(rollbackSnap, null);
+        if (typeof showToast === 'function') showToast("Cloud relay unavailable — KOT rolled back for retry.", 'error');
+        return;
+    }
+    try {
+        const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (window.shopProfile && window.shopProfile.id) || 'default_shop';
+        await cloudEnqueue(payload, { shopId });
+        if (typeof showToast === 'function') {
+            showToast("KOT queued to Cashier device!", 'success');
         }
+        if (rollbackSnap && rollbackSnap.deferredDispatch) {
+            const d = rollbackSnap.deferredDispatch;
+            if (typeof persistTables === 'function') persistTables();
+            if (typeof syncTableUI === 'function') syncTableUI();
+            if (typeof updateCartUI === 'function') updateCartUI();
+            if (window.kotUIInstance && typeof window.kotUIInstance.handleDispatchKot === 'function') {
+                await window.kotUIInstance.handleDispatchKot(d.currentTableName, d.newKot.items, d.notes || '', d.newKot);
+            } else {
+                window.dispatchEvent(new CustomEvent('billnaw:kot-created', { detail: { kot: d.newKot } }));
+                if (typeof playKdsAudioChime === 'function') playKdsAudioChime();
+            }
+            if (typeof posMeshChannel !== 'undefined' && posMeshChannel && typeof posMeshChannel.postMessage === 'function') {
+                try { posMeshChannel.postMessage({ type: 'KOT_DISPATCHED', kot: d.newKot, kotNo: d.kotNo }); } catch(_) {}
+            }
+        }
+    } catch (err) {
+        console.error("Cloud print relay enqueue failed:", err);
+        _restorePendingKotRollback(rollbackSnap, null);
+        if (typeof showToast === 'function') showToast("Failed to queue KOT to Cashier — items kept pending for retry.", 'error');
     }
 }
 
@@ -1734,6 +1781,11 @@ function cancelKotRelayFallback() {
     _pendingKotRelayPayload = null;
     const modal = document.getElementById('kotRelayFallbackModal');
     if (modal) modal.style.display = 'none';
+    if (_pendingKotRollbackState) {
+        const snap = _pendingKotRollbackState;
+        _pendingKotRollbackState = null;
+        _restorePendingKotRollback(snap, 'KOT cancelled — items remain pending for next KOT.');
+    }
 }
 
 window.promptKotRelayFallback = promptKotRelayFallback;
@@ -2399,7 +2451,6 @@ async function confirmCheckout() {
             : '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px; vertical-align: middle;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg><span>Generating Receipt...</span>';
     }
     const cModal = document.getElementById('checkoutModal');
-    if (cModal) cModal.style.display = 'none';
     
     const itemNames = tInfo.items.map(i => `${i.name} (x${i.qty})`).join(', ');
 
@@ -2427,12 +2478,6 @@ async function confirmCheckout() {
             Number((shopProfile && shopProfile.lastBillNo) || 0) || 0
         );
         const generatedBillNo = Math.max(currentStartNo, highestExistingBill + 1, persistedLastBillNo + 1);
-        if (typeof recordHighestBillNumber === 'function') {
-            recordHighestBillNumber(generatedBillNo);
-        } else {
-            try { localStorage.setItem('billnaw_last_bill_no', String(generatedBillNo)); } catch (_) {}
-            if (shopProfile) shopProfile.lastBillNo = generatedBillNo;
-        }
 
         const nowTs = Date.now();
         if (typeof window !== 'undefined') {
@@ -2632,12 +2677,22 @@ async function confirmCheckout() {
             idb.set('cafe_menu', menuItems);
         }
         orderHistory.unshift(newOrder); 
-        persistHistoryFirebase(newOrder); 
+        if (typeof saveToLocal === 'function') {
+            try { saveToLocal(); } catch (_) {}
+        }
+        if (typeof recordHighestBillNumber === 'function') {
+            recordHighestBillNumber(generatedBillNo);
+        } else {
+            try { localStorage.setItem('billnaw_last_bill_no', String(generatedBillNo)); } catch (_) {}
+            if (shopProfile) shopProfile.lastBillNo = generatedBillNo;
+        }
         if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
+        persistHistoryFirebase(newOrder); 
         if (typeof deductInventoryForOrder === 'function') deductInventoryForOrder(newOrder);
         const settledAtTs = Date.now();
         tablesInfo[activeTable] = { items: [], status: 'empty', savedTime: null, lastReminder: null, kotPrintedMap: {}, clearedAt: settledAtTs, updatedAt: settledAtTs }; 
-        persistTables(); 
+        persistTables();
+        if (cModal) cModal.style.display = 'none'; 
 
         // Mark any active KOT for this settled table as SERVED and clear from KDS
         try {
@@ -2682,7 +2737,10 @@ async function confirmCheckout() {
         updateCartUI(); 
         if (typeof syncMenuUIQuantities === 'function') syncMenuUIQuantities();
         
-        showToast("✅ Payment recorded & Table cleared.");
+        const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+        showToast(isOfflineNow
+            ? `✅ Bill #${generatedBillNo} saved locally (Offline — will auto-sync).`
+            : "✅ Payment recorded & Table cleared.");
         await sendEscPosToPrinter(newOrder);
 
     } catch (e) { 
@@ -3710,7 +3768,27 @@ async function sendEscPosToPrinter(rawOrder) {
         } 
     } catch(e) { 
         console.error(e); 
-        showToast("❌ Print Failed. Printer might be off."); 
+        try {
+            if (typeof localStorage !== 'undefined' && order) {
+                const rawFailed = localStorage.getItem('pos_failed_print_jobs');
+                const failedList = rawFailed ? JSON.parse(rawFailed) : [];
+                failedList.push({
+                    orderId: order.id,
+                    billNo: order.billNo,
+                    amount: order.amount,
+                    error: e && e.message ? e.message : 'Printer write failed',
+                    failedAt: new Date().toISOString()
+                });
+                localStorage.setItem('pos_failed_print_jobs', JSON.stringify(failedList.slice(-20)));
+            }
+            if (typeof window !== 'undefined' && order) {
+                window._lastFailedPrintOrderId = order.id;
+                if (typeof window.dispatchEvent === 'function') {
+                    window.dispatchEvent(new CustomEvent('billnaw:receipt-print-failed', { detail: { orderId: order.id, billNo: order.billNo } }));
+                }
+            }
+        } catch (_) {}
+        showToast(`⚠️ Print Failed (Bill #${order?.billNo || ''} saved). Reprint from Orders Log.`, 'warning'); 
     }
 }
 window.sendEscPosToPrinter = sendEscPosToPrinter;
@@ -4077,6 +4155,42 @@ async function processCloudKotJob(job, shopId, options = {}) {
                            (typeof localStorage !== 'undefined' ? (localStorage.getItem('billnaw_device_id') || localStorage.getItem('bongbhoj_device_id')) : null) ||
                            `kitchen_station_${Math.random().toString(36).substring(2, 8)}`;
 
+    const MAX_KOT_JOB_AGE_MS = 15 * 60 * 1000;
+    const rawCreated = job.created_at || job.createdAt || 0;
+    const jobCreatedAtPre = typeof rawCreated === 'number' ? rawCreated : (Date.parse(rawCreated) || 0);
+    const isStaleOrSettledJob = (recCreatedTs, kotRefId, tableRefName) => {
+        if (recCreatedTs > 0 && (Date.now() - recCreatedTs) > MAX_KOT_JOB_AGE_MS) {
+            return 'Expired stale KOT (>15m)';
+        }
+        try {
+            const tPool = (typeof tablesInfo !== 'undefined' && tablesInfo) ? tablesInfo : (typeof window !== 'undefined' ? window.tablesInfo : null);
+            if (tPool && tableRefName) {
+                const targetLower = String(tableRefName).trim().toLowerCase();
+                for (const [kId, tbl] of Object.entries(tPool)) {
+                    const tName = (typeof getTableName === 'function') ? String(getTableName(kId)).trim().toLowerCase() : `table ${kId}`;
+                    if (tName === targetLower || String(kId).toLowerCase() === targetLower || `table ${kId}` === targetLower) {
+                        const clearedTs = Number(tbl?.clearedAt || 0);
+                        const emptyNow = (!Array.isArray(tbl?.items) || tbl.items.length === 0) && (tbl?.status === 'empty' || tbl?.status === 'vacant');
+                        if (emptyNow && clearedTs > 0 && (recCreatedTs === 0 || clearedTs >= recCreatedTs)) {
+                            return 'Table already settled';
+                        }
+                    }
+                }
+            }
+            if (kotRefId && typeof localStorage !== 'undefined') {
+                const rawK = localStorage.getItem('billnaw_active_kots');
+                if (rawK) {
+                    const list = JSON.parse(rawK);
+                    const matched = Array.isArray(list) ? list.find(x => x && (x.kot_id === kotRefId || x.id === kotRefId)) : null;
+                    if (matched && (matched.status === 'SERVED' || matched.status === 'CANCELLED')) {
+                        return `KOT already ${matched.status}`;
+                    }
+                }
+            }
+        } catch (_) {}
+        return null;
+    };
+
     let claimedRecord = null;
     try {
         claimedRecord = await claimFn(targetDb, resolvedShopId, jobId, workerDeviceId, options);
@@ -4090,6 +4204,18 @@ async function processCloudKotJob(job, shopId, options = {}) {
     if (!claimedRecord) {
         _kotJobProcessingSet.delete(jobId);
         return { success: false, jobId, error: 'Claim returned null record' };
+    }
+
+    const recCreatedRaw = claimedRecord.created_at || claimedRecord.createdAt || jobCreatedAtPre || 0;
+    const recCreatedTs = typeof recCreatedRaw === 'number' ? recCreatedRaw : (Date.parse(recCreatedRaw) || 0);
+    const skipReason = isStaleOrSettledJob(recCreatedTs, claimedRecord.kotId || job.kotId, claimedRecord.tableNo || claimedRecord.table || job.tableNo);
+    if (skipReason) {
+        console.info(`[CloudKotConsumer] Skipping job ${jobId}: ${skipReason}`);
+        try {
+            await completeFn(targetDb, resolvedShopId, jobId, false, skipReason, { ...options, attempts: 99 });
+        } catch (_) {}
+        setTimeout(() => _kotJobProcessingSet.delete(jobId), 60000);
+        return { success: false, jobId, status: 'failed', error: skipReason };
     }
 
     console.info(`[CloudKotConsumer] Claimed job ${jobId} for table ${claimedRecord.tableNo || job.tableNo}`);
@@ -4342,12 +4468,25 @@ async function printKitchenTicket() {
         }
 
         const kotNo = (typeof getNextUnifiedKotNumber === 'function') ? getNextUnifiedKotNumber() : 1;
-        const kotId = `KOT-${kotNo}`;
+        const rawDev = (typeof getOrCreateDeviceId === 'function')
+            ? getOrCreateDeviceId()
+            : (typeof localStorage !== 'undefined' ? (localStorage.getItem('billnaw_device_id') || '') : '');
+        const devTag = rawDev ? String(rawDev).replace(/[^A-Za-z0-9]/g, '').slice(-4).toUpperCase() : '';
+        const kotId = devTag ? `KOT-${kotNo}-${devTag}` : `KOT-${kotNo}`;
         const kotDisplayNo = `KOT #${kotNo}`;
         const kotHeader = delta.isAddon ? `ADD-ON / RUNNING ORDER - TABLE ${currentTableName} (${kotDisplayNo})` : `KITCHEN ORDER TICKET - TABLE ${currentTableName} (${kotDisplayNo})`;
         const kotItemsToDispatch = (delta && Array.isArray(delta.deltaItems) && delta.deltaItems.length > 0)
             ? delta.deltaItems.map(it => ({ ...it }))
             : (tInfo?.items || []).map(it => ({ ...it }));
+
+        // Capture rollback state before marking printed in case Print Relay prompt is cancelled
+        _pendingKotRollbackState = tInfo ? {
+            activeTable,
+            kotId,
+            items: JSON.parse(JSON.stringify(tInfo.items || [])),
+            kotPrintedMap: JSON.parse(JSON.stringify(tInfo.kotPrintedMap || {})),
+            status: tInfo.status || 'saved'
+        } : null;
 
         // Stamp qtyKotPrinted & kotPrintedMap synchronously BEFORE awaiting printer/dialog to prevent snapshot race
         if (typeof markTableKotItemsPrinted === 'function') {
@@ -4387,7 +4526,21 @@ async function printKitchenTicket() {
             }
         }
 
-        await sendKotToPrinter(currentTableName, kotItemsToDispatch, { isAddon: delta.isAddon, kotHeader, kotNumber: kotNo, kotNo: kotNo, kotId: kotId, kotDisplayNo: kotDisplayNo });
+        const kotSendRes = await sendKotToPrinter(currentTableName, kotItemsToDispatch, { isAddon: delta.isAddon, kotHeader, kotNumber: kotNo, kotNo: kotNo, kotId: kotId, kotDisplayNo: kotDisplayNo });
+        if (kotSendRes && kotSendRes.prompted) {
+            if (_pendingKotRollbackState) {
+                _pendingKotRollbackState.deferredDispatch = {
+                    currentTableName,
+                    newKot,
+                    kotNo,
+                    notes: (tablesInfo[activeTable]?.notes || '')
+                };
+            }
+            const kotModal = document.getElementById('kotModal');
+            if (kotModal) kotModal.style.display = 'none';
+            return;
+        }
+        _pendingKotRollbackState = null;
 
         // Re-verify qtyKotPrinted & kotPrintedMap on live tablesInfo[activeTable] after printer/dialog resolves
         if (typeof markTableKotItemsPrinted === 'function') {

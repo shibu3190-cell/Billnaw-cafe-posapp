@@ -1650,7 +1650,7 @@
                 // R1.4 & tombstone / queue keys
                 'billnaw_menu_version', 'billnaw_deleted_menu_ids', 'billnaw_deleted_menu_names',
                 'billnaw_menu_customized', 'billnaw_offline_sync_queue', 'billnaw_deleted_staff_ids',
-                'billnaw_active_kots', 'billnaw_last_kot_no', 'billnaw_daily_summary_v1',
+                'billnaw_active_kots', 'billnaw_last_kot_no', 'billnaw_daily_summary_v1', 'billnaw_unsynced_orders',
                 // Shop profile & legacy keys
                 'billnaw_shop_name', 'billnaw_store_profile', 'billnaw_shop_phone', 'billnaw_shop_address',
                 'billnaw_shop_logo', 'billnaw_admin_pin_hash', 'billnaw_shop_fssai', 'billnaw_shop_gstin',
@@ -2572,6 +2572,14 @@
                         return Boolean(entry.tables || entry.history || entry.kots || entry.expenses || entry.customers || entry.menu);
                     });
                     if (hasActiveStorePending) {
+                        queueDrained = false;
+                    }
+                }
+                const rawUnsynced = localStorage.getItem('billnaw_unsynced_orders');
+                if (rawUnsynced) {
+                    const unsyncedList = JSON.parse(rawUnsynced);
+                    const activeCode = String((typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || localStorage.getItem('billnaw_store_code') || '').trim().toUpperCase();
+                    if (Array.isArray(unsyncedList) && unsyncedList.some(o => o && (!activeCode || !o._storeCode || String(o._storeCode).trim().toUpperCase() === activeCode))) {
                         queueDrained = false;
                     }
                 }

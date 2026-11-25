@@ -3372,11 +3372,12 @@ function handleRemoteFirestoreUpdate(data) {
         _changed.kots = true;
         try {
             const rawPrev = localStorage.getItem('billnaw_active_kots');
-            const nextKotsJson = JSON.stringify(data.kots);
+            const prevList = rawPrev ? JSON.parse(rawPrev) : [];
+            const prevIds = new Set((Array.isArray(prevList) ? prevList : []).map(k => k && (k.kot_id || k.id)).filter(Boolean));
+            const mergedKots = _mergeActiveKotsList(prevList, data.kots);
+            const nextKotsJson = JSON.stringify(mergedKots);
             if (rawPrev !== nextKotsJson) {
-                const prevList = rawPrev ? JSON.parse(rawPrev) : [];
-                const prevIds = new Set(prevList.map(k => k.kot_id || k.id));
-                const hasNewTicket = data.kots.some(k => !prevIds.has(k.kot_id || k.id) && k.status === 'PENDING');
+                const hasNewTicket = mergedKots.some(k => k && !prevIds.has(k.kot_id || k.id) && k.status === 'PENDING');
 
                 localStorage.setItem('billnaw_active_kots', nextKotsJson);
 
@@ -3404,6 +3405,38 @@ function handleRemoteFirestoreUpdate(data) {
 window.handleRemoteFirestoreUpdate = handleRemoteFirestoreUpdate;
 
 // Firestore Store Resolution & Sync Integration (Dual-path: /shops/{storeCode} and /cafes/{cafeId} with /clients/{clientId} fallback)
+function _mergeActiveKotsList(localList, remoteList) {
+    const map = new Map();
+    const parseKotTs = (k) => {
+        const raw = k && (k.updated_at || k.updatedAt || k.created_at || k.createdAt || 0);
+        if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+        const p = raw ? Date.parse(raw) : 0;
+        return Number.isFinite(p) ? p : 0;
+    };
+    const isTerminalKot = (k) => Boolean(k && (k.status === 'SERVED' || k.status === 'CANCELLED'));
+    const acceptKot = (existing, incoming) => {
+        if (!incoming) return existing;
+        if (!existing) return incoming;
+        if (isTerminalKot(existing) && !isTerminalKot(incoming)) return existing;
+        if (isTerminalKot(incoming) && !isTerminalKot(existing)) return incoming;
+        return parseKotTs(incoming) > parseKotTs(existing) ? incoming : existing;
+    };
+    (Array.isArray(localList) ? localList : []).forEach(k => {
+        if (!k) return;
+        const key = String(k.kot_id || k.id || '');
+        if (key) map.set(key, acceptKot(map.get(key), k));
+    });
+    (Array.isArray(remoteList) ? remoteList : []).forEach(k => {
+        if (!k) return;
+        const key = String(k.kot_id || k.id || '');
+        if (key) map.set(key, acceptKot(map.get(key), k));
+    });
+    return Array.from(map.values())
+        .sort((a, b) => parseKotTs(b) - parseKotTs(a))
+        .slice(0, 100);
+}
+window._mergeActiveKotsList = _mergeActiveKotsList;
+
 function getActiveStoreIdentifier() {
     let sessionStoreCode = null;
     try {
@@ -5194,6 +5227,32 @@ async function flushOfflineSyncQueue(forceImmediate = false) {
     }
 }
 
+async function _flushUnsyncedOfflineOrders(activeStoreCode) {
+    if (!activeStoreCode || typeof localStorage === 'undefined' || typeof dispatchBackendStoreSync !== 'function') return true;
+    try {
+        const rawUnsynced = localStorage.getItem('billnaw_unsynced_orders');
+        if (!rawUnsynced) return true;
+        const list = JSON.parse(rawUnsynced);
+        if (!Array.isArray(list) || list.length === 0) return true;
+        const scUpper = String(activeStoreCode).trim().toUpperCase();
+        const mine = list.filter(o => !o._storeCode || String(o._storeCode).trim().toUpperCase() === scUpper);
+        if (mine.length === 0) return true;
+        let allOk = true;
+        for (let i = 0; i < mine.length; i += 50) {
+            const batch = mine.slice(i, i + 50);
+            const ok = await dispatchBackendStoreSync({ history: batch, storeCode: activeStoreCode }, true);
+            if (ok) {
+                _markOrdersSyncedFromLocalLedger(batch);
+            } else {
+                allOk = false;
+            }
+        }
+        return allOk;
+    } catch (_) {
+        return false;
+    }
+}
+
 async function _executeOfflineSyncQueueFlush() {
     try {
         if (typeof canAccessStoreData === 'function' && !canAccessStoreData()) {
@@ -5214,10 +5273,17 @@ async function _executeOfflineSyncQueueFlush() {
             return entryCode !== '' && entryCode === String(activeStoreCode).trim().toUpperCase();
         });
         if (!matchedKey) {
-            _offlineQueueRetryCount = 0;
-            _offlineQueueBackoffMs = 0;
-            _offlineQueueNextRetryAt = 0;
-            return false;
+            const unsyncedOk = await _flushUnsyncedOfflineOrders(activeStoreCode);
+            if (unsyncedOk) {
+                _offlineQueueRetryCount = 0;
+                _offlineQueueBackoffMs = 0;
+                _offlineQueueNextRetryAt = 0;
+            } else {
+                _offlineQueueRetryCount = Math.min(6, _offlineQueueRetryCount + 1);
+                _offlineQueueBackoffMs = Math.min(60000, 2000 * Math.pow(2, _offlineQueueRetryCount - 1));
+                _offlineQueueNextRetryAt = Date.now() + _offlineQueueBackoffMs;
+            }
+            return unsyncedOk;
         }
 
         const matchedEntry = qMap[matchedKey];
@@ -5225,9 +5291,16 @@ async function _executeOfflineSyncQueueFlush() {
             console.info(`[OFFLINE SYNC] Resuming connectivity: flushing queued changes for ${activeStoreCode} to cloud...`);
             const syncResult = await dispatchBackendStoreSync({ ...matchedEntry, storeCode: activeStoreCode }, true);
             if (syncResult) {
-                _offlineQueueRetryCount = 0;
-                _offlineQueueBackoffMs = 0;
-                _offlineQueueNextRetryAt = 0;
+                const unsyncedOk = await _flushUnsyncedOfflineOrders(activeStoreCode);
+                if (unsyncedOk) {
+                    _offlineQueueRetryCount = 0;
+                    _offlineQueueBackoffMs = 0;
+                    _offlineQueueNextRetryAt = 0;
+                } else {
+                    _offlineQueueRetryCount = Math.min(6, _offlineQueueRetryCount + 1);
+                    _offlineQueueBackoffMs = Math.min(60000, 2000 * Math.pow(2, _offlineQueueRetryCount - 1));
+                    _offlineQueueNextRetryAt = Date.now() + _offlineQueueBackoffMs;
+                }
                 const activeStaffObj = (typeof window !== 'undefined' && window.currentStaff) || (typeof currentStaff !== 'undefined' ? currentStaff : null);
                 const normStaffRole = activeStaffObj && activeStaffObj.role ? String(activeStaffObj.role).trim().toLowerCase() : '';
                 const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
@@ -5262,6 +5335,9 @@ async function _executeOfflineSyncQueueFlush() {
                             });
                         } catch(e) {}
                     }
+                }
+                if (typeof unsyncedOk !== 'undefined' && !unsyncedOk) {
+                    return false;
                 }
             } else {
                 _offlineQueueRetryCount = Math.min(6, _offlineQueueRetryCount + 1);
@@ -5390,6 +5466,30 @@ async function persistAllToFirestore() {
     return didSync;
 }
 window.persistAllToFirestore = persistAllToFirestore;
+
+function persistKots() {
+    let activeKots = [];
+    try {
+        const rawK = (typeof localStorage !== 'undefined') ? localStorage.getItem('billnaw_active_kots') : null;
+        if (rawK) activeKots = JSON.parse(rawK);
+    } catch (_) {}
+    if (!Array.isArray(activeKots)) activeKots = [];
+    const cappedKots = activeKots.slice(0, 50);
+
+    if (typeof window !== 'undefined' && window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc && typeof getStoreDocRef === 'function') {
+        try {
+            const storeDocRef = getStoreDocRef();
+            if (storeDocRef) {
+                window.firestoreSetDoc(storeDocRef, { kots: cappedKots, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+            }
+        } catch (_) {}
+    }
+    if (typeof dispatchBackendStoreSync === 'function') {
+        return dispatchBackendStoreSync({ kots: cappedKots }, true);
+    }
+    return Promise.resolve(true);
+}
+window.persistKots = persistKots;
 
 function persistTables() {
     const changedTables = {};
@@ -5927,7 +6027,36 @@ function persistCustomersFirebase(newCust = null) {
 }
 window.persistCustomersFirebase = persistCustomersFirebase;
 
-async function persistHistoryFirebase(newOrder = null) { 
+function _trackUnsyncedOfflineOrder(order) {
+    if (!order || isOrderVoided(order) || typeof localStorage === 'undefined') return;
+    try {
+        const sc = (typeof getActiveStoreIdentifier === 'function') ? (getActiveStoreIdentifier() || '') : '';
+        const raw = localStorage.getItem('billnaw_unsynced_orders');
+        const list = raw ? JSON.parse(raw) : [];
+        const deduped = (Array.isArray(list) ? list : []).filter(o => o && String(o.id) !== String(order.id));
+        deduped.unshift({ ...order, _storeCode: sc });
+        localStorage.setItem('billnaw_unsynced_orders', JSON.stringify(deduped.slice(0, 200)));
+    } catch (_) {}
+}
+
+function _markOrdersSyncedFromLocalLedger(ordersBatch) {
+    if (!Array.isArray(ordersBatch) || ordersBatch.length === 0 || typeof localStorage === 'undefined') return;
+    try {
+        const raw = localStorage.getItem('billnaw_unsynced_orders');
+        if (!raw) return;
+        const list = JSON.parse(raw);
+        if (!Array.isArray(list) || list.length === 0) return;
+        const syncedIds = new Set(ordersBatch.map(o => o && String(o.id)));
+        const remaining = list.filter(o => o && !syncedIds.has(String(o.id)));
+        if (remaining.length > 0) localStorage.setItem('billnaw_unsynced_orders', JSON.stringify(remaining));
+        else localStorage.removeItem('billnaw_unsynced_orders');
+    } catch (_) {}
+}
+
+async function persistHistoryFirebase(newOrder = null) {
+    if (newOrder && !isOrderVoided(newOrder)) {
+        _trackUnsyncedOfflineOrder(newOrder);
+    } 
     if (newOrder && typeof recordHighestBillNumber === 'function') {
         recordHighestBillNumber(newOrder);
     }
@@ -6004,7 +6133,10 @@ async function persistHistoryFirebase(newOrder = null) {
     }
     if (!syncPromise) {
         syncPromise = (typeof dispatchBackendStoreSync === 'function')
-            ? dispatchBackendStoreSync({ history: cappedHistory }, true)
+            ? dispatchBackendStoreSync({ history: cappedHistory }, true).then((ok) => {
+                if (ok) _markOrdersSyncedFromLocalLedger(cappedHistory);
+                return ok;
+            })
             : Promise.resolve(true);
     }
     if (typeof posMeshChannel !== 'undefined' && posMeshChannel && typeof posMeshChannel.postMessage === 'function') {
@@ -6731,7 +6863,15 @@ function startBackgroundSync() {
     const _hasPendingOfflineQueue = () => {
         try {
             const q = (typeof readOfflineSyncQueueMap === 'function') ? readOfflineSyncQueueMap() : null;
-            return Boolean(q && Object.keys(q).length > 0);
+            if (q && Object.keys(q).length > 0) return true;
+            if (typeof localStorage !== 'undefined') {
+                const rawUnsynced = localStorage.getItem('billnaw_unsynced_orders');
+                if (rawUnsynced) {
+                    const list = JSON.parse(rawUnsynced);
+                    if (Array.isArray(list) && list.length > 0) return true;
+                }
+            }
+            return false;
         } catch (_) {
             return false;
         }
@@ -6802,7 +6942,7 @@ const TENANT_CACHE_LOCALSTORAGE_KEYS = [
     'billnaw_menu_customized', 'billnaw_offline_sync_queue',
     // Tombstones & KOT/Menu/History/POS caches
     'billnaw_deleted_staff_ids', 'billnaw_active_kots', 'billnaw_last_kot_no',
-    'billnaw_daily_summary_v1',
+    'billnaw_daily_summary_v1', 'billnaw_unsynced_orders',
     'billnaw_menu', 'billnaw_active_cart', 'billnaw_offline_orders',
     'billnaw_authorized_devices', 'billnaw_active_sessions', 'billnaw_active_staff',
     'billnaw_last_staff_id', 'billnaw_current_session_id', 'billnaw_terminal_locked',
