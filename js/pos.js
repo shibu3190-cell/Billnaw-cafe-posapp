@@ -2738,6 +2738,23 @@ async function confirmCheckout() {
             if (typeof populateCheckoutCustomerDropdown === 'function') populateCheckoutCustomerDropdown();
         }
 
+        // Persist resolved customer phone & ID on order for multi-device sync and WhatsApp bill sharing
+        const rawResolvedPhone = (matchedCustomer && matchedCustomer.phone)
+            ? matchedCustomer.phone
+            : ((newCust && newCust.phone) ? newCust.phone : cName);
+        const resolvedCustomerPhone = (typeof extractNormalizedPhone === 'function')
+            ? extractNormalizedPhone(rawResolvedPhone)
+            : '';
+        const resolvedCustomerId = (matchedCustomer && matchedCustomer.id !== undefined)
+            ? String(matchedCustomer.id)
+            : ((newCust && newCust.id !== undefined) ? String(newCust.id) : (cId ? String(cId) : ''));
+        if (resolvedCustomerPhone) {
+            newOrder.customerPhone = resolvedCustomerPhone;
+        }
+        if (resolvedCustomerId) {
+            newOrder.customerId = resolvedCustomerId;
+        }
+
         // --- KHATA / PAY LATER AUTO-RECORDING & DEBT SYNC ---
         if (pMode === 'Khata') {
             const effectiveCust = matchedCustomer || newCust;
@@ -2894,6 +2911,15 @@ async function confirmCheckout() {
         showToast(isOfflineNow
             ? `✅ Bill #${generatedBillNo} saved locally (Offline — will auto-sync).`
             : "✅ Payment recorded & Table cleared.");
+        if (resolvedCustomerPhone && typeof openWhatsAppBillLink === 'function' && typeof formatOrderBillWhatsAppText === 'function') {
+            const waOpenRes = openWhatsAppBillLink(resolvedCustomerPhone, formatOrderBillWhatsAppText(newOrder), generatedBillNo);
+            if (waOpenRes && waOpenRes.opened) {
+                newOrder.whatsappSharedAt = Date.now();
+                newOrder.whatsappShareCount = 1;
+                if (typeof saveToLocal === 'function') { try { saveToLocal(); } catch (_) {} }
+                if (typeof persistHistoryFirebase === 'function') { try { persistHistoryFirebase(newOrder); } catch (_) {} }
+            }
+        }
         await sendEscPosToPrinter(newOrder);
 
     } catch (e) { 
@@ -4748,7 +4774,8 @@ async function printKitchenTicket() {
 window.printKitchenTicket = printKitchenTicket;
 
 function reprintReceipt(orderId) { 
-    const order = orderHistory.find(o => o.id === orderId); 
+    if ((typeof window !== 'undefined' && window.isTerminalLocked) || (typeof canAccessStoreData === 'function' && !canAccessStoreData())) return;
+    const order = orderHistory.find(o => o && String(o.id) === String(orderId)); 
     if (!order || !order.rawItems) return showToast("Cannot print old order details."); 
     sendEscPosToPrinter(order); 
 }
@@ -4760,7 +4787,10 @@ window.reprintReceipt = reprintReceipt;
 let currentInvoiceOrder = null;
 
 function viewOrderInvoiceModal(orderId) {
-    const order = orderHistory.find(o => o.id === orderId);
+    if ((typeof window !== 'undefined' && window.isTerminalLocked) || (typeof canAccessStoreData === 'function' && !canAccessStoreData())) {
+        return;
+    }
+    const order = orderHistory.find(o => o && String(o.id) === String(orderId));
     if (!order) return showToast("❌ Invoice details not found.");
 
     currentInvoiceOrder = order;
@@ -5009,7 +5039,13 @@ function viewOrderInvoiceModal(orderId) {
         }
     }
 
-    // Set action buttons (Print, Edit, Void)
+    // Set action buttons (WhatsApp, Print, Edit, Void)
+    const waBtn = document.getElementById('invModalWhatsappBtn');
+    if (waBtn) {
+        waBtn.onclick = (ev) => {
+            shareOrderBillWhatsApp(order.id, ev);
+        };
+    }
     const printBtn = document.getElementById('invModalPrintBtn');
     if (printBtn) {
         printBtn.onclick = () => {
@@ -5040,6 +5076,329 @@ function closeOrderInvoiceModal() {
     if (modal) modal.style.display = 'none';
 }
 window.closeOrderInvoiceModal = closeOrderInvoiceModal;
+
+// ============================================================================
+// WHATSAPP BILL SHARE ENGINE (Reports Total Orders, Invoice Modal & Checkout)
+// ============================================================================
+
+function extractNormalizedPhone(raw) {
+    if (raw === undefined || raw === null) return '';
+    const str = String(raw).trim();
+    if (!str) return '';
+    // Reject prose containing multiple short separated numbers (e.g. "Flat 12 Block 34 Pin 567890")
+    // Match only standalone phone-shaped tokens without merging parenthesized counts like "9876543210 (2)"
+    const cleanedForScan = str.replace(/\(\s*\d{1,4}\s*\)/g, ' ');
+    const phoneMatch = cleanedForScan.match(/(?:^|[\s,:;(])(\+?\d{1,3}[\s-]?)?(0?\d{10}|\d{5}[\s-]\d{5}|\d{3,4}[\s-]\d{3}[\s-]\d{4})(?=$|[\s,;)])/);
+    if (!phoneMatch) return '';
+    const candidate = phoneMatch[0];
+    let digits = candidate.replace(/\D/g, '');
+    if (digits.length === 11 && digits.startsWith('0')) {
+        digits = digits.slice(1);
+    }
+    if (digits.length < 10 || digits.length > 15) return '';
+    if (typeof formatWhatsAppPhone === 'function') {
+        const formatted = String(formatWhatsAppPhone(digits) || '').replace(/\D/g, '');
+        if (formatted.length >= 10 && formatted.length <= 15) return formatted;
+    }
+    return digits.length === 10 ? `91${digits}` : digits;
+}
+window.extractNormalizedPhone = extractNormalizedPhone;
+
+function resolveOrderCustomerPhone(order) {
+    if (!order || typeof order !== 'object') return '';
+    const direct = extractNormalizedPhone(order.customerPhone || order.phone || '');
+    if (direct) return direct;
+
+    const pool = (typeof customersList !== 'undefined' && Array.isArray(customersList))
+        ? customersList
+        : (Array.isArray(window.customersList) ? window.customersList : []);
+
+    if (order.customerId !== undefined && order.customerId !== null && String(order.customerId).trim() !== '') {
+        const byId = pool.find(c => c && String(c.id) === String(order.customerId));
+        if (byId && byId.phone) {
+            const p = extractNormalizedPhone(byId.phone);
+            if (p) return p;
+        }
+    }
+    if (order.customer && typeof order.customer === 'string') {
+        const embedded = extractNormalizedPhone(order.customer);
+        if (embedded) return embedded;
+        const normName = order.customer.trim().toLowerCase();
+        const byName = pool.find(c => c && c.name && String(c.name).trim().toLowerCase() === normName && c.phone);
+        if (byName) {
+            const p = extractNormalizedPhone(byName.phone);
+            if (p) return p;
+        }
+    }
+    return '';
+}
+window.resolveOrderCustomerPhone = resolveOrderCustomerPhone;
+
+function _sanitizeWhatsAppLine(val) {
+    return String(val ?? '')
+        .replace(/[\r\n]+/g, ' ')
+        .replace(/[*_~`]/g, '')
+        .trim();
+}
+
+function formatOrderBillWhatsAppText(order) {
+    if (!order || typeof order !== 'object') return '';
+    const profile = (typeof shopProfile !== 'undefined' && shopProfile) ? shopProfile : (window.shopProfile || {});
+    const shopName = _sanitizeWhatsAppLine(profile.name || profile.shopName || 'Billnaw POS') || 'Billnaw POS';
+    const lines = [`*${shopName}*`];
+    if (profile.address) lines.push(_sanitizeWhatsAppLine(profile.address));
+    if (profile.phone) lines.push(`Phone: ${_sanitizeWhatsAppLine(profile.phone)}`);
+    if (profile.gstin) lines.push(`GSTIN: ${_sanitizeWhatsAppLine(profile.gstin)}`);
+    if (profile.fssai) lines.push(`FSSAI: ${_sanitizeWhatsAppLine(profile.fssai)}`);
+
+    lines.push('------------------------');
+    lines.push(`*Bill #${_sanitizeWhatsAppLine(order.billNo || order.id || '-')}*`);
+    if (order.date) lines.push(`Date: ${_sanitizeWhatsAppLine(order.date)}`);
+    const tbl = _sanitizeWhatsAppLine(order.table || order.orderType || 'Dine-In');
+    const pMode = _sanitizeWhatsAppLine(order.paymentMode || 'Cash');
+    lines.push(`Order: ${tbl} | Mode: ${pMode}`);
+    if (order.customer) lines.push(`Customer: ${_sanitizeWhatsAppLine(order.customer)}`);
+    lines.push('------------------------');
+
+    const structuredItems = Array.isArray(order.rawItems) && order.rawItems.length > 0
+        ? order.rawItems
+        : (Array.isArray(order.items) ? order.items : []);
+
+    if (structuredItems.length > 0) {
+        structuredItems.forEach((it) => {
+            if (!it || typeof it !== 'object') return;
+            const qty = Number(it.qty ?? it.quantity ?? 1) || 1;
+            const rate = Number(it.rate ?? it.price ?? it.unitPrice ?? 0) || 0;
+            const itemName = _sanitizeWhatsAppLine(it.name || it.item_name || it.menuItemName || 'Item') || 'Item';
+            const lineTotal = (qty * rate).toFixed(2);
+            lines.push(`• ${qty}x ${itemName} — Rs.${lineTotal}`);
+        });
+    } else if (typeof order.items === 'string' && order.items.trim()) {
+        lines.push(_sanitizeWhatsAppLine(order.items));
+    }
+
+    lines.push('------------------------');
+    const gross = Number(order.grossSubtotal);
+    const disc = Number(order.discountAmount || 0);
+    const tax = Number(order.tax || 0);
+    const grand = Number(order.amount || 0);
+    const gstModeNorm = String(order.gstMode || profile.gstMode || '').trim().toLowerCase();
+
+    if (Number.isFinite(gross) && gross > 0 && (disc > 0 || (tax > 0 && gstModeNorm === 'exclusive'))) {
+        lines.push(`Subtotal: Rs.${gross.toFixed(2)}`);
+    }
+    if (Number.isFinite(disc) && disc > 0) {
+        lines.push(`Discount: -Rs.${disc.toFixed(2)}`);
+    }
+    if (Number.isFinite(tax) && tax > 0) {
+        lines.push(gstModeNorm === 'inclusive' ? `Includes GST: Rs.${tax.toFixed(2)}` : `GST: Rs.${tax.toFixed(2)}`);
+    }
+    lines.push(`*Grand Total: Rs.${(Number.isFinite(grand) ? grand : 0).toFixed(2)}*`);
+
+    if (pMode.toLowerCase() === 'khata' && profile.upiId) {
+        lines.push(`UPI Pay ID: ${_sanitizeWhatsAppLine(profile.upiId)}`);
+    }
+    lines.push('');
+    lines.push('Thank you, visit again!');
+    return lines.join('\n');
+}
+window.formatOrderBillWhatsAppText = formatOrderBillWhatsAppText;
+
+function _showWhatsAppFallbackToast(waUrl, billNo) {
+    try {
+        if (typeof waUrl === 'string' && waUrl.startsWith('https://wa.me/')) {
+            let host = document.getElementById('waFallbackToastHost');
+            if (!host && document.body && typeof document.body.appendChild === 'function') {
+                host = document.createElement('div');
+                host.id = 'waFallbackToastHost';
+                host.style.cssText = 'position:fixed;bottom:84px;left:50%;transform:translateX(-50%);z-index:1000065;display:flex;flex-direction:column;gap:8px;max-width:92%;';
+                document.body.appendChild(host);
+            }
+            const targetContainer = host || document.getElementById('toast-container');
+            if (targetContainer && typeof targetContainer.appendChild === 'function') {
+                const link = document.createElement('a');
+                link.href = waUrl;
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.className = 'wa-fallback-toast-link';
+                link.textContent = `Tap to open WhatsApp for Bill #${billNo || ''}`.trim();
+                link.onclick = () => {
+                    setTimeout(() => { try { link.remove(); } catch (_) {} }, 300);
+                };
+                targetContainer.appendChild(link);
+                setTimeout(() => { try { link.remove(); } catch (_) {} }, 12000);
+                return;
+            }
+        }
+    } catch (_) {}
+    if (typeof showToast === 'function') {
+        showToast(`WhatsApp popup blocked for Bill #${billNo || ''}. Tap WhatsApp in Reports to send.`, 'info');
+    }
+}
+
+function openWhatsAppBillLink(phone, billText, billNo) {
+    const cleanPhone = phone ? extractNormalizedPhone(phone) : '';
+    const safeText = String(billText || '').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+    let encoded = '';
+    try {
+        encoded = encodeURIComponent(safeText);
+    } catch (_) {
+        encoded = encodeURIComponent(`Bill #${billNo || ''}`);
+    }
+    const waUrl = cleanPhone
+        ? `https://wa.me/${cleanPhone}?text=${encoded}`
+        : `https://wa.me/?text=${encoded}`;
+
+    let opened = null;
+    try {
+        if (typeof window !== 'undefined' && typeof window.open === 'function') {
+            // Do not pass 'noopener' in windowFeatures (spec forces null return even when unblocked);
+            // instead null out opened.opener immediately for security + accurate popup-blocker detection.
+            opened = window.open(waUrl, '_blank');
+            if (opened) {
+                try { opened.opener = null; } catch (_) {}
+            }
+        }
+    } catch (_) {
+        opened = null;
+    }
+
+    if (!opened) {
+        _showWhatsAppFallbackToast(waUrl, billNo);
+    }
+    return { waUrl, opened: Boolean(opened) };
+}
+window.openWhatsAppBillLink = openWhatsAppBillLink;
+
+function openWaBillPhoneModal(order) {
+    if (!order) return;
+    if ((typeof window !== 'undefined' && window.isTerminalLocked) || (typeof canAccessStoreData === 'function' && !canAccessStoreData())) {
+        return;
+    }
+    const modal = document.getElementById('waBillPhoneModal');
+    const idInput = document.getElementById('waBillOrderId');
+    const subtitle = document.getElementById('waBillModalSubtitle');
+    const phoneInput = document.getElementById('waBillPhoneInput');
+    if (idInput) idInput.value = String(order.id);
+    if (subtitle) {
+        const custPart = order.customer ? ` (${order.customer})` : '';
+        subtitle.innerText = `Bill #${order.billNo || order.id}${custPart} • ₹ ${Number(order.amount || 0).toFixed(2)}`;
+    }
+    if (phoneInput) {
+        phoneInput.value = '';
+    }
+    if (modal) {
+        modal.style.display = 'flex';
+        setTimeout(() => {
+            try { if (phoneInput) phoneInput.focus(); } catch (_) {}
+        }, 50);
+    }
+}
+window.openWaBillPhoneModal = openWaBillPhoneModal;
+
+function closeWaBillPhoneModal() {
+    const modal = document.getElementById('waBillPhoneModal');
+    if (modal) modal.style.display = 'none';
+}
+window.closeWaBillPhoneModal = closeWaBillPhoneModal;
+
+function _recordOrderWhatsAppShare(order, newPhone) {
+    if (!order || typeof order !== 'object') return;
+    if (typeof isOrderVoided === 'function' && isOrderVoided(order)) return;
+    if (newPhone) {
+        order.customerPhone = newPhone;
+    }
+    order.whatsappSharedAt = Date.now();
+    order.whatsappShareCount = (Number(order.whatsappShareCount) || 0) + 1;
+    if (typeof saveToLocal === 'function') {
+        try { saveToLocal(); } catch (_) {}
+    }
+    if (typeof persistHistoryFirebase === 'function') {
+        try { persistHistoryFirebase(order); } catch (_) {}
+    }
+    if (typeof renderOrdersLogModalCards === 'function') {
+        const logModal = document.getElementById('ordersLogModal');
+        if (logModal && logModal.style.display !== 'none') {
+            try { renderOrdersLogModalCards(); } catch (_) {}
+        }
+    }
+}
+
+function submitWaBillPhoneModal(skipNumber = false) {
+    if ((typeof window !== 'undefined' && window.isTerminalLocked) || (typeof canAccessStoreData === 'function' && !canAccessStoreData())) {
+        closeWaBillPhoneModal();
+        return;
+    }
+    const orderIdVal = document.getElementById('waBillOrderId')?.value || '';
+    const historyPool = (typeof orderHistory !== 'undefined' && Array.isArray(orderHistory))
+        ? orderHistory
+        : (Array.isArray(window.orderHistory) ? window.orderHistory : []);
+    const order = historyPool.find(o => o && String(o.id) === String(orderIdVal));
+    if (!order) {
+        closeWaBillPhoneModal();
+        if (typeof showToast === 'function') showToast('Bill not found.', 'warning');
+        return;
+    }
+    if (typeof isOrderVoided === 'function' && isOrderVoided(order)) {
+        closeWaBillPhoneModal();
+        if (typeof showToast === 'function') showToast('Cannot share a voided bill on WhatsApp.', 'warning');
+        return;
+    }
+
+    if (skipNumber) {
+        closeWaBillPhoneModal();
+        const billText = formatOrderBillWhatsAppText(order);
+        openWhatsAppBillLink('', billText, order.billNo || order.id);
+        return;
+    }
+
+    const phoneInput = document.getElementById('waBillPhoneInput');
+    const rawVal = phoneInput ? phoneInput.value.trim() : '';
+    const normalized = extractNormalizedPhone(rawVal);
+    if (!normalized) {
+        if (typeof showToast === 'function') showToast('Please enter a valid 10-digit WhatsApp number.', 'warning');
+        if (phoneInput) phoneInput.focus();
+        return;
+    }
+
+    closeWaBillPhoneModal();
+    _recordOrderWhatsAppShare(order, normalized);
+    const billText = formatOrderBillWhatsAppText(order);
+    openWhatsAppBillLink(normalized, billText, order.billNo || order.id);
+}
+window.submitWaBillPhoneModal = submitWaBillPhoneModal;
+
+function shareOrderBillWhatsApp(orderId, event) {
+    if (event && typeof event.stopPropagation === 'function') {
+        event.stopPropagation();
+    }
+    if ((typeof window !== 'undefined' && window.isTerminalLocked) || (typeof canAccessStoreData === 'function' && !canAccessStoreData())) {
+        return;
+    }
+    const historyPool = (typeof orderHistory !== 'undefined' && Array.isArray(orderHistory))
+        ? orderHistory
+        : (Array.isArray(window.orderHistory) ? window.orderHistory : []);
+    const order = historyPool.find(o => o && String(o.id) === String(orderId));
+    if (!order) {
+        if (typeof showToast === 'function') showToast('Invoice not found.', 'warning');
+        return;
+    }
+    if (typeof isOrderVoided === 'function' && isOrderVoided(order)) {
+        if (typeof showToast === 'function') showToast('Cannot share a voided bill on WhatsApp.', 'warning');
+        return;
+    }
+
+    const phone = resolveOrderCustomerPhone(order);
+    if (!phone) {
+        openWaBillPhoneModal(order);
+        return;
+    }
+
+    _recordOrderWhatsAppShare(order, phone !== order.customerPhone ? phone : '');
+    const billText = formatOrderBillWhatsAppText(order);
+    openWhatsAppBillLink(phone, billText, order.billNo || order.id);
+}
+window.shareOrderBillWhatsApp = shareOrderBillWhatsApp;
 
 function printCurrentInvoiceModal() {
     if (currentInvoiceOrder) {

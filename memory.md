@@ -332,11 +332,11 @@ Previously, the reports section offered a confusing toggle between cards and tab
    - Dynamic subtitle `#ordersModalFilterSubtitle` states: `Showing X completed orders for <Range> (Filtered by top selection)`.
    - Live telemetry badges display total orders count (`#ordersModalCountBadge`) and gross settled sum (`#ordersModalAmountBadge`).
    - Quick search input (`#ordersModalSearchInput`) allows instant filtering by bill #, customer name, items, or payment method with page reset.
-4. **Details Invoice Action (`viewOrderInvoiceModal`)**:
-   - Card primary button is labeled **"Details"** (`<span>Details</span>`) with document SVG, calling `viewOrderInvoiceModal(order.id)`.
-   - Tapping the order card body also triggers `viewOrderInvoiceModal(order.id)`, opening `#billInvoiceModal` (full customer tax invoice with GST breakdown, dynamic UPI QR code, Edit, Void, and Print actions).
+4. **WhatsApp Bill Share & Invoice Details Action (`shareOrderBillWhatsApp` / `viewOrderInvoiceModal`)**:
+   - Card primary button is **WhatsApp** (`<span>WhatsApp</span>`, green vector SVG), replacing the legacy `Details` button.
+   - Tapping the underlined invoice number (`.order-inv-link`) or card body opens `#billInvoiceModal` cleanly on top of `#ordersLogModal` (`z-index: 1000022 > 1000015`).
 5. **Verification**:
-   - Validated via `scratch/test_report_total_orders_card_view.cjs` (100% pass).
+   - Validated via `scratch/test_report_total_orders_card_view.cjs` and `scratch/test_whatsapp_bill_share_and_modal_stack.cjs` (100% pass).
    - All 26 `.modal-close-btn` SVGs, 0 button emojis, and Firestore rules parity preserved.
 
 ---
@@ -376,6 +376,27 @@ Previously, the reports section offered a confusing toggle between cards and tab
   - `isSafeTableId()` enforces `/^[A-Za-z0-9_-]{1,64}$/` (blocking `..`, `.`, slashes, `__proto__`, `constructor`, `prototype`) before root merges and Firestore `/tables/{tId}` `PATCH` URLs.
   - `Object.create(null)` lookup maps, pruned `kotPrintedMap`, `storeCode`-scoped `posMeshChannel`, boot stale-toast suppression (`hadPriorTableState`), and post-LWW alert ordering.
 - **Verification**: `scratch/test_addon_item_notification_and_sync.cjs` (14/14), `scratch/test_billing_sound_and_back_nav.cjs` (15/15), `scratch/test_fullscreen_table_view.cjs` (22/22), `scratch/test_realtime_lww_multidevice_pos.cjs` (10/10), plus live Headless Chrome CDP desktop (`1280x820`) & mobile (`390x844`) visual checks (0 uncaught exceptions).
+
+---
+
+## 15. 💬 WhatsApp Bill Share, Modal Z-Index Fix & Conditional Checkout Share
+
+- **Modal Stacking Ladder (`css/modals.css` -> `style.css`)**:
+  - Fixed `#billInvoiceModal` popping up behind `#ordersLogModal` with deterministic stacking: `#ordersLogModal (1000015)` < `#billInvoiceModal (1000022)` < `#editOrderModal (1000026)` < `#waBillPhoneModal (1000028)` < `#spotManagerOverrideModal (1000035)` < `#toast-container (1000060)` < `#waFallbackToastHost (1000065)`.
+  - Removed unconditional `closeOrdersLogModal()` from `js/dashboard.js`'s `Escape` listener so `app.js`'s `dismissTopModal()` dismisses stacked modals strictly top-down.
+- **Reports / Total Orders & Invoice Modal (`js/dashboard.js`, `index.html`, `js/pos.js`)**:
+  - Replaced legacy `Details` button on order cards with a green **WhatsApp** button (`shareOrderBillWhatsApp`); added `#invModalWhatsappBtn` inside `#billInvoiceModal` and a `"Send on WhatsApp"` entry in the ledger dropdown.
+  - Clicking the underlined invoice `#` (`.order-inv-link`) or card body opens `#billInvoiceModal` on top. All interpolated card/ledger fields and `order.id` inline arguments are HTML-escaped / JSON-quoted against Stored XSS.
+  - Walk-in bills without a saved phone open `#waBillPhoneModal` (collision-free `.wa-bill-close-btn`, 44×44px target, `maxlength="24"`) with **"Save & Send on WhatsApp"** and **"Pick Contact in WhatsApp"** skip options.
+- **Conditional Checkout Auto-Share (`js/pos.js`)**:
+  - `confirmCheckout()` resolves `customerPhone` (`extractNormalizedPhone`, rejecting prose/parenthesized counts) from selected customer or entered phone; saves `customerPhone` & `customerId` onto `newOrder` and syncs to backend.
+  - When **no phone** is selected/entered: standard silent checkout (zero WhatsApp popups).
+  - When a **phone IS selected/entered**: auto-opens `https://wa.me/{phone}?text=...` before `await sendEscPosToPrinter()` (nulling `opened.opener = null` without passing `'noopener'` in `windowFeatures` so popup blockers are accurately detected) and renders a persistent 1-tap `#waFallbackToastHost` link if blocked.
+- **RBAC-Safe Backend & Peer Sync (`server/sync-service.js`, `js/core.js`)**:
+  - `_extractSafeWhatsappMetadata` (`allowOverwrite: false`) lets Cashiers (`allowVoidAndEdit: false`) backfill missing `customerPhone` & monotonic `whatsappSharedAt` / `whatsappShareCount` (including `/invoices/{invId}` `updateMask` patches) while keeping financial/status fields immutable and rejecting VOID mutations or stale phone overwrites.
+  - `js/core.js` shares `_mergePeerOrderWhatsappMeta` across `handleRemoteFirestoreUpdate` (with `storeCode` tenant check) and `posMeshChannel` `HISTORY_UPDATED`.
+- **Verification**: `scratch/test_whatsapp_bill_share_and_modal_stack.cjs` (11/11), `scratch/test_report_total_orders_card_view.cjs` (PASS), `scratch/test_m5_adversarial_challenge.cjs` (22/22), `scratch/test_billing_sound_and_back_nav.cjs` (15/15), plus live Headless Chrome CDP `elementFromPoint` stacking verification (0 uncaught exceptions).
+
 
 
 

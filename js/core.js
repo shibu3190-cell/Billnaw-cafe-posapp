@@ -2321,11 +2321,12 @@ if (posMeshChannel) {
                     if (!k) return;
                     const existing = histMap.get(k);
                     if (_shouldAcceptIncomingOrder(existing, o)) {
-                        if (isOrderVoided(o) && existing) {
-                            histMap.set(k, { ...existing, ...o, status: 'VOID', void_audit: o.void_audit || existing.void_audit });
-                        } else {
-                            histMap.set(k, o);
-                        }
+                        const mergedMeshOrder = (isOrderVoided(o) && existing)
+                            ? { ...existing, ...o, status: 'VOID', void_audit: o.void_audit || existing.void_audit }
+                            : { ...o };
+                        histMap.set(k, _mergePeerOrderWhatsappMeta(mergedMeshOrder, existing));
+                    } else if (existing) {
+                        histMap.set(k, _mergePeerOrderWhatsappMeta(existing, o));
                     }
                 }
             });
@@ -2740,8 +2741,49 @@ function _setLocalStorageIfChanged(key, value) {
     }
 }
 
+function _mergePeerOrderWhatsappMeta(target, source) {
+    if (!target || typeof target !== 'object') return target;
+    if (!source || typeof source !== 'object') return target;
+    if (isOrderVoided(target)) return target;
+    let changed = false;
+    const next = { ...target };
+    const maxTs = Date.now() + 86400000;
+    const srcSharedAt = Number(source.whatsappSharedAt);
+    const tgtSharedAt = Number(next.whatsappSharedAt || 0);
+    const hasNewerShare = Number.isFinite(srcSharedAt) && srcSharedAt > tgtSharedAt && srcSharedAt <= maxTs;
+
+    if (typeof source.customerPhone === 'string' && source.customerPhone.trim()) {
+        let digits = source.customerPhone.replace(/\D/g, '');
+        if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
+        if (digits.length === 10) digits = `91${digits}`;
+        const existingDigits = String(next.customerPhone || '').replace(/\D/g, '');
+        if (digits.length >= 10 && digits.length <= 15 && digits !== existingDigits && (!existingDigits || hasNewerShare)) {
+            next.customerPhone = digits;
+            changed = true;
+        }
+    }
+    if (hasNewerShare) {
+        next.whatsappSharedAt = srcSharedAt;
+        changed = true;
+    }
+    const srcCount = Number(source.whatsappShareCount);
+    const tgtCount = Number(next.whatsappShareCount || 0);
+    if (Number.isFinite(srcCount) && srcCount > tgtCount && srcCount <= 10000) {
+        next.whatsappShareCount = Math.floor(srcCount);
+        changed = true;
+    }
+    return changed ? next : target;
+}
+
 function handleRemoteFirestoreUpdate(data) {
     if (!data || typeof data !== 'object') return;
+    if (typeof canAccessStoreData === 'function' && !canAccessStoreData()) return;
+    if (data.storeCode && typeof getActiveStoreIdentifier === 'function') {
+        const activeId = getActiveStoreIdentifier();
+        if (activeId && String(data.storeCode).trim().toUpperCase() !== String(activeId).trim().toUpperCase()) {
+            return;
+        }
+    }
     console.log("⚡ Received Firestore live store snapshot for:", myClientID);
 
     // Track which store domains actually arrived/changed so UI only re-renders affected active views once
@@ -3425,11 +3467,12 @@ function handleRemoteFirestoreUpdate(data) {
                 }
                 const existing = orderMap.get(key);
                 if (_shouldAcceptIncomingOrder(existing, o)) {
-                    if (isOrderVoided(o) && existing) {
-                        orderMap.set(key, { ...existing, ...o, status: 'VOID', void_audit: o.void_audit || existing.void_audit });
-                    } else {
-                        orderMap.set(key, o);
-                    }
+                    const mergedOrder = (isOrderVoided(o) && existing)
+                        ? { ...existing, ...o, status: 'VOID', void_audit: o.void_audit || existing.void_audit }
+                        : { ...o };
+                    orderMap.set(key, _mergePeerOrderWhatsappMeta(mergedOrder, existing));
+                } else if (existing) {
+                    orderMap.set(key, _mergePeerOrderWhatsappMeta(existing, o));
                 }
             }
         });

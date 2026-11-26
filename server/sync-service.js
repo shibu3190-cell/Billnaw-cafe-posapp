@@ -778,6 +778,37 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
     return Number.isFinite(n) && n >= 0 ? n : 0;
   };
   const _isServerOrderVoid = (o) => Boolean(o && (String(o.status || '').toUpperCase() === 'VOID' || o.isVoided === true || o.voided === true || Boolean(o.void_audit)));
+  const _extractSafeWhatsappMetadata = (existing, incoming, { allowOverwrite = false } = {}) => {
+    if (!incoming || typeof incoming !== 'object') return null;
+    if (_isServerOrderVoid(existing)) return null;
+    const patch = {};
+    let changed = false;
+    const maxAllowedTs = Date.now() + 86400000;
+    const incSharedAt = Number(incoming.whatsappSharedAt);
+    const exSharedAt = Number(existing?.whatsappSharedAt || 0);
+    const hasNewerShare = Number.isFinite(incSharedAt) && incSharedAt > exSharedAt && incSharedAt <= maxAllowedTs;
+
+    if (typeof incoming.customerPhone === 'string' && incoming.customerPhone.trim()) {
+      const digits = incoming.customerPhone.replace(/\D/g, '');
+      const existingDigits = String(existing?.customerPhone || '').replace(/\D/g, '');
+      const canSetPhone = !existingDigits || (allowOverwrite && hasNewerShare);
+      if (digits.length >= 10 && digits.length <= 15 && digits !== existingDigits && canSetPhone) {
+        patch.customerPhone = digits;
+        changed = true;
+      }
+    }
+    if (hasNewerShare) {
+      patch.whatsappSharedAt = incSharedAt;
+      changed = true;
+    }
+    const incCount = Number(incoming.whatsappShareCount);
+    const exCount = Number(existing?.whatsappShareCount || 0);
+    if (Number.isFinite(incCount) && incCount > exCount && incCount <= 10000) {
+      patch.whatsappShareCount = Math.floor(incCount);
+      changed = true;
+    }
+    return changed ? patch : null;
+  };
   // Baseline merge combines existing Firestore root history + server persistent cache without RBAC downgrade
   const _mergeBaselineOrderEntry = (existing, incoming) => {
     if (!existing) return incoming;
@@ -788,8 +819,19 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
     if (existingVoid && !incomingVoid) return existing;
     const incVer = _finiteEditVer(incoming);
     const exVer = _finiteEditVer(existing);
-    if (incVer !== exVer) return incVer > exVer ? incoming : existing;
-    return _parseServerOrderTs(incoming) > _parseServerOrderTs(existing) ? incoming : existing;
+    let winner;
+    let loser;
+    if (incVer !== exVer) {
+      winner = incVer > exVer ? incoming : existing;
+      loser = incVer > exVer ? existing : incoming;
+    } else {
+      const takeIncoming = _parseServerOrderTs(incoming) > _parseServerOrderTs(existing);
+      winner = takeIncoming ? incoming : existing;
+      loser = takeIncoming ? existing : incoming;
+    }
+    // Only backfill missing phone or newer share timestamps from loser — never overwrite newer winner phone
+    const waPatch = _extractSafeWhatsappMetadata(winner, loser, { allowOverwrite: false });
+    return waPatch ? { ...winner, ...waPatch } : winner;
   };
   let unauthorizedOrderMutationAttempted = false;
   // Client merge enforces VOID & settled-bill edit authorization cleanly
@@ -806,6 +848,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
     }
     const existingVoid = _isServerOrderVoid(existing);
     if (existingVoid && !incomingVoid) return existing;
+    if (existingVoid && payload.allowVoidAndEdit === false) return existing;
     if (incomingVoid && !existingVoid) {
       if (payload.allowVoidAndEdit === false) {
         unauthorizedOrderMutationAttempted = true;
@@ -825,9 +868,16 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
       return existing;
     }
     if (payload.allowVoidAndEdit === false) {
-      return existing;
+      // Cashiers cannot alter financial/status fields on settled bills,
+      // and may only backfill missing customerPhone & newer WhatsApp share telemetry.
+      const safeWaPatch = _extractSafeWhatsappMetadata(existing, incoming, { allowOverwrite: false });
+      return safeWaPatch ? { ...existing, ...safeWaPatch } : existing;
     }
-    return _parseServerOrderTs(incoming) > _parseServerOrderTs(existing) ? incoming : existing;
+    const takeIncoming = _parseServerOrderTs(incoming) > _parseServerOrderTs(existing);
+    const winner = takeIncoming ? incoming : existing;
+    const loser = takeIncoming ? existing : incoming;
+    const waPatch = _extractSafeWhatsappMetadata(winner, loser, { allowOverwrite: false });
+    return waPatch ? { ...winner, ...waPatch } : winner;
   };
 
   let sortedHistory = null;
@@ -835,22 +885,31 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
     const rootExistingHist = existingRootFields?.history ? firestoreValueToJson(existingRootFields.history) : [];
     const cachedExistingHist = Array.isArray(cachedStore?.history) ? cachedStore.history : [];
     const rootHistMap = new Map();
+    const billNoToKeyMap = new Map();
     [...(Array.isArray(rootExistingHist) ? rootExistingHist : []), ...cachedExistingHist].forEach(item => {
       if (!item) return;
       const key = String(item.id || item.billNo || item.bill_no || item.invoiceNo || '').trim();
-      if (key) rootHistMap.set(key, _mergeBaselineOrderEntry(rootHistMap.get(key), item));
+      if (key) {
+        const mergedBase = _mergeBaselineOrderEntry(rootHistMap.get(key), item);
+        rootHistMap.set(key, mergedBase);
+        const bKey = String(mergedBase?.billNo || mergedBase?.bill_no || mergedBase?.invoiceNo || '').trim();
+        if (bKey) billNoToKeyMap.set(bKey, key);
+      }
     });
     payload.history.forEach(item => {
-      if (!item) return;
-      const key = String(item.id || item.billNo || item.bill_no || item.invoiceNo || '').trim();
-      if (key) {
-        const merged = _mergeClientOrderEntry(rootHistMap.get(key), item);
-        if (merged) rootHistMap.set(key, merged);
-      } else {
-        if (payload.allowVoidAndEdit === false && (_isServerOrderVoid(item) || _finiteEditVer(item) > 0)) {
-          unauthorizedOrderMutationAttempted = true;
-          return;
+      if (!item || typeof item !== 'object') return;
+      const rawKey = String(item.id || item.billNo || item.bill_no || item.invoiceNo || '').trim();
+      const bKey = String(item.billNo || item.bill_no || item.invoiceNo || '').trim();
+      const resolvedKey = (rawKey && rootHistMap.has(rawKey))
+        ? rawKey
+        : ((bKey && billNoToKeyMap.has(bKey)) ? billNoToKeyMap.get(bKey) : rawKey);
+      if (resolvedKey) {
+        const merged = _mergeClientOrderEntry(rootHistMap.get(resolvedKey), item);
+        if (merged) {
+          rootHistMap.set(resolvedKey, merged);
+          if (bKey) billNoToKeyMap.set(bKey, resolvedKey);
         }
+      } else if (payload.allowVoidAndEdit !== false) {
         rootHistMap.set(String(Math.random()), item);
       }
     });
@@ -1163,7 +1222,8 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
         const incVer = _finiteEditVer(order);
         const cacVer = _finiteEditVer(cached);
         if (incVer !== cacVer) return incVer > cacVer;
-        return _parseServerOrderTs(order) > _parseServerOrderTs(cached);
+        if (_parseServerOrderTs(order) > _parseServerOrderTs(cached)) return true;
+        return Boolean(_extractSafeWhatsappMetadata(cached, order, { allowOverwrite: false }));
       })
       .slice(0, 50);
 
@@ -1181,11 +1241,20 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
       if (!safeCreatedAt) safeCreatedAt = timestamp;
 
       const isVoidArchive = _isServerOrderVoid(order);
-      const hasCachedOrder = Boolean(cachedHistoryMap.get(String(rawId)));
+      const cachedOrder = cachedHistoryMap.get(String(rawId));
+      const hasCachedOrder = Boolean(cachedOrder);
+      const isWaOnlyCashierPatch = Boolean(
+        !isVoidArchive && hasCachedOrder && payload.allowVoidAndEdit === false && _extractSafeWhatsappMetadata(cachedOrder, order, { allowOverwrite: false })
+      );
       const voidMaskParams = ['status', 'void_audit', 'void_reason', 'voided_by', 'voided_at', 'updatedAt', 'updated_at']
         .map(f => `updateMask.fieldPaths=${f}`)
         .join('&');
-      let targetInvoiceUrl = (isVoidArchive && hasCachedOrder) ? `${invoiceDocUrl}?${voidMaskParams}` : invoiceDocUrl;
+      const waMaskParams = ['customerPhone', 'whatsappSharedAt', 'whatsappShareCount']
+        .map(f => `updateMask.fieldPaths=${f}`)
+        .join('&');
+      let targetInvoiceUrl = (isVoidArchive && hasCachedOrder)
+        ? `${invoiceDocUrl}?${voidMaskParams}`
+        : (isWaOnlyCashierPatch ? `${invoiceDocUrl}?${waMaskParams}` : invoiceDocUrl);
       if (!isVoidArchive && !hasCachedOrder && payload.allowVoidAndEdit === false) {
         targetInvoiceUrl = `${invoiceDocUrl}?currentDocument.exists=false`;
       }

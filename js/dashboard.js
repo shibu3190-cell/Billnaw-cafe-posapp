@@ -405,22 +405,37 @@ function renderOrderHistoryCard(order) {
     else if (pModeLower === 'card') payBadgeClass = 'pay-badge-card';
     else if (pModeLower === 'khata') payBadgeClass = 'pay-badge-khata';
 
-    const timeStr = (order.date && order.date.includes(',')) ? order.date.split(',')[1].trim() : (order.date || '-');
-    const custName = order.customer ? ((typeof escapeHtml === 'function') ? escapeHtml(order.customer) : order.customer) : 'Walk-in Guest';
-    const itemsSummary = (typeof escapeHtml === 'function') ? escapeHtml(order.items || '-') : (order.items || '-');
+    const esc = (val) => {
+        const s = String(val ?? '');
+        if (typeof escapeHtml === 'function') return escapeHtml(s);
+        return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    };
+    const safeOrderIdArg = (idVal) => {
+        const s = String(idVal ?? '');
+        if (/^\d+$/.test(s)) return s;
+        return esc(JSON.stringify(s));
+    };
+
+    const orderIdArg = safeOrderIdArg(order.id);
+    const billLabel = esc(order.billNo || order.id || '-');
+    const timeStr = esc((order.date && String(order.date).includes(',')) ? String(order.date).split(',')[1].trim() : (order.date || '-'));
+    const safeTableDisplay = esc(tableDisplayText);
+    const safePayMode = esc(order.paymentMode || 'Cash');
+    const custName = order.customer ? esc(order.customer) : 'Walk-in Guest';
+    const itemsSummary = esc(order.items || '-');
     const discountBadge = (order.discountAmount && Number(order.discountAmount) > 0)
-        ? `<span style="font-size:10px; font-weight:700; color:var(--success); background:rgba(30,138,76,0.12); padding:2px 6px; border-radius:6px;">-${order.discount?.type === 'percent' ? order.discount.value + '%' : '₹ ' + order.discountAmount}</span>`
+        ? `<span style="font-size:10px; font-weight:700; color:var(--success); background:rgba(30,138,76,0.12); padding:2px 6px; border-radius:6px;">-${order.discount?.type === 'percent' ? esc(order.discount.value) + '%' : '₹ ' + Number(order.discountAmount).toFixed(2)}</span>`
         : '';
 
     return `
-        <div class="order-history-card" onclick="viewOrderInvoiceModal(${order.id})" style="background: var(--bg-surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px; cursor: pointer; transition: transform 0.15s ease, box-shadow 0.15s ease; display: flex; flex-direction: column; justify-content: space-between; gap: 10px;" onmouseover="this.style.boxShadow='0 4px 12px rgba(0,0,0,0.08)'; this.style.borderColor='var(--primary)';" onmouseout="this.style.boxShadow='none'; this.style.borderColor='var(--border)';">
+        <div class="order-history-card" onclick="viewOrderInvoiceModal(${orderIdArg})" style="background: var(--bg-surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px; cursor: pointer; transition: transform 0.15s ease, box-shadow 0.15s ease; display: flex; flex-direction: column; justify-content: space-between; gap: 10px;" onmouseover="this.style.boxShadow='0 4px 12px rgba(0,0,0,0.08)'; this.style.borderColor='var(--primary)';" onmouseout="this.style.boxShadow='none'; this.style.borderColor='var(--border)';">
             <div>
                 <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px;">
                     <div>
-                        <div style="font-family: monospace; font-size: 15px; font-weight: 800; color: var(--primary);">#${order.billNo || order.id || '-'}</div>
-                        <div style="font-size: 11px; color: var(--text-muted); margin-top: 1px;">${timeStr}</div>
+                        <div class="order-inv-link" title="Click to view invoice details">#${billLabel}</div>
+                        <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">${timeStr}</div>
                     </div>
-                    <span class="custom-pill ${badgeClass}" style="font-size: 11px; padding: 3px 8px;">${tableDisplayText}</span>
+                    <span class="custom-pill ${badgeClass}" style="font-size: 11px; padding: 3px 8px;">${safeTableDisplay}</span>
                 </div>
 
                 <div style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-dark); font-weight: 600; margin-bottom: 6px;">
@@ -435,24 +450,24 @@ function renderOrderHistoryCard(order) {
 
             <div style="border-top: 1px dashed var(--border); padding-top: 10px; display: flex; justify-content: space-between; align-items: center;">
                 <div style="display: flex; align-items: center; gap: 6px;">
-                    <span class="custom-pill ${payBadgeClass}" style="font-size: 11px; padding: 2px 8px;">${order.paymentMode || 'Cash'}</span>
+                    <span class="custom-pill ${payBadgeClass}" style="font-size: 11px; padding: 2px 8px;">${safePayMode}</span>
                     ${discountBadge}
                 </div>
                 <div style="text-align: right;">
-                    <span style="font-size: 16px; font-weight: 800; color: var(--success); font-family: monospace;">₹ ${Number(order.amount).toFixed(2)}</span>
+                    <span style="font-size: 16px; font-weight: 800; color: var(--success); font-family: monospace;">₹ ${Number(order.amount || 0).toFixed(2)}</span>
                 </div>
             </div>
 
             <div style="display: flex; gap: 6px; margin-top: 4px;" onclick="event.stopPropagation();">
-                <button type="button" class="btn btn-outline" style="flex: 1; padding: 5px 8px; font-size: 11px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; gap: 4px;" onclick="viewOrderInvoiceModal(${order.id});">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
-                    <span>Details</span>
+                <button type="button" class="btn btn-outline btn-whatsapp-bill" style="flex: 1; padding: 5px 8px; font-size: 11px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; gap: 4px;" title="Send Bill on WhatsApp" onclick="shareOrderBillWhatsApp(${orderIdArg}, event);">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path></svg>
+                    <span>WhatsApp</span>
                 </button>
-                <button type="button" class="btn btn-outline" style="flex: 1; padding: 5px 8px; font-size: 11px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; gap: 4px;" onclick="openEditOrderModal(${order.id});">
+                <button type="button" class="btn btn-outline" style="flex: 1; padding: 5px 8px; font-size: 11px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; gap: 4px;" onclick="openEditOrderModal(${orderIdArg});">
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path></svg>
                     <span>Edit</span>
                 </button>
-                <button type="button" class="btn btn-outline" style="padding: 5px 8px; font-size: 11px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center;" title="Print Receipt" onclick="reprintReceipt(${order.id});">
+                <button type="button" class="btn btn-outline" style="padding: 5px 8px; font-size: 11px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center;" title="Print Receipt" onclick="reprintReceipt(${orderIdArg});">
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
                 </button>
             </div>
@@ -994,7 +1009,13 @@ async function renderDashboardAnalytics() {
                     ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 4px; vertical-align: -1px;"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>`
                     : `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 4px; vertical-align: -1px;"><path d="M19 9V6a2 2 0 0 0-2-2H7a2 2 0 0 0-2 2v3"/><path d="M3 16a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v5Z"/><path d="M5 18v3"/><path d="M19 18v3"/></svg>`;
                 let tableDisplayText = isTakeaway ? 'Takeaway' : (tableStr.startsWith('Table') ? tableStr : `Table ${tableStr}`);
-                let tableLabel = `${tableIconSvg}<span>${tableDisplayText}</span>`;
+                const escRow = (v) => {
+                    const s = String(v ?? '');
+                    return (typeof escapeHtml === 'function') ? escapeHtml(s) : s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+                };
+                const rowOrderIdArg = /^\d+$/.test(String(order.id ?? '')) ? String(order.id) : escRow(JSON.stringify(String(order.id ?? '')));
+                const rowSafeDomId = escRow(String(order.id ?? '').replace(/[^A-Za-z0-9_-]/g, '_'));
+                let tableLabel = `${tableIconSvg}<span>${escRow(tableDisplayText)}</span>`;
                 
                 let payBadgeClass = 'pay-badge-cash';
                 if ((order.paymentMode || '').toLowerCase() === 'upi') payBadgeClass = 'pay-badge-upi';
@@ -1002,46 +1023,50 @@ async function renderDashboardAnalytics() {
 
                 let custHtml = `<span style="display: inline-flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: 12px;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="opacity: 0.7;"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>Walk-in</span>`;
                 if (order.customer) {
-                    custHtml = `<span style="display: inline-flex; align-items: center; gap: 4px; font-weight: 600; color: var(--text-dark); font-size: 13px;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-muted);"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>${escapeHtml(order.customer)}</span>`;
+                    custHtml = `<span style="display: inline-flex; align-items: center; gap: 4px; font-weight: 600; color: var(--text-dark); font-size: 13px;"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-muted);"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>${escRow(order.customer)}</span>`;
                 }
 
-                const timeStr = order.date.includes(',') ? order.date.split(',')[1].trim() : order.date;
+                const timeStr = escRow((order.date && String(order.date).includes(',')) ? String(order.date).split(',')[1].trim() : (order.date || '-'));
 
                 const discountBadge = (order.discountAmount && Number(order.discountAmount) > 0)
-                    ? `<span style="display:inline-block; font-size:10px; font-weight:700; color:var(--success); background:rgba(30,138,76,0.12); padding:2px 6px; border-radius:6px; margin-top:2px;">-${order.discount?.type === 'percent' ? order.discount.value + '%' : '₹' + order.discountAmount}</span>`
+                    ? `<span style="display:inline-block; font-size:10px; font-weight:700; color:var(--success); background:rgba(30,138,76,0.12); padding:2px 6px; border-radius:6px; margin-top:2px;">-${order.discount?.type === 'percent' ? escRow(order.discount.value) + '%' : '₹' + Number(order.discountAmount).toFixed(2)}</span>`
                     : '';
 
                 return `
-                    <tr class="compact-ledger-row" onclick="openTransactionActionSheet(${order.id})" style="cursor: pointer;" title="Tap to view bill actions">
+                    <tr class="compact-ledger-row" onclick="openTransactionActionSheet(${rowOrderIdArg})" style="cursor: pointer;" title="Tap to view bill actions">
                         <td class="ledger-date" style="text-align: center; font-size: 12px; color: var(--text-muted); white-space: nowrap;">${timeStr}</td>
-                        <td><strong style="color: var(--primary); font-size: 14px; font-family: monospace;">#${order.billNo || '-'}</strong></td>
+                        <td><strong style="color: var(--primary); font-size: 14px; font-family: monospace;">#${escRow(order.billNo || '-')}</strong></td>
                         <td><span class="custom-pill ${badgeClass}" style="display: inline-flex; align-items: center;">${tableLabel}</span></td>
                         <td>${custHtml}</td>
-                        <td style="font-size: 12px; max-width: 200px; color: var(--text-dark); white-space: normal;">${escapeHtml(order.items || '-')}</td>
-                        <td><span class="custom-pill ${payBadgeClass}">${order.paymentMode || 'Cash'}</span></td>
+                        <td style="font-size: 12px; max-width: 200px; color: var(--text-dark); white-space: normal;">${escRow(order.items || '-')}</td>
+                        <td><span class="custom-pill ${payBadgeClass}">${escRow(order.paymentMode || 'Cash')}</span></td>
                         <td class="ledger-amount" style="font-weight: 800; color: var(--success); font-size: 14px; text-align: right; font-variant-numeric: tabular-nums;">
-                            <div>₹ ${Number(order.amount).toFixed(2)}</div>
+                            <div>₹ ${Number(order.amount || 0).toFixed(2)}</div>
                             ${discountBadge}
                         </td>
                         <td class="ledger-actions" style="text-align: center; white-space: nowrap; position: relative;" onclick="event.stopPropagation();">
                             <div class="action-dropdown">
-                                <button type="button" class="action-dropdown-btn" onclick="toggleActionDropdown(event, ${order.id})" title="Actions" aria-label="Order actions">
+                                <button type="button" class="action-dropdown-btn" onclick="toggleActionDropdown(event, ${rowOrderIdArg})" title="Actions" aria-label="Order actions">
                                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1.5"></circle><circle cx="19" cy="12" r="1.5"></circle><circle cx="5" cy="12" r="1.5"></circle></svg>
                                 </button>
-                                <div class="action-dropdown-menu" id="actionDropdown-${order.id}">
-                                    <button type="button" class="action-dropdown-item" onclick="closeAllActionDropdowns(); viewOrderInvoiceModal(${order.id});">
+                                <div class="action-dropdown-menu" id="actionDropdown-${rowSafeDomId}">
+                                    <button type="button" class="action-dropdown-item" onclick="closeAllActionDropdowns(); viewOrderInvoiceModal(${rowOrderIdArg});">
                                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
                                         <span>View Bill</span>
                                     </button>
-                                    <button type="button" class="action-dropdown-item" onclick="closeAllActionDropdowns(); openEditOrderModal(${order.id});">
+                                    <button type="button" class="action-dropdown-item" onclick="closeAllActionDropdowns(); shareOrderBillWhatsApp(${rowOrderIdArg}, event);">
+                                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path></svg>
+                                        <span>Send on WhatsApp</span>
+                                    </button>
+                                    <button type="button" class="action-dropdown-item" onclick="closeAllActionDropdowns(); openEditOrderModal(${rowOrderIdArg});">
                                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path></svg>
                                         <span>Edit Order</span>
                                     </button>
-                                    <button type="button" class="action-dropdown-item" onclick="closeAllActionDropdowns(); reprintReceipt(${order.id});">
+                                    <button type="button" class="action-dropdown-item" onclick="closeAllActionDropdowns(); reprintReceipt(${rowOrderIdArg});">
                                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
                                         <span>Print Receipt</span>
                                     </button>
-                                    <button type="button" class="action-dropdown-item danger" onclick="closeAllActionDropdowns(); voidTransaction(${order.id});">
+                                    <button type="button" class="action-dropdown-item danger" onclick="closeAllActionDropdowns(); voidTransaction(${rowOrderIdArg});">
                                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
                                         <span>Void Order</span>
                                     </button>
@@ -2360,9 +2385,7 @@ document.addEventListener('keydown', (event) => {
         if (typeof toggleWaPreviewExpand === 'function') {
             toggleWaPreviewExpand(false);
         }
-        if (typeof closeOrdersLogModal === 'function') {
-            closeOrdersLogModal();
-        }
+        // Note: #ordersLogModal Escape dismissal is handled in top-down z-index order by app.js dismissTopModal()
     }
 });
 

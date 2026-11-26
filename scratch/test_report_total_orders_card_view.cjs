@@ -194,12 +194,13 @@ assert.strictEqual(mockElements['ordersModalAmountBadge'].textContent, '₹ 350.
 assert.ok(mockElements['ordersModalFilterSubtitle'].textContent.includes('Today'), 'Subtitle must indicate Today range filter');
 console.log('    ✓ Rendered exactly 2 orders matching Today filter with total ₹ 350.00.');
 
-// Test 2.3: Details button present on card and triggers viewOrderInvoiceModal
-console.log('  - Testing Details button markup and invoice modal action:');
-assert.ok(cardsHtml.includes('<span>Details</span>'), 'Cards must contain <span>Details</span> button');
-assert.ok(cardsHtml.includes('viewOrderInvoiceModal(1001)'), 'Details button must invoke viewOrderInvoiceModal(1001)');
-assert.ok(cardsHtml.includes('viewOrderInvoiceModal(1002)'), 'Details button must invoke viewOrderInvoiceModal(1002)');
-console.log('    ✓ Card view has prominent Details option triggering viewOrderInvoiceModal().');
+// Test 2.3: WhatsApp button replaces Details on card while invoice # & card click trigger viewOrderInvoiceModal
+console.log('  - Testing WhatsApp button markup and clickable invoice modal action:');
+assert.ok(cardsHtml.includes('<span>WhatsApp</span>'), 'Cards must contain <span>WhatsApp</span> button');
+assert.ok(cardsHtml.includes('shareOrderBillWhatsApp(1001'), 'WhatsApp button must invoke shareOrderBillWhatsApp(1001)');
+assert.ok(cardsHtml.includes('viewOrderInvoiceModal(1001)'), 'Clicking card / invoice #1001 must invoke viewOrderInvoiceModal(1001)');
+assert.ok(cardsHtml.includes('viewOrderInvoiceModal(1002)'), 'Clicking card / invoice #1002 must invoke viewOrderInvoiceModal(1002)');
+console.log('    ✓ Card view has WhatsApp bill share button and clickable invoice triggering viewOrderInvoiceModal().');
 
 // Test 2.4: Top filter change to 'yesterday'
 console.log('  - Testing top filter switch to "yesterday":');

@@ -360,10 +360,11 @@ height: 100%;
 pointer-events: auto;
 }
 .modal-actions { display: flex; gap: 10px; margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--border-subtle); }
-#shopAuthModal { z-index: 1000008 !important; }
-#loginOverlay, #terminalLockOverlay { z-index: 1000005 !important; }
-#spotManagerOverrideModal { z-index: 1000010 !important; }
 #checkoutModal { z-index: 1000010 !important; }
+#ordersLogModal { z-index: 1000015 !important; }
+#billInvoiceModal { z-index: 1000022 !important; }
+#editOrderModal { z-index: 1000026 !important; }
+#waBillPhoneModal { z-index: 1000028 !important; }
 #customerModal { z-index: 1000040 !important; }
 .modal-overlay.stacked-level-1 { z-index: 1000010 !important; }
 .modal-overlay.stacked-level-2 { z-index: 1000030 !important; }
@@ -1224,11 +1225,54 @@ color: #0F172A;
 #staffProfileSelector { z-index: 1000001 !important; }
 #loginOverlay { z-index: 1000005 !important; }
 #staffSwitchModal { z-index: 1000015 !important; }
-#spotManagerOverrideModal { z-index: 1000020 !important; }
+#spotManagerOverrideModal { z-index: 1000035 !important; }
 #devicePairingOverlay { z-index: 1000025 !important; }
 #shopAuthModal { z-index: 1000030 !important; }
 #cloudSyncOverlay { z-index: 1000040 !important; }
 #appUpdateInstallOverlay { z-index: 1000050 !important; }
+.btn-whatsapp-bill {
+color: #047857 !important;
+border-color: rgba(16, 185, 129, 0.35) !important;
+background: rgba(16, 185, 129, 0.08) !important;
+font-weight: 700 !important;
+}
+.btn-whatsapp-bill:hover {
+background: rgba(16, 185, 129, 0.16) !important;
+border-color: #10B981 !important;
+}
+.order-inv-link {
+display: inline-flex;
+align-items: center;
+gap: 4px;
+font-family: monospace;
+font-size: 15px;
+font-weight: 800;
+color: var(--primary);
+text-decoration: none;
+border-bottom: 1.5px dashed rgba(15, 61, 51, 0.35);
+padding-bottom: 1px;
+transition: color 0.15s ease, border-color 0.15s ease;
+}
+.order-inv-link:hover {
+color: var(--em-mid, #10B981);
+border-bottom-color: var(--em-mid, #10B981);
+}
+.wa-fallback-toast-link {
+pointer-events: auto;
+display: inline-flex;
+align-items: center;
+justify-content: space-between;
+gap: 10px;
+background: #065F46;
+color: #FFFFFF;
+padding: 11px 14px;
+border-radius: 12px;
+font-size: 13px;
+font-weight: 700;
+text-decoration: none;
+box-shadow: 0 8px 24px rgba(6, 95, 70, 0.32);
+border: 1px solid rgba(167, 243, 208, 0.4);
+}
 .pin-keypad-hint {
 margin: 6px 0 0 0;
 font-size: 11px;
