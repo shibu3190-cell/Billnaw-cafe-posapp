@@ -5086,11 +5086,11 @@ function extractNormalizedPhone(raw) {
     const str = String(raw).trim();
     if (!str) return '';
     // Reject prose containing multiple short separated numbers (e.g. "Flat 12 Block 34 Pin 567890")
-    // Match only standalone phone-shaped tokens without merging parenthesized counts like "9876543210 (2)"
+    // and ignore unprefixed 1-3 digit tokens like "Table 12 9876543210" while supporting +CC / 91 prefixes
     const cleanedForScan = str.replace(/\(\s*\d{1,4}\s*\)/g, ' ');
-    const phoneMatch = cleanedForScan.match(/(?:^|[\s,:;(])(\+?\d{1,3}[\s-]?)?(0?\d{10}|\d{5}[\s-]\d{5}|\d{3,4}[\s-]\d{3}[\s-]\d{4})(?=$|[\s,;)])/);
+    const phoneMatch = cleanedForScan.match(/(?:^|[\s,:;(])((?:\+\d{1,3}|91)[\s-]?)?(0?\d{10}|\d{5}[\s-]\d{5}|\d{3,4}[\s-]\d{3}[\s-]\d{4})(?=$|[\s,;)])/);
     if (!phoneMatch) return '';
-    const candidate = phoneMatch[0];
+    const candidate = (phoneMatch[1] || '') + (phoneMatch[2] || '');
     let digits = candidate.replace(/\D/g, '');
     if (digits.length === 11 && digits.startsWith('0')) {
         digits = digits.slice(1);

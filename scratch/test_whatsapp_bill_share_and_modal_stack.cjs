@@ -472,6 +472,9 @@ async function run() {
   test('10. Security: extractNormalizedPhone rejects fabricated prose/parenthesized counts; window.open does not pass noopener feature string', () => {
     const sb = loadPosSandbox();
     assert.strictEqual(sb.extractNormalizedPhone('Flat 12 Block 34 Pin 567890'), '', 'Must not fabricate phone from prose numbers');
+    assert.strictEqual(sb.extractNormalizedPhone('Table 12 9876543210'), '919876543210', 'P3: Must ignore unprefixed 2-digit Table number before 10-digit phone');
+    assert.strictEqual(sb.extractNormalizedPhone('+1 415-555-2671'), '14155552671', 'International +CC number must normalize cleanly');
+    assert.strictEqual(sb.extractNormalizedPhone('91-9876543210'), '919876543210', 'Indian 91-prefixed number must normalize cleanly');
     assert.strictEqual(sb.extractNormalizedPhone('9876543210 (2)'), '919876543210', 'Must not merge parenthesized count into phone');
     assert.strictEqual(sb.extractNormalizedPhone('+91 98765 01234'), '919876501234', 'Formatted +91 number must normalize cleanly');
     assert.strictEqual(sb.extractNormalizedPhone('09830011223'), '919830011223', 'Leading 0 11-digit Indian number must normalize cleanly');
