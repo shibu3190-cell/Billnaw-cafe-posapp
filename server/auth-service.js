@@ -191,6 +191,321 @@ const ROLE_HIERARCHY_RANK = {
   'Kitchen Chef': 20
 };
 
+function timingSafeEqualStrings(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Verifies a 4-digit staff PIN against all existing customer storage formats:
+ * 1. v2 salted SHA-256 (`${pin}:${salt}:billnaw_pin_v2`)
+ * 2. Fallback non-WebCrypto salted `hashStringServer(pin + salt)`
+ * 3. Legacy unsalted `hashStringServer(pin)` (staff pin_hash or profile.adminPinHash)
+ * 4. Profile salted SHA-256 (`profile.adminSaltedPinHash` + `profile.adminPinSalt`)
+ * 5. Legacy plaintext `staff.pin`
+ * 6. Default Admin PIN `'1234'` ONLY when NO custom admin PIN exists anywhere in store profile/staff
+ */
+export function verifyStaffPinHashServer(enteredPin, staffRecord = null, profileRecord = null, options = {}) {
+  const cleanPin = String(enteredPin ?? '').trim();
+  if (!cleanPin) return false;
+
+  const staff = (staffRecord && typeof staffRecord === 'object') ? staffRecord : null;
+  const profile = (profileRecord && typeof profileRecord === 'object') ? profileRecord : null;
+  const normRole = staff && staff.role ? normalizeBackendRole(staff.role) : '';
+  const isAdminLike = normRole === 'Admin' || normRole === 'Owner' || (!staff && Boolean(profile));
+
+  if (staff) {
+    const hash = String(staff.pin_hash || staff.pinHash || staff.hash || '').trim();
+    const salt = String(staff.pin_salt || staff.pinSalt || staff.salt || '').trim();
+    if (hash && salt) {
+      const v2Digest = crypto.createHash('sha256').update(`${cleanPin}:${salt}:billnaw_pin_v2`).digest('hex');
+      if (timingSafeEqualStrings(v2Digest, hash)) return true;
+      const legacySalted = hashStringServer(cleanPin + salt);
+      if (timingSafeEqualStrings(legacySalted, hash)) return true;
+    } else if (hash && !salt) {
+      const legacyUnsalted = hashStringServer(cleanPin);
+      if (timingSafeEqualStrings(legacyUnsalted, hash)) return true;
+    }
+    if (staff.pin !== undefined && staff.pin !== null && String(staff.pin).trim()) {
+      if (timingSafeEqualStrings(String(staff.pin).trim(), cleanPin)) return true;
+    }
+  }
+
+  if (isAdminLike) {
+    const profileSaltedHash = String(profile?.adminSaltedPinHash || '').trim();
+    const profilePinSalt = String(profile?.adminPinSalt || '').trim();
+    if (profileSaltedHash && profilePinSalt) {
+      const v2AdminDigest = crypto.createHash('sha256').update(`${cleanPin}:${profilePinSalt}:billnaw_pin_v2`).digest('hex');
+      if (timingSafeEqualStrings(v2AdminDigest, profileSaltedHash)) return true;
+    }
+    const profileAdminHash = String(profile?.adminPinHash || '').trim();
+    if (profileAdminHash) {
+      if (timingSafeEqualStrings(hashStringServer(cleanPin), profileAdminHash)) return true;
+    }
+    const hasCustomAdminPin = Boolean(
+      options?.storeHasCustomAdminPin ||
+      profileSaltedHash ||
+      profileAdminHash ||
+      (staff && (staff.pin_hash || staff.pinHash || staff.hash || (staff.pin !== undefined && staff.pin !== null && String(staff.pin).trim())))
+    );
+    if (!hasCustomAdminPin && timingSafeEqualStrings(cleanPin, '1234')) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Mints a cryptographically signed HS256 staff session JWT bound to a specific storeCode and staff role.
+ */
+export function createStaffSessionToken({
+  storeCode,
+  email = '',
+  staffId = '',
+  staffName = '',
+  role = 'Cashier',
+  ttlSeconds = 24 * 3600,
+  elevatedMenu = false
+} = {}) {
+  const cleanStoreCode = String(storeCode || '').trim().toUpperCase();
+  const normRole = normalizeBackendRole(role || 'Cashier');
+  const safeStaffId = String(staffId ?? '').replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64);
+  return createSignedAuthToken({
+    tokenType: 'staff_session',
+    storeCode: cleanStoreCode,
+    email: normalizeEmail(email),
+    staffId: safeStaffId,
+    staffName: String(staffName || '').slice(0, 80),
+    role: normRole,
+    elevatedMenu: Boolean(elevatedMenu),
+    ttlSeconds
+  });
+}
+
+/**
+ * Validates a signed staff session JWT, enforcing HS256 signature, expiry, tokenType, and non-empty tenant binding.
+ */
+export function verifyStaffSessionToken(rawToken, expectedStoreCode = '') {
+  const check = verifySignedAuthToken(rawToken);
+  if (!check.valid || !check.payload) {
+    return {
+      valid: false,
+      expired: Boolean(check.expired),
+      error: check.error || 'Invalid or expired staff session token.'
+    };
+  }
+  const payload = check.payload;
+  if (payload.tokenType !== 'staff_session') {
+    return {
+      valid: false,
+      expired: false,
+      error: 'Invalid staff session token type.'
+    };
+  }
+  const tokenStore = String(payload.storeCode || '').trim().toUpperCase();
+  if (!tokenStore) {
+    return {
+      valid: false,
+      expired: false,
+      error: 'Staff session token is missing store tenant binding.'
+    };
+  }
+  const cleanExpected = String(expectedStoreCode || '').trim().toUpperCase();
+  if (cleanExpected && tokenStore !== cleanExpected) {
+    return {
+      valid: false,
+      expired: false,
+      error: 'Staff session token does not match the target store tenant.'
+    };
+  }
+  return {
+    valid: true,
+    expired: false,
+    payload,
+    role: normalizeBackendRole(payload.role || 'Cashier')
+  };
+}
+
+function isStaffRecordActive(staff) {
+  if (!staff || typeof staff !== 'object') return false;
+  const st = String(staff.status || 'Active').trim().toLowerCase();
+  return st !== 'inactive' && st !== 'suspended' && st !== 'disabled' && st !== 'revoked';
+}
+
+/**
+ * Verifies a staff member's PIN server-side against store state and mints a signed staff session token.
+ * Fails closed when storeState is unavailable; never trusts client-claimed roles; rejects inactive staff.
+ */
+export function issueStaffSessionTokenForStore({
+  authResult,
+  storeState = null,
+  pin = '',
+  staffId = null,
+  elevateMenu = false
+} = {}) {
+  if (!authResult || authResult.authorized === false || !authResult.user) {
+    return { ok: false, status: 401, error: 'Shop authentication required.' };
+  }
+  const cleanPin = String(pin ?? '').trim();
+  if (!cleanPin || cleanPin.length > 16) {
+    return { ok: false, status: 400, error: 'A valid staff PIN is required.' };
+  }
+
+  const storeCode = String(authResult.storeCode || authResult.user.storeCode || '').trim().toUpperCase();
+  if (!storeCode) {
+    return { ok: false, status: 400, error: 'Store tenant code could not be resolved.' };
+  }
+
+  // CRITICAL-1 Fail-Closed Guard: NEVER fall back to default '1234' when store state failed to load
+  if (!storeState || typeof storeState !== 'object') {
+    return { ok: false, status: 503, error: 'Store profile temporarily unavailable. Please try again.' };
+  }
+
+  const tokenRole = authResult.user.role
+    ? normalizeBackendRole(authResult.user.role)
+    : (authResult.migrated ? 'Owner' : 'Cashier');
+  const tokenRank = ROLE_HIERARCHY_RANK[tokenRole] || 0;
+
+  const rawStaffList = Array.isArray(storeState.staff) ? storeState.staff : [];
+  const activeStaffList = rawStaffList.filter(isStaffRecordActive);
+  const profile = (storeState.profile && typeof storeState.profile === 'object') ? storeState.profile : {};
+
+  // Compute store-wide custom Admin PIN presence so one unconfigured Admin record never re-enables '1234'
+  const storeHasCustomAdminPin = Boolean(
+    String(profile.adminPinHash || '').trim() ||
+    String(profile.adminSaltedPinHash || '').trim() ||
+    rawStaffList.some(s => {
+      if (!s) return false;
+      const r = normalizeBackendRole(s.role);
+      return (r === 'Admin' || r === 'Owner') && Boolean(
+        s.pin_hash || s.pinHash || s.hash || (s.pin !== undefined && s.pin !== null && String(s.pin).trim())
+      );
+    })
+  );
+
+  const safeRequestedStaffId = (staffId !== null && staffId !== undefined)
+    ? String(staffId).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64)
+    : '';
+
+  if (elevateMenu) {
+    const adminCandidates = activeStaffList.filter(s => {
+      const r = normalizeBackendRole(s.role);
+      return r === 'Admin' || r === 'Owner';
+    });
+    const adminMatched = adminCandidates.some(s => verifyStaffPinHashServer(cleanPin, s, profile, { storeHasCustomAdminPin })) ||
+      (adminCandidates.length === 0 && verifyStaffPinHashServer(cleanPin, { role: 'Admin' }, profile, { storeHasCustomAdminPin }));
+
+    if (!adminMatched) {
+      return { ok: false, status: 403, error: 'Invalid Admin PIN for temporary menu elevation.' };
+    }
+
+    // MEDIUM-1 Least Privilege: preserve caller's actual base role instead of granting settle_bills Cashier role!
+    const callerStaff = safeRequestedStaffId
+      ? activeStaffList.find(s => String(s.id) === safeRequestedStaffId)
+      : null;
+    let baseRole = callerStaff ? normalizeBackendRole(callerStaff.role || 'Floor Server') : 'Floor Server';
+    if ((ROLE_HIERARCHY_RANK[baseRole] || 0) > tokenRank) {
+      baseRole = tokenRole;
+    }
+    const ttlSeconds = 30 * 60;
+    const staffToken = createStaffSessionToken({
+      storeCode,
+      email: authResult.user.email || '',
+      staffId: callerStaff ? String(callerStaff.id) : (safeRequestedStaffId || 'admin_menu_override'),
+      staffName: callerStaff?.name || 'Menu Override',
+      role: baseRole,
+      ttlSeconds,
+      elevatedMenu: true
+    });
+    return {
+      ok: true,
+      status: 200,
+      staffToken,
+      expiresIn: ttlSeconds,
+      elevatedMenu: true,
+      staff: {
+        id: callerStaff ? callerStaff.id : (safeRequestedStaffId || 'admin_menu_override'),
+        name: callerStaff?.name || 'Menu Override',
+        role: baseRole
+      }
+    };
+  }
+
+  let matchedStaff = null;
+
+  // 1. Check requested staffId first if provided (active staff only)
+  if (safeRequestedStaffId) {
+    const target = activeStaffList.find(s => String(s.id) === safeRequestedStaffId);
+    if (target && verifyStaffPinHashServer(cleanPin, target, profile, { storeHasCustomAdminPin })) {
+      matchedStaff = target;
+    }
+  }
+
+  // 2. Auto-recognition scan across active store staff list
+  if (!matchedStaff) {
+    for (const candidate of activeStaffList) {
+      if (verifyStaffPinHashServer(cleanPin, candidate, profile, { storeHasCustomAdminPin })) {
+        matchedStaff = candidate;
+        break;
+      }
+    }
+  }
+
+  // 3. Master Admin PIN fallback (mirrors js/staff.js confirmStaffLogin, respecting storeHasCustomAdminPin)
+  if (!matchedStaff) {
+    const existingAdmin = activeStaffList.find(s => {
+      const r = normalizeBackendRole(s.role);
+      return r === 'Admin' || r === 'Owner';
+    });
+    const anyAdminInRaw = rawStaffList.some(s => {
+      const r = normalizeBackendRole(s?.role);
+      return r === 'Admin' || r === 'Owner';
+    });
+    if (existingAdmin || !anyAdminInRaw) {
+      if (verifyStaffPinHashServer(cleanPin, existingAdmin || { role: 'Admin' }, profile, { storeHasCustomAdminPin })) {
+        matchedStaff = existingAdmin || { id: 1, name: 'Admin', role: 'Admin' };
+      }
+    }
+  }
+
+  if (!matchedStaff) {
+    return { ok: false, status: 401, error: 'Incorrect staff PIN.' };
+  }
+
+  let resolvedRole = normalizeBackendRole(matchedStaff.role || 'Cashier');
+  if ((ROLE_HIERARCHY_RANK[resolvedRole] || 0) > tokenRank) {
+    resolvedRole = tokenRole;
+  }
+
+  const ttlSeconds = 24 * 3600;
+  const staffToken = createStaffSessionToken({
+    storeCode,
+    email: authResult.user.email || '',
+    staffId: matchedStaff.id ?? '1',
+    staffName: matchedStaff.name || resolvedRole,
+    role: resolvedRole,
+    ttlSeconds,
+    elevatedMenu: false
+  });
+
+  return {
+    ok: true,
+    status: 200,
+    staffToken,
+    expiresIn: ttlSeconds,
+    elevatedMenu: false,
+    staff: {
+      id: matchedStaff.id ?? '1',
+      name: matchedStaff.name || resolvedRole,
+      role: resolvedRole
+    }
+  };
+}
+
 export function verifyEndpointAccess({ authResult, eventOrReq, requiredPermission }) {
   if (!authResult || authResult.authorized === false || !authResult.user) {
     return {
@@ -217,16 +532,75 @@ export function verifyEndpointAccess({ authResult, eventOrReq, requiredPermissio
     };
   }
 
-  let staffRoleHeader = '';
-  if (eventOrReq) {
-    const headers = eventOrReq.headers || {};
-    staffRoleHeader = String(headers['x-staff-role'] || headers['X-Staff-Role'] || '').trim();
+  const headers = (eventOrReq && eventOrReq.headers) ? eventOrReq.headers : {};
+  const staffTokenHeader = String(headers['x-staff-token'] || headers['X-Staff-Token'] || '').trim();
+  const staffRoleHeader = String(headers['x-staff-role'] || headers['X-Staff-Role'] || '').trim();
+  const tokenRank = ROLE_HIERARCHY_RANK[tokenRole] || 0;
+
+  // P1 Cryptographic Staff Token Enforcement:
+  // When x-staff-token is present, verify signature/expiry/tenant and IGNORE spoofable x-staff-role.
+  if (staffTokenHeader) {
+    const expectedStore = String(authResult.storeCode || authResult.user.storeCode || '').trim().toUpperCase();
+    if (!expectedStore && !authResult.isAdminSecret && tokenRole !== 'SuperAdmin') {
+      return {
+        allowed: false,
+        status: 401,
+        staffTokenInvalid: true,
+        error: 'Store tenant binding required for staff session verification.'
+      };
+    }
+    const staffCheck = verifyStaffSessionToken(staffTokenHeader, expectedStore);
+    if (!staffCheck.valid) {
+      return {
+        allowed: false,
+        status: 401,
+        staffTokenInvalid: true,
+        error: staffCheck.error || 'Staff session expired or invalid. Please re-enter your staff PIN.'
+      };
+    }
+
+    const signedRole = staffCheck.role;
+    const signedRank = ROLE_HIERARCHY_RANK[signedRole] || 0;
+    if (signedRank > tokenRank) {
+      return {
+        allowed: false,
+        status: 403,
+        error: `Access denied: Signed staff role [${signedRole}] cannot exceed shop token role [${tokenRole}].`
+      };
+    }
+
+    // Least-privilege temporary Admin-PIN menu elevation: grants ONLY manage_menu, never settle_bills/void_invoice!
+    const isMenuElevatedGrant = Boolean(staffCheck.payload?.elevatedMenu === true && requiredPermission === 'manage_menu');
+    if (!isMenuElevatedGrant && !hasRolePermission(signedRole, requiredPermission)) {
+      return {
+        allowed: false,
+        status: 403,
+        error: `Access denied: Staff role [${signedRole}] is not authorized to perform [${requiredPermission}].`
+      };
+    }
+
+    return {
+      allowed: true,
+      role: signedRole,
+      verifiedStaffToken: true,
+      elevatedMenu: isMenuElevatedGrant,
+      staffId: staffCheck.payload?.staffId || ''
+    };
   }
 
-  // If a delegated staff member is operating on the terminal, enforce rank ceiling AND permission intersection
+  // Optional strict rollout gate (disabled by default for zero-downtime live existing customers mid-shift/offline)
+  if (process.env.REQUIRE_SIGNED_STAFF_TOKEN === 'true' && !authResult.isAdminSecret && tokenRole !== 'SuperAdmin') {
+    return {
+      allowed: false,
+      status: 401,
+      staffTokenInvalid: true,
+      error: 'Signed staff session token required. Please re-enter your staff PIN.'
+    };
+  }
+
+  // Legacy / zero-downtime graceful fallback for existing live customer tabs mid-shift or offline
   if (staffRoleHeader) {
     const normStaffRole = normalizeBackendRole(staffRoleHeader);
-    const tokenRank = ROLE_HIERARCHY_RANK[tokenRole] || 0;
     const staffRank = ROLE_HIERARCHY_RANK[normStaffRole] || 0;
 
     if (staffRank > tokenRank) {
@@ -569,6 +943,13 @@ export function verifyTenantAuthorization({ token, targetStoreCode, allowGracefu
     }
 
     const payload = verification.payload || {};
+    if (payload.tokenType === 'staff_session') {
+      return {
+        authorized: false,
+        status: 401,
+        error: 'Staff session tokens cannot be used as primary shop authentication credentials.'
+      };
+    }
     const tokenStore = payload.storeCode ? String(payload.storeCode).trim().toUpperCase() : '';
     const tokenRole = payload.role ? normalizeBackendRole(payload.role) : 'Cashier';
 
@@ -1480,6 +1861,9 @@ export function verifySession(rawToken) {
       return { status: 401, data: { success: false, error: verified.error || 'Invalid or expired session' } };
     }
     const payload = verified.payload;
+    if (payload && payload.tokenType === 'staff_session') {
+      return { status: 401, data: { success: false, error: 'Staff session tokens cannot be used as primary shop credentials' } };
+    }
     session = {
       storeCode: payload.storeCode,
       email: payload.email,
@@ -1709,7 +2093,17 @@ export function requestAdminPinResetOtp(ownerEmail, storeCode) {
 
 export function getShopRecord(storeCode) {
   if (!storeCode || typeof storeCode !== 'string') return null;
-  return shopStore.get(storeCode.trim()) || null;
+  const trimmed = storeCode.trim();
+  if (!trimmed) return null;
+  const direct = shopStore.get(trimmed);
+  if (direct) return direct;
+  const upper = trimmed.toUpperCase();
+  const upperMatch = shopStore.get(upper);
+  if (upperMatch) return upperMatch;
+  for (const [key, val] of shopStore.entries()) {
+    if (String(key).trim().toUpperCase() === upper) return val;
+  }
+  return null;
 }
 
 /**

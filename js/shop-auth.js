@@ -733,9 +733,13 @@
                     }
 
                     // Enforce mandatory Staff Profile + 4-digit PIN selection after every shop login
+                    if (typeof clearSignedStaffTokens === 'function') clearSignedStaffTokens('all');
                     try {
                         localStorage.setItem('billnaw_terminal_locked', 'true');
                         localStorage.removeItem('billnaw_pin_verified_at');
+                        localStorage.removeItem('billnaw_staff_token');
+                        sessionStorage.removeItem('billnaw_staff_token');
+                        sessionStorage.removeItem('billnaw_elevated_staff_token');
                     } catch (_) {}
 
                     updateShopAuthUI();
@@ -1052,9 +1056,13 @@
                     }
 
                     // Enforce mandatory Staff Profile + 4-digit PIN selection after every shop login
+                    if (typeof clearSignedStaffTokens === 'function') clearSignedStaffTokens('all');
                     try {
                         localStorage.setItem('billnaw_terminal_locked', 'true');
                         localStorage.removeItem('billnaw_pin_verified_at');
+                        localStorage.removeItem('billnaw_staff_token');
+                        sessionStorage.removeItem('billnaw_staff_token');
+                        sessionStorage.removeItem('billnaw_elevated_staff_token');
                     } catch (_) {}
 
                     updateShopAuthUI();
@@ -1567,9 +1575,13 @@
                         updateCloudStoreTopbar(email, true);
                     }
                     if (typeof showToast === 'function') showToast('Shop Account Created & Verified! Welcome, ' + fn, 'success');
+                    if (typeof clearSignedStaffTokens === 'function') clearSignedStaffTokens('all');
                     try {
                         localStorage.setItem('billnaw_terminal_locked', 'true');
                         localStorage.removeItem('billnaw_pin_verified_at');
+                        localStorage.removeItem('billnaw_staff_token');
+                        sessionStorage.removeItem('billnaw_staff_token');
+                        sessionStorage.removeItem('billnaw_elevated_staff_token');
                     } catch (_) {}
                     closeShopAuthModal();
                     if (typeof showStaffProfileSelector === 'function') {
@@ -1641,7 +1653,7 @@
             const TENANT_LS_KEYS = [
                 'billnaw_shop_session', 'billnaw_auth_token', 'billnaw_auth_email', 'billnaw_auth_phone',
                 'billnaw_store_code', 'billnaw_shop_code', 'billnaw_active_store_id', 'billnaw_active_user',
-                'billnaw_auth_mode', 'billnaw_last_staff_id', 'billnaw_active_staff', 'billnaw_staff_access_cache', 'billnaw_terminal_locked',
+                'billnaw_auth_mode', 'billnaw_last_staff_id', 'billnaw_active_staff', 'billnaw_staff_token', 'billnaw_staff_access_cache', 'billnaw_terminal_locked',
                 'billnaw_current_session_id', 'billnaw_active_sessions', 'billnaw_active_cart',
                 'billnaw_offline_orders', 'billnaw_authorized_devices', 'billnaw_station_profile',
                 'billnaw_station_name', 'billnaw_is_master', 'billnaw_device_status',

@@ -519,6 +519,7 @@ async function confirmStaffLogin() {
             return;
         }
         unlockTerminal(staffToLogin);
+        requestSignedStaffToken(staffToLogin, enteredPin).catch(() => {});
     } else {
         failedPinAttempts++;
         if (pinInput) {
@@ -638,10 +639,123 @@ function getCachedStaffAccessProfile() {
 }
 window.getCachedStaffAccessProfile = getCachedStaffAccessProfile;
 
-function unlockTerminal(staff, showWelcomeToast = true) {
+const _staffTokenEpoch = { base: 0, elevated: 0 };
+const _staffTokenControllers = { base: null, elevated: null };
+
+function clearSignedStaffTokens(lane = 'all') {
+    const clearBase = lane === 'all' || lane === 'base';
+    const clearElevated = lane === 'all' || lane === 'elevated';
+    if (clearBase) {
+        _staffTokenEpoch.base += 1;
+        if (_staffTokenControllers.base) {
+            try { _staffTokenControllers.base.abort(); } catch (e) {}
+            _staffTokenControllers.base = null;
+        }
+        try {
+            localStorage.removeItem('billnaw_staff_token');
+            sessionStorage.removeItem('billnaw_staff_token');
+        } catch (e) {}
+    }
+    if (clearElevated) {
+        _staffTokenEpoch.elevated += 1;
+        if (_staffTokenControllers.elevated) {
+            try { _staffTokenControllers.elevated.abort(); } catch (e) {}
+            _staffTokenControllers.elevated = null;
+        }
+        try {
+            sessionStorage.removeItem('billnaw_elevated_staff_token');
+        } catch (e) {}
+    }
+}
+window.clearSignedStaffTokens = clearSignedStaffTokens;
+
+async function requestSignedStaffToken(staff, rawPin, options = {}) {
+    if (!rawPin || typeof fetch !== 'function') return null;
+    const isElevate = Boolean(options && options.elevateMenu);
+    const lane = isElevate ? 'elevated' : 'base';
+    const hasShopToken = Boolean(
+        (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token')) ||
+        (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
+    );
+    if (!hasShopToken) return null;
+    const storeCode = String(
+        (typeof shopProfile !== 'undefined' && shopProfile?.storeCode)
+        || (typeof localStorage !== 'undefined' && (localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_shop_code')))
+        || ''
+    ).trim().toUpperCase();
+    if (!storeCode) return null;
+
+    const myEpoch = ++_staffTokenEpoch[lane];
+    if (_staffTokenControllers[lane]) {
+        try { _staffTokenControllers[lane].abort(); } catch (e) {}
+    }
+    const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    _staffTokenControllers[lane] = controller;
+    const timeoutMs = (options && Number(options.timeoutMs)) || 2500;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+    try {
+        const res = await fetch('/api/auth/staff-token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                storeCode,
+                pin: String(rawPin).trim(),
+                staffId: staff && staff.id !== undefined ? staff.id : undefined,
+                elevateMenu: isElevate
+            }),
+            signal: controller ? controller.signal : undefined
+        });
+        if (timeoutId) clearTimeout(timeoutId);
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (!data || !data.success || !data.staffToken) return null;
+
+        // Post-await staleness & race protection: never overwrite a newer switch, lock, logout, or tenant switch
+        if (myEpoch !== _staffTokenEpoch[lane]) return null;
+        if (typeof window !== 'undefined' && window.isTerminalLocked) return null;
+        const currentStore = String(
+            (typeof shopProfile !== 'undefined' && shopProfile?.storeCode)
+            || (typeof localStorage !== 'undefined' && (localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_shop_code')))
+            || ''
+        ).trim().toUpperCase();
+        if (currentStore && currentStore !== storeCode) return null;
+
+        if (isElevate) {
+            const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
+            if (!(pinAuthUntil > Date.now())) return null;
+            try { sessionStorage.setItem('billnaw_elevated_staff_token', data.staffToken); } catch (e) {}
+        } else {
+            const activeStaffNow = (typeof window !== 'undefined' && window.currentStaff) || (typeof currentStaff !== 'undefined' ? currentStaff : null);
+            if (!activeStaffNow) return null;
+            if (staff && staff.id !== undefined && String(activeStaffNow.id) !== String(staff.id)) return null;
+            try {
+                localStorage.setItem('billnaw_staff_token', data.staffToken);
+                sessionStorage.setItem('billnaw_staff_token', data.staffToken);
+            } catch (e) {}
+        }
+        return data.staffToken;
+    } catch (e) {
+        // Offline-safe: local shift continues seamlessly without blocking POS checkout
+    } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (_staffTokenControllers[lane] === controller) {
+            _staffTokenControllers[lane] = null;
+        }
+    }
+    return null;
+}
+window.requestSignedStaffToken = requestSignedStaffToken;
+
+function unlockTerminal(staff, showWelcomeToast = true, options = {}) {
     isTerminalLocked = false;
     window.isTerminalLocked = false;
     if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
+    if (options && options.preserveStaffToken === true) {
+        clearSignedStaffTokens('elevated');
+    } else {
+        clearSignedStaffTokens('all');
+    }
     const accessProfile = cacheStaffAccessProfile(staff);
     try {
         sessionStorage.removeItem('billnaw_admin_pin_auth_until');
@@ -735,10 +849,25 @@ function lockTerminal(notify = true) {
     isTerminalLocked = true;
     window.isTerminalLocked = true;
     if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
+    clearSignedStaffTokens();
     try {
         sessionStorage.removeItem('billnaw_admin_pin_auth_until');
         localStorage.setItem('billnaw_terminal_locked', 'true');
     } catch (e) {}
+
+    // P2: Dismiss open operational modals while preserving auth & security lockout overlays
+    if (typeof document !== 'undefined') {
+        const preservedAuthIds = new Set([
+            'loginOverlay', 'shopAuthModal', 'cloudSyncOverlay', 'appUpdateInstallOverlay',
+            'devicePairingOverlay', 'deviceRevokedOverlay', 'deviceLockedOverlay',
+            'subscriptionRevokedOverlay', 'activationOverlay'
+        ]);
+        document.querySelectorAll('.modal-overlay').forEach(m => {
+            if (m && !preservedAuthIds.has(m.id)) {
+                m.style.display = 'none';
+            }
+        });
+    }
 
     if (typeof window.setActiveAuthOverlay === 'function') {
         window.setActiveAuthOverlay('loginOverlay');
@@ -893,6 +1022,7 @@ function lockTerminalByRemote(lockedSession) {
         window.currentRole = null;
         window._menuAdminPinAuthorizedUntil = 0;
     }
+    clearSignedStaffTokens();
     try {
         sessionStorage.removeItem('billnaw_admin_pin_auth_until');
         localStorage.removeItem('billnaw_current_session_id');
@@ -1337,6 +1467,7 @@ async function confirmQuickStaffSwitch() {
                 return true;
             }
             unlockTerminal(matchedStaff);
+            requestSignedStaffToken(matchedStaff, enteredPin).catch(() => {});
             const modal = document.getElementById('staffSwitchModal');
             if (modal) modal.style.display = 'none';
             showToast(`Switched active staff to ${currentStaff.name}`);
@@ -1470,6 +1601,7 @@ async function confirmSpotManagerOverride() {
                 const authUntil = Date.now() + (30 * 60 * 1000);
                 if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = authUntil;
                 try { sessionStorage.setItem('billnaw_admin_pin_auth_until', String(authUntil)); } catch (e) {}
+                await requestSignedStaffToken(currentStaff || authorizingManager, enteredPin, { elevateMenu: true, timeoutMs: 2000 }).catch(() => {});
             }
             spotOverrideGrantMenuSession = false;
             closeSpotManagerOverrideModal(false);
@@ -1917,6 +2049,7 @@ async function loginAsAdmin() {
         ? await verifyAdminPin(inputVal)
         : ((typeof hashString === 'function' && hashString(inputVal) === shopProfile?.adminPinHash) || inputVal === '1234');
     if (isValid) { 
+        clearSignedStaffTokens('all');
         currentRole = 'admin'; 
         const adminStaff = (typeof staffList !== 'undefined' && Array.isArray(staffList) && staffList.find(s => s && s.role === 'Admin')) || {
             id: 1,
@@ -1927,7 +2060,9 @@ async function loginAsAdmin() {
         if (typeof window !== 'undefined') {
             window.currentStaff = adminStaff;
             window.currentRole = 'admin';
+            window.isTerminalLocked = false;
         }
+        isTerminalLocked = false;
 
         const devId = (typeof getDeviceId === 'function' ? getDeviceId() : null) || (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_device_id') : null) || 'DEV_MASTER';
         const sessionId = 'sess_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
@@ -1978,6 +2113,7 @@ async function loginAsAdmin() {
         if(document.getElementById('adminPinInput')) document.getElementById('adminPinInput').value = ''; 
         enforcePermissions(); 
         if (typeof updateStaffTopbarDisplay === 'function') updateStaffTopbarDisplay(adminStaff.name, 'Admin');
+        requestSignedStaffToken(adminStaff, inputVal).catch(() => {});
         showToast("Admin Access Granted"); 
     } else { 
         showToast("Incorrect PIN!"); 
@@ -2038,6 +2174,7 @@ async function logoutStaff() {
         } catch (_) {}
     }
 
+    clearSignedStaffTokens();
     try {
         localStorage.removeItem('billnaw_current_session_id');
         localStorage.removeItem('billnaw_active_staff');
@@ -2416,7 +2553,10 @@ async function submitFirstLoginPin() {
         persistStaffToFirestore(targetStaff);
     }
     if (typeof syncStaffRecordToCloud === 'function') {
-        syncStaffRecordToCloud(targetStaff).catch(() => {});
+        await Promise.race([
+            syncStaffRecordToCloud(targetStaff).catch(() => {}),
+            new Promise(r => setTimeout(r, 2000))
+        ]);
     }
     renderStaffManagementUI();
     renderLoginStaffPicker();
@@ -2432,6 +2572,7 @@ async function submitFirstLoginPin() {
     window.pendingFirstLoginStaff = null;
 
     unlockTerminal(targetStaff);
+    requestSignedStaffToken(targetStaff, newPin).catch(() => {});
     showToast(`Private PIN configured successfully! Welcome, ${targetStaff.name} (${targetStaff.role})!`, "success");
 }
 window.submitFirstLoginPin = submitFirstLoginPin;
@@ -2779,6 +2920,7 @@ async function submitAdminForgotPinReset() {
 
             if (targetStaff && typeof unlockTerminal === 'function') {
                 unlockTerminal(targetStaff);
+                requestSignedStaffToken(targetStaff, newPin).catch(() => {});
             } else {
                 const overlay = document.getElementById('loginOverlay');
                 if (overlay) overlay.style.display = 'none';

@@ -399,6 +399,23 @@ Previously, the reports section offered a confusing toggle between cards and tab
   - `js/core.js` shares `_mergePeerOrderWhatsappMeta` across `handleRemoteFirestoreUpdate` (with `storeCode` tenant check) and `posMeshChannel` `HISTORY_UPDATED`.
 - **Verification**: `scratch/test_whatsapp_bill_share_and_modal_stack.cjs` (11/11), `scratch/test_report_total_orders_card_view.cjs` (PASS), `scratch/test_m5_adversarial_challenge.cjs` (22/22), `scratch/test_billing_sound_and_back_nav.cjs` (15/15), plus live Headless Chrome CDP `elementFromPoint` stacking verification (0 uncaught exceptions).
 
+---
+
+## 16. 🛡️ P1 Zero-Downtime Signed Staff PIN Tokens & Introspection Hardening
+
+- **Cryptographic Staff Session JWTs (`server/auth-service.js`, `server.js`, `netlify/functions/api.js`)**:
+  - Added `POST /api/auth/staff-token` (Express + Netlify parity, per-IP `20/5m` + per-store `30/5m` rate limits, `CORS_HEADERS` allowing `x-staff-token` & exposing `x-staff-token-invalid`).
+  - `verifyStaffPinHashServer()` verifies all existing customer PIN formats (`v2` salted SHA-256, non-WebCrypto salted hash, unsalted `hashString`, `profile.adminSaltedPinHash` + `profile.adminPinSalt`, legacy plaintext, and default `'1234'` ONLY when no custom Admin PIN exists anywhere in the store).
+  - `issueStaffSessionTokenForStore()` fails closed (`503`) if `storeState` is unavailable, rejects `Inactive`/`Suspended` staff, bounds `staffId`, and mints 24h `staff_session` HS256 JWTs bound to `storeCode` and server-resolved role. Temporary Admin-PIN menu elevation (`elevateMenu: true`) preserves the caller's actual base role (`Floor Server`/`Kitchen Chef`) and grants **ONLY `manage_menu`** (blocking `settle_bills`/`void_invoice` with `403`).
+  - `verifyEndpointAccess()` enforces `x-staff-token` cryptographically (ignoring spoofed `x-staff-role`, failing closed `401` + `x-staff-token-invalid: 1` on tampered/expired/cross-tenant tokens) while preserving zero-downtime `x-staff-role` fallback for existing live customer tabs mid-shift or offline unless `REQUIRE_SIGNED_STAFF_TOKEN=true`.
+  - Reverse token confusion blocked: `verifyTenantAuthorization()` and `verifySession()` explicitly reject `tokenType === 'staff_session'` (`401`). Added `kots` RBAC check (`take_orders` OR `update_prep_status`) and `sendRbacDenied`/`rbacDeniedResponse` on `/api/auth/sessions/revoke`.
+- **Client Token Lifecycle & P2/P3 Fixes (`js/staff.js`, `js/core.js`, `js/cloud-sync.js`, `js/shop-auth.js`, `js/dashboard.js`)**:
+  - `requestSignedStaffToken()` & `clearSignedStaffTokens()` use per-lane (`base`/`elevated`) monotonic `_staffTokenEpoch` counters + `AbortController` + post-await lock/store/staffId validation; wired across `confirmStaffLogin`, `confirmQuickStaffSwitch`, `confirmStaffProfilePin`/`activateStaffProfileSession`, `loginAsAdmin`, `submitFirstLoginPin`, `submitAdminForgotPinReset`, `confirmSpotManagerOverride`, and `js/shop-auth.js` login resets.
+  - `initStaffSystem()` preserves `billnaw_staff_token` across 24h reload (`{ preserveStaffToken: true }`). Both `billnawFetch` and `dispatchBackendStoreSync` treat `401` + `x-staff-token-invalid: 1` as PIN-pad lock ONLY (keeping `billnaw_auth_token` intact so shops are never logged out).
+  - **P2**: `lockTerminal()` dismisses open operational `.modal-overlay` elements while preserving auth/revocation overlays; `subscribeInvoicesCloudListener()` merges peer WhatsApp metadata via `_mergePeerOrderWhatsappMeta()`.
+  - **P3**: `openEditOrderModal()` compares `String(o.id) === String(id)`.
+- **Verification**: `scratch/test_p1_signed_staff_token_and_debug_hardening.cjs` (6/6), `test_auth_suite.cjs` (98/98), `test_api_token_verification.cjs` (24/24), `test_realtime_lww_multidevice_pos.cjs` (10/10), `test_netlify_routing.cjs` (7/7), `test_session_epoch_migration.cjs` (14/14), `test_whatsapp_bill_share_and_modal_stack.cjs` (11/11), `test_addon_item_notification_and_sync.cjs` (14/14), live Express `:5000` + Netlify handler E2E, live Headless Chrome CDP (unlock, 24h reload token preservation, 401 shop-safe lock, mobile `390x844`, 0 uncaught exceptions), plus parallel `code-reviewer` + `security-reviewer` double `APPROVE`.
+
 
 
 

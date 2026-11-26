@@ -72,6 +72,8 @@ import {
   verifyTenantAuthorization,
   hasRolePermission,
   verifyEndpointAccess,
+  issueStaffSessionTokenForStore,
+  getShopRecord,
   checkRateLimit,
   normalizeBackendRole,
   normalizeEmail as normalizeAuthEmail,
@@ -155,8 +157,8 @@ const CORS_HEADERS = {
   'Content-Type': 'application/json',
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, x-shop-id, x-shop-email, x-store-code, x-auth-token, x-staff-role, x-staff-id, x-session-token, x-gemini-api-key, x-api-key, x-admin-secret',
-  'Access-Control-Expose-Headers': 'x-refreshed-token, Authorization, Content-Type'
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, x-shop-id, x-shop-email, x-store-code, x-auth-token, x-staff-token, x-staff-role, x-staff-id, x-session-token, x-gemini-api-key, x-api-key, x-admin-secret',
+  'Access-Control-Expose-Headers': 'x-refreshed-token, x-staff-token-invalid, Authorization, Content-Type'
 };
 
 function jsonResponse(statusCode, data, extraHeaders = {}) {
@@ -165,6 +167,14 @@ function jsonResponse(statusCode, data, extraHeaders = {}) {
     headers: { ...CORS_HEADERS, ...extraHeaders },
     body: JSON.stringify(data)
   };
+}
+
+function rbacDeniedResponse(rbac) {
+  const extra = (rbac && rbac.staffTokenInvalid) ? { 'x-staff-token-invalid': '1' } : {};
+  return jsonResponse((rbac && rbac.status) || 403, {
+    success: false,
+    error: (rbac && rbac.error) || 'Access denied.'
+  }, extra);
 }
 
 function extractAuthToken(event, body, { allowBodyToken = true, allowQueryToken = true } = {}) {
@@ -235,7 +245,7 @@ function requireTenantAndPermission(event, body, {
     if (!rbac.allowed) {
       return {
         ok: false,
-        response: jsonResponse(rbac.status || 403, { success: false, error: rbac.error })
+        response: rbacDeniedResponse(rbac)
       };
     }
   }
@@ -1149,31 +1159,43 @@ export async function handler(event, context) {
     if (staff !== undefined || replaceStaff !== undefined || deletedStaffId !== undefined || deletedStaffIds !== undefined) {
       const staffRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'manage_staff' });
       if (!staffRbac.allowed) {
-        return jsonResponse(staffRbac.status || 403, { success: false, error: staffRbac.error });
+        return rbacDeniedResponse(staffRbac);
       }
     }
     if (menu !== undefined || deletedMenuIds !== undefined || deletedMenuNames !== undefined || menuVersion !== undefined || categories !== undefined) {
       const menuRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'manage_menu' });
       if (!menuRbac.allowed) {
-        return jsonResponse(menuRbac.status || 403, { success: false, error: menuRbac.error });
+        return rbacDeniedResponse(menuRbac);
       }
     }
     if (tables !== undefined || expenses !== undefined || customers !== undefined || dailyReport !== undefined) {
       const opsRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'take_orders' });
       if (!opsRbac.allowed) {
-        return jsonResponse(opsRbac.status || 403, { success: false, error: opsRbac.error });
+        return rbacDeniedResponse(opsRbac);
+      }
+    }
+    if (kots !== undefined) {
+      const kotOrderRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'take_orders' });
+      if (!kotOrderRbac.allowed) {
+        if (kotOrderRbac.staffTokenInvalid) {
+          return rbacDeniedResponse(kotOrderRbac);
+        }
+        const kotPrepRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'update_prep_status' });
+        if (!kotPrepRbac.allowed) {
+          return rbacDeniedResponse(kotPrepRbac);
+        }
       }
     }
     if (history !== undefined) {
       const settleRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'settle_bills' });
       if (!settleRbac.allowed) {
-        return jsonResponse(settleRbac.status || 403, { success: false, error: settleRbac.error });
+        return rbacDeniedResponse(settleRbac);
       }
     }
     if (khata !== undefined) {
       const khataRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'settle_bills' });
       if (!khataRbac.allowed) {
-        return jsonResponse(khataRbac.status || 403, { success: false, error: khataRbac.error });
+        return rbacDeniedResponse(khataRbac);
       }
     }
 
@@ -1188,7 +1210,7 @@ export async function handler(event, context) {
       dailyReport !== undefined
     );
     if (!settingsRbac.allowed && !hasOperationalPayload && (ownerEmail !== undefined || profile !== undefined)) {
-      return jsonResponse(settingsRbac.status || 403, { success: false, error: settingsRbac.error });
+      return rbacDeniedResponse(settingsRbac);
     }
 
     const normalizedEmail = settingsRbac.allowed
@@ -1231,7 +1253,7 @@ export async function handler(event, context) {
     }
     const rbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'manage_staff' });
     if (!rbac.allowed) {
-      return jsonResponse(rbac.status || 403, { success: false, error: rbac.error });
+      return rbacDeniedResponse(rbac);
     }
     const extraHeaders = auth.refreshedToken ? { 'x-refreshed-token': auth.refreshedToken } : {};
 
@@ -1257,7 +1279,7 @@ export async function handler(event, context) {
     }
     const rbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'manage_staff' });
     if (!rbac.allowed) {
-      return jsonResponse(rbac.status || 403, { success: false, error: rbac.error });
+      return rbacDeniedResponse(rbac);
     }
     const extraHeaders = auth.refreshedToken ? { 'x-refreshed-token': auth.refreshedToken } : {};
 
@@ -2496,6 +2518,70 @@ export async function handler(event, context) {
   }
 
   // -----------------------------------------------------------
+  // Route: /auth/staff-token (P1 Signed Staff PIN Session Token)
+  // -----------------------------------------------------------
+  if (event.httpMethod === 'POST' && (cleanPath === '/auth/staff-token' || cleanPath.endsWith('/auth/staff-token'))) {
+    const requestedStore = sanitizeTenantStoreCode(event, body) || '';
+    const token = extractAuthToken(event, body, { allowBodyToken: false, allowQueryToken: false });
+    const auth = verifyTenantAuthorization({ token, targetStoreCode: requestedStore, allowGracefulMigration: false });
+    if (!auth.authorized) {
+      return jsonResponse(auth.status || 401, { success: false, error: auth.error });
+    }
+    const storeCode = auth.storeCode || requestedStore;
+    const clientIp = headers['x-nf-client-connection-ip'] || 'client';
+    const rateCheck = checkRateLimit({
+      key: `staff_pin_token_${clientIp}_${storeCode}`,
+      limit: 20,
+      windowSeconds: 300,
+      message: 'Too many staff PIN verification attempts. Please wait 5 minutes.'
+    });
+    if (!rateCheck.allowed) {
+      return jsonResponse(429, { success: false, error: rateCheck.error, retryAfter: rateCheck.retryAfter });
+    }
+    const storeRateCheck = checkRateLimit({
+      key: `staff_pin_store_${storeCode}`,
+      limit: 30,
+      windowSeconds: 300,
+      message: 'Too many staff PIN verification attempts for this store. Please wait 5 minutes.'
+    });
+    if (!storeRateCheck.allowed) {
+      return jsonResponse(429, { success: false, error: storeRateCheck.error, retryAfter: storeRateCheck.retryAfter });
+    }
+
+    const { pin, staffId, elevateMenu } = body || {};
+    let storeState = null;
+    try {
+      const cloudRes = await getStoreFromFirestoreREST(storeCode);
+      if (cloudRes && cloudRes.success) storeState = cloudRes;
+    } catch (_) {}
+    if (!storeState) {
+      storeState = await getStoreStateFromPersistentCache(storeCode).catch(() => null);
+    }
+    if (!storeState) {
+      storeState = getShopRecord(storeCode) || null;
+    }
+
+    const issued = issueStaffSessionTokenForStore({
+      authResult: auth,
+      storeState,
+      pin,
+      staffId,
+      elevateMenu: Boolean(elevateMenu)
+    });
+    const extraHeaders = auth.refreshedToken ? { 'x-refreshed-token': auth.refreshedToken } : {};
+    if (!issued.ok) {
+      return jsonResponse(issued.status || 401, { success: false, error: issued.error }, extraHeaders);
+    }
+    return jsonResponse(200, {
+      success: true,
+      staffToken: issued.staffToken,
+      staff: issued.staff,
+      expiresIn: issued.expiresIn,
+      elevatedMenu: Boolean(issued.elevatedMenu)
+    }, extraHeaders);
+  }
+
+  // -----------------------------------------------------------
   // Route: /auth/validate-device & /auth/validate-device-and-login
   // -----------------------------------------------------------
   if (event.httpMethod === 'POST' && (cleanPath.includes('validate-device'))) {
@@ -2887,7 +2973,7 @@ export async function handler(event, context) {
     if (!isSelfRevoke) {
       const rbac = verifyEndpointAccess({ authResult: gate.auth, eventOrReq: event, requiredPermission: 'manage_staff' });
       if (!rbac.allowed) {
-        return jsonResponse(rbac.status || 403, { success: false, error: rbac.error });
+        return rbacDeniedResponse(rbac);
       }
     }
 

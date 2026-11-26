@@ -1831,7 +1831,7 @@ function openEditOrderModal(id) {
         if (typeof showToast === 'function') showToast("Editing settled bills is locked to Admin only.", "error");
         return;
     }
-    const order = orderHistory.find(o => o.id === id);
+    const order = orderHistory.find(o => String(o.id) === String(id));
     if (!order || _isOrderVoidRecord(order)) return;
     document.getElementById('editOrderId').value = id; 
     document.getElementById('editBillNoDisplay').innerText = order.billNo || 'N/A';

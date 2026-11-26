@@ -221,10 +221,10 @@ Because the frontend uses a static script architecture (zero bundler overhead fo
 
 These items are **non-blocking** for current production operation but are tracked for upcoming hardening sprints:
 
-| Priority | Item | Location | Recommended Improvement |
+| Priority | Item | Location | Status & Notes |
 |---|---|---|---|
-| **P1** | Server-signed per-staff PIN JWTs | `server/auth-service.js`, `js/core.js` | Replace client-attached `x-staff-role` header (paired with shop Owner JWT) with short-lived per-staff PIN tokens issued on unlock so Cashier/Server limits are cryptographically unspoofable even with DevTools. |
-| **P2** | Close operational modals on idle `lockTerminal()` | `js/staff.js:725` | Hide open non-auth `.modal-overlay` elements (`#ordersLogModal`, `#billInvoiceModal`, `#waBillPhoneModal`, etc.) inside `lockTerminal()` so they cannot visually sit above `#loginOverlay` (`1000005`). |
-| **P2** | `subscribeInvoicesCloudListener` WA metadata parity | `js/core.js:4180` | Route real-time `/invoices` subcollection listener merges through `_mergePeerOrderWhatsappMeta()` for 100% parity with `handleRemoteFirestoreUpdate` and `HISTORY_UPDATED`. |
-| **P3** | Strict Content Security Policy (CSP) header | `server.js`, `netlify.toml` | Add report-only then enforced CSP once inline `onclick` handlers are progressively migrated to delegated listeners. |
-| **P3** | Minor edge-case polish | `js/dashboard.js:1829`, `js/pos.js:5090` | Use `String(o.id) === String(id)` in `openEditOrderModal`; tighten `extractNormalizedPhone` to ignore unprefixed 2-digit prefixes like `"Table 12 9876543210"`. |
+| **P1** | Server-signed per-staff PIN JWTs | `server/auth-service.js`, `server.js`, `netlify/functions/api.js`, `js/staff.js`, `js/core.js`, `js/cloud-sync.js`, `js/shop-auth.js` | **RESOLVED** — `POST /api/auth/staff-token` mints 24h HS256 `staff_session` JWTs (plus least-privilege `manage_menu`-only elevated tokens) with zero-downtime `x-staff-role` fallback for existing live shifts (`REQUIRE_SIGNED_STAFF_TOKEN=true` opt-in). |
+| **P2** | Close operational modals on idle `lockTerminal()` | `js/staff.js` (`lockTerminal`) | **RESOLVED** — Hides open operational `.modal-overlay` elements while preserving auth & revocation overlays (`deviceRevokedOverlay`, `subscriptionRevokedOverlay`, etc.). |
+| **P2** | `subscribeInvoicesCloudListener` WA metadata parity | `js/core.js` (`subscribeInvoicesCloudListener`) | **RESOLVED** — Routes real-time `/invoices` subcollection updates through `_mergePeerOrderWhatsappMeta()`. |
+| **P3** | Strict Content Security Policy (CSP) header | `server.js`, `netlify.toml` | **OPEN (Non-Blocking)** — Add report-only then enforced CSP once inline `onclick` handlers are progressively migrated to delegated listeners. |
+| **P3** | Minor edge-case polish | `js/dashboard.js` (`openEditOrderModal`), `js/pos.js` (`extractNormalizedPhone`) | **PARTIALLY RESOLVED** — `openEditOrderModal` updated to `String(o.id) === String(id)`. Remaining low-priority polish: tighten `extractNormalizedPhone` to ignore unprefixed 2-digit prefixes like `"Table 12 9876543210"`. |

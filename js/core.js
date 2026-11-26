@@ -109,25 +109,49 @@ document.addEventListener('click', function(e) {
                 if (!headers.has('x-store-code')) headers.set('x-store-code', storeCode);
             }
 
-            // Attach active staff role headers for granular RBAC if present
+            // Attach active staff role & signed staff session token headers for granular RBAC
             try {
                 const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
                 const isPinElevated = pinAuthUntil > Date.now();
+                const elevatedStaffToken = (isPinElevated && typeof sessionStorage !== 'undefined')
+                    ? (sessionStorage.getItem('billnaw_elevated_staff_token') || '')
+                    : '';
+                const baseStaffToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
+                    || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
+                    || '';
                 const activeStaffRaw = localStorage.getItem('billnaw_active_staff') || sessionStorage.getItem('billnaw_active_staff');
                 if (activeStaffRaw) {
                     const activeStaff = JSON.parse(activeStaffRaw);
-                    if (activeStaff && activeStaff.role && !headers.has('x-staff-role')) {
-                        const rawRole = String(activeStaff.role).trim();
-                        const effectiveRole = (isPinElevated && (rawRole === 'Floor Server' || rawRole === 'Server' || rawRole === 'Waiter'))
-                            ? 'Cashier'
-                            : rawRole;
+                    const rawRole = String(activeStaff?.role || '').trim();
+                    const lowerRole = rawRole.toLowerCase();
+                    const isMenuRestrictedRole = (
+                        lowerRole === 'floor server' || lowerRole === 'server' || lowerRole === 'waiter' ||
+                        lowerRole === 'waiters' || lowerRole === 'floor_server' ||
+                        lowerRole === 'kitchen chef' || lowerRole === 'chef' || lowerRole === 'kitchen'
+                    );
+                    if (rawRole && !headers.has('x-staff-role')) {
+                        const effectiveRole = (isPinElevated && isMenuRestrictedRole) ? 'Cashier' : rawRole;
                         headers.set('x-staff-role', effectiveRole);
                     }
                     if (activeStaff && activeStaff.id && !headers.has('x-staff-id')) {
                         headers.set('x-staff-id', String(activeStaff.id));
                     }
-                } else if (isPinElevated && !headers.has('x-staff-role')) {
-                    headers.set('x-staff-role', 'Cashier');
+                    if (!headers.has('x-staff-token')) {
+                        if (isPinElevated && isMenuRestrictedRole) {
+                            if (elevatedStaffToken) {
+                                headers.set('x-staff-token', elevatedStaffToken);
+                            }
+                        } else if (baseStaffToken) {
+                            headers.set('x-staff-token', baseStaffToken);
+                        }
+                    }
+                } else if (isPinElevated) {
+                    if (!headers.has('x-staff-role')) headers.set('x-staff-role', 'Cashier');
+                    if (elevatedStaffToken && !headers.has('x-staff-token')) {
+                        headers.set('x-staff-token', elevatedStaffToken);
+                    }
+                } else if (baseStaffToken && !headers.has('x-staff-token')) {
+                    headers.set('x-staff-token', baseStaffToken);
                 }
             } catch (e) {}
 
@@ -144,14 +168,36 @@ document.addEventListener('click', function(e) {
                     } catch (e) {}
                 }
 
-                // If sync endpoint rejected with 401, purge stale token and prompt re-auth without unauthenticated retry
+                // Distinguish staff PIN token expiry (lock PIN pad only) from shop JWT expiry (shop re-login)
                 if (response.status === 401) {
+                    const isStaffTokenRejected = response.headers && response.headers.get('x-staff-token-invalid') === '1';
                     const urlStr = typeof input === 'string' ? input : (input?.url || '');
-                    if (urlStr.includes('/sync/store-data') || urlStr.includes('/api/sync/')) {
+                    if (isStaffTokenRejected) {
+                        if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
+                        if (typeof clearSignedStaffTokens === 'function') {
+                            clearSignedStaffTokens('all');
+                        } else {
+                            try {
+                                localStorage.removeItem('billnaw_staff_token');
+                                sessionStorage.removeItem('billnaw_staff_token');
+                                sessionStorage.removeItem('billnaw_elevated_staff_token');
+                            } catch (e) {}
+                        }
+                        try { sessionStorage.removeItem('billnaw_admin_pin_auth_until'); } catch (e) {}
+                        if (typeof lockTerminal === 'function') {
+                            lockTerminal(true);
+                        }
+                    } else if (urlStr.includes('/sync/store-data') || urlStr.includes('/api/sync/')) {
+                        if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
+                        if (typeof clearSignedStaffTokens === 'function') clearSignedStaffTokens('all');
                         try {
                             localStorage.removeItem('billnaw_auth_token');
                             localStorage.removeItem('billnaw_auth_mode');
+                            localStorage.removeItem('billnaw_staff_token');
                             sessionStorage.removeItem('billnaw_auth_token');
+                            sessionStorage.removeItem('billnaw_staff_token');
+                            sessionStorage.removeItem('billnaw_elevated_staff_token');
+                            sessionStorage.removeItem('billnaw_admin_pin_auth_until');
                         } catch (e) {}
                         if (typeof openShopAuthModal === 'function') {
                             openShopAuthModal(true);
@@ -4195,13 +4241,20 @@ function subscribeInvoicesCloudListener(targetStoreCode = null) {
                                 hasNewInvoices = true;
                                 const totalAmount = inv.amount !== undefined ? Number(inv.amount) : (inv.final_payable_paise !== undefined ? inv.final_payable_paise / 100 : existing.amount);
                                 const rawItems = inv.rawItems || inv.items || existing.rawItems || [];
-                                orderMap.set(key, {
+                                const mergedNewer = {
                                     ...existing,
                                     ...inv,
                                     rawItems,
                                     items: Array.isArray(rawItems) ? rawItems.map(it => `${it.qty || it.quantity || 1}x ${it.name || 'Item'}`).join(', ') : existing.items,
                                     amount: totalAmount
-                                });
+                                };
+                                orderMap.set(key, _mergePeerOrderWhatsappMeta(mergedNewer, existing));
+                            } else {
+                                const withWaMeta = _mergePeerOrderWhatsappMeta(existing, inv);
+                                if (withWaMeta !== existing) {
+                                    hasNewInvoices = true;
+                                    orderMap.set(key, withWaMeta);
+                                }
                             }
                         }
                     }
@@ -5346,18 +5399,43 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
             } else if (res && (res.status === 401 || res.status === 403)) {
                 console.warn(`[BACKEND SYNC] RBAC/Auth rejected (${res.status}) - handling queue safely`);
                 if (res.status === 401) {
+                    const isStaffTokenRejected = res.headers && res.headers.get('x-staff-token-invalid') === '1';
                     const qMapErr = readOfflineSyncQueueMap();
                     const qKey = existingQueueKey || targetStoreCode;
                     qMapErr[qKey] = _mergePendingPayloads(qMapErr[qKey], finalPayload, targetStoreCode);
                     writeOfflineSyncQueueMap(qMapErr);
-                    setCloudSyncStatus('offline', 'Auth Required (Saved Locally)');
-                    try {
-                        localStorage.removeItem('billnaw_auth_token');
-                        localStorage.removeItem('billnaw_auth_mode');
-                        sessionStorage.removeItem('billnaw_auth_token');
-                    } catch (e) {}
-                    if (typeof openShopAuthModal === 'function') {
-                        openShopAuthModal(true);
+                    if (isStaffTokenRejected) {
+                        // Staff PIN session expired/invalid: keep shop signed in, lock PIN pad only
+                        setCloudSyncStatus('offline', 'Staff PIN Required (Saved Locally)');
+                        if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
+                        if (typeof clearSignedStaffTokens === 'function') {
+                            clearSignedStaffTokens('all');
+                        } else {
+                            try {
+                                localStorage.removeItem('billnaw_staff_token');
+                                sessionStorage.removeItem('billnaw_staff_token');
+                                sessionStorage.removeItem('billnaw_elevated_staff_token');
+                            } catch (e) {}
+                        }
+                        try { sessionStorage.removeItem('billnaw_admin_pin_auth_until'); } catch (e) {}
+                        if (typeof lockTerminal === 'function') {
+                            lockTerminal(true);
+                        }
+                    } else {
+                        setCloudSyncStatus('offline', 'Auth Required (Saved Locally)');
+                        if (typeof clearSignedStaffTokens === 'function') clearSignedStaffTokens('all');
+                        try {
+                            localStorage.removeItem('billnaw_auth_token');
+                            localStorage.removeItem('billnaw_auth_mode');
+                            localStorage.removeItem('billnaw_staff_token');
+                            sessionStorage.removeItem('billnaw_auth_token');
+                            sessionStorage.removeItem('billnaw_staff_token');
+                            sessionStorage.removeItem('billnaw_elevated_staff_token');
+                            sessionStorage.removeItem('billnaw_admin_pin_auth_until');
+                        } catch (e) {}
+                        if (typeof openShopAuthModal === 'function') {
+                            openShopAuthModal(true);
+                        }
                     }
                 } else {
                     // 403 Forbidden (role boundary rejection): drop rejected fields but retain earlier restricted Admin/Menu changes so queue never wipes pending Admin sync
@@ -7191,6 +7269,7 @@ const TENANT_CACHE_LOCALSTORAGE_KEYS = [
     'billnaw_daily_summary_v1', 'billnaw_unsynced_orders',
     'billnaw_menu', 'billnaw_active_cart', 'billnaw_offline_orders',
     'billnaw_authorized_devices', 'billnaw_active_sessions', 'billnaw_active_staff',
+    'billnaw_staff_token', 'billnaw_staff_access_cache',
     'billnaw_last_staff_id', 'billnaw_current_session_id', 'billnaw_terminal_locked',
     'billnaw_pin_verified_at', 'billnaw_session_revoked',
     'cafe_khata', 'billnaw_culinary_materials', 'billnaw_culinary_batches',
@@ -7452,8 +7531,13 @@ async function checkAndApplySessionEpoch(force = false) {
         // Staff cache
         localStorage.removeItem('billnaw_store_staff');
         localStorage.removeItem('billnaw_active_staff');
+        localStorage.removeItem('billnaw_staff_token');
         localStorage.removeItem('billnaw_last_staff_id');
         localStorage.removeItem('billnaw_deleted_staff_ids');
+        try {
+            sessionStorage.removeItem('billnaw_staff_token');
+            sessionStorage.removeItem('billnaw_elevated_staff_token');
+        } catch (e) {}
 
         if (typeof idb !== 'undefined') {
             if (typeof idb.delete === 'function') await idb.delete('cafe_staff').catch(() => {});
@@ -8868,7 +8952,7 @@ function initStaffSystem() {
             } else {
                 // Within 24-hour shift window: remain smoothly unlocked without asking for PIN on reload
                 if (typeof unlockTerminal === 'function') {
-                    unlockTerminal(currentStaff, false);
+                    unlockTerminal(currentStaff, false, { preserveStaffToken: true });
                 }
             }
         } else if (!skipLockOverlay && !isExpired && isRealAuthMode && (isLocked || !is24hShiftValid || !currentStaff)) {

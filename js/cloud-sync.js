@@ -323,6 +323,9 @@ async function confirmStaffProfilePin() {
                 return;
             }
             activateStaffProfileSession(targetStaff);
+            if (typeof requestSignedStaffToken === 'function') {
+                requestSignedStaffToken(targetStaff, enteredPin).catch(() => {});
+            }
         } else {
             if (typeof showToast === 'function') showToast("Incorrect PIN / OTP. Please try again.", "error");
             clearGatewayPin();
@@ -339,9 +342,24 @@ function _cancelStaffPinEntry() {
     clearGatewayPin();
 }
 
-function activateStaffProfileSession(staff) {
+function activateStaffProfileSession(staff, options = {}) {
     _cancelStaffPinEntry();
     hideStaffProfileSelector(true);
+    if (typeof window !== 'undefined') {
+        window.isTerminalLocked = false;
+        window._menuAdminPinAuthorizedUntil = 0;
+    }
+    try { isTerminalLocked = false; } catch (_) {}
+    if (typeof clearSignedStaffTokens === 'function') {
+        clearSignedStaffTokens(options && options.preserveStaffToken === true ? 'elevated' : 'all');
+    } else if (!(options && options.preserveStaffToken === true)) {
+        try {
+            localStorage.removeItem('billnaw_staff_token');
+            sessionStorage.removeItem('billnaw_staff_token');
+            sessionStorage.removeItem('billnaw_elevated_staff_token');
+        } catch (e) {}
+    }
+    try { sessionStorage.removeItem('billnaw_admin_pin_auth_until'); } catch (e) {}
 
     if (typeof ensureShopProfileHydrated === 'function') {
         Promise.resolve(ensureShopProfileHydrated()).then(() => {
