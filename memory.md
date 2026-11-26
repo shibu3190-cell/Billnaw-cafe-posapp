@@ -181,6 +181,8 @@ The `#customers` view unifies customer management into 3 clean segmented tabs:
 | [`js/settings.js`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/js/settings.js) | Store profile, subscription tiers, cashier PIN management, cloud sync status, store reset |
 | [`server/auth-service.js`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/server/auth-service.js) | Email + OTP generation, verification, password hashing, session tokens, Demo POS mode |
 | [`server/gemini-service.js`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/server/gemini-service.js) | Gemini API interface for menu OCR digitization and gourmet food photography prompt expansion |
+| [`architecture.md`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/architecture.md) | Authoritative system architecture, sync/LWW rules, RBAC matrix, modal z-index ladder, device performance budget & feature-adjustment guide |
+| [`workflow.md`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/workflow.md) | End-to-end single-device & 10-device workflows, full Login-to-Invoice CRUD matrix, device/network stress playbook & release QA checklist |
 
 ---
 
