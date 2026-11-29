@@ -2,7 +2,7 @@
 
 > **Purpose**: Authoritative architectural blueprint for developers, team leads, and AI assistants working on Billnaw Cafe POS. Designed to explain how every layer connects, why specific guardrails exist, and exactly where to make safe feature adjustments without breaking single-device, multi-device, or low-RAM mobile reliability.
 >
-> **Active Branch**: `feat/rush-hour-sync-pwa-hardening` (Base: `main`) | **Default Server**: `http://localhost:5000` (`0.0.0.0:5000`)
+> **Active Branch**: `main` | **Default Server**: `http://localhost:5000` (`0.0.0.0:5000`)
 
 ---
 
@@ -29,7 +29,7 @@ flowchart TB
 
     subgraph Backend["Backend API Layer"]
         API["Express (server.js) /\nNetlify Function (netlify/functions/api.js)"]
-        SyncSvc["server/sync-service.js\n(LWW Merge, RBAC Enforcement, 429 Cache)"]
+        SyncSvc["server/sync-service.js\n(LWW Merge, Cache-First ?since= & Adapter, 429 Cache)"]
         AuthSvc["server/auth-service.js\n(HMAC JWT, Email OTP, Salted SHA-256 PINs)"]
         AiSvc["server/gemini-service.js + quota-service.js\n(OCR Vision Cascade, 15/mo Quota, BYOK)"]
         InvSvc["server/inventory-service.js\n(Batching, Recipes, Stock Deduction)"]
@@ -38,7 +38,7 @@ flowchart TB
 
     subgraph Cloud["Cloud & External Services"]
         FS["Cloud Firestore\n(/shops/{code} + /cafes/{code} + Subcollections)"]
-        Blobs["Persistent Cache\n(Netlify Blobs / Local Disk Fallback)"]
+        Blobs["Persistent Cache Adapter\n(Netlify Blobs strong / Cloudflare KV-ready / Disk)"]
         SMTP["Google SMTP (Nodemailer)\n6-Digit OTP Delivery"]
         Gemini["Google Gemini Vision API"]
         WA["WhatsApp Deep Link (wa.me)"]
@@ -60,7 +60,7 @@ flowchart TB
     API --> SubSvc
 
     SyncSvc <-->|"Firestore REST API"| FS
-    SyncSvc <-->|"Quota 429 & Cold-Start Cache"| Blobs
+    SyncSvc <-->|"Warm Cache Adapter + 429 Fallback"| Blobs
     AuthSvc --> SMTP
     AiSvc --> Gemini
 ```
@@ -132,7 +132,7 @@ Because the frontend uses a static script architecture (zero bundler overhead fo
 | **Menu & Categories** | `persistMenu()` -> `menuVersion = Date.now()` -> `/menu_meta/version` + root doc | Per-item **LWW (`updatedAt`)** + Tombstone set (`deletedMenuIds`, `deletedMenuNames`) | Re-adding a previously deleted item strips its ID/name from tombstones; non-Admin devices strip `menu` from sync unless Cashier/Manager or temporary Admin-PIN unlock is active. |
 | **Invoices / History** | Immediate `persistHistoryFirebase(order)` -> `/invoices/{invId}` + root `history` + `HISTORY_UPDATED` mesh | **Hierarchy**: `VOID` tombstone > `editVersion` > `updatedAt` | Permanent `VOID` cannot be un-voided by stale clients; Cashiers (`allowVoidAndEdit: false`) receive HTTP `403` on financial/VOID tampering, while `_extractSafeWhatsappMetadata` (`allowOverwrite: false`) permits safe non-financial `customerPhone` / `whatsappSharedAt` backfill. |
 | **Same-Device Tabs** | `BroadcastChannel('billnaw_pos_mesh')` | Per-table delta merge + `_mergePeerOrderWhatsappMeta` | Scoped by `storeCode` + `canAccessStoreData()` + prototype-key filtering (`__proto__`, `constructor`, `prototype`). |
-| **Offline & Quota 429** | Local-first write to IDB/localStorage + retry queue | Exponential backoff with single-flight lock; immediate flush on `online` event | Server falls back to **Netlify Blobs / local disk persistent cache** on Firestore HTTP `429` and flushes dirty fields on `200` recovery. Background REST polling throttles to `>= 15s` when Firestore SDK listeners are healthy and queue is empty. |
+| **Offline & Quota 429 / Cost Opt** | Local-first write to IDB/localStorage + retry queue | Exponential backoff with single-flight lock; immediate flush on `online` event; server `?since=` conditional polling | Server uses pluggable `getStoreCacheAdapter()` (Netlify Blobs `consistency: 'strong'` / Cloudflare KV-ready, 25s warm TTL + `_hasFullSnapshot` guard) to answer unchanged `?since=` polls with `~110B` `notModified: true` (**0 Firestore reads**) + `Cache-Control: no-store`. Client polls every `8s` active / `60s` with healthy listeners, **pauses completely when `document.hidden === true`** (15s resume debounce), and skips boot uploads when queue is empty. |
 
 ---
 
@@ -213,7 +213,8 @@ Because the frontend uses a static script architecture (zero bundler overhead fo
 | Reports Cards / Total Orders / Edit / Void | `js/dashboard.js` (`renderOrderHistoryCard`, `saveEditedOrder`, `voidTransaction`), `css/modals.css` | `test_report_total_orders_card_view.cjs`, `test_rush_hour_hardening_and_logo.cjs` |
 | Menu CRUD / 200+ Catalog / AI OCR | `js/menu.js`, `server/gemini-service.js`, `server/quota-service.js` | `test_realtime_lww_multidevice_pos.cjs`, `test_slow_device_browser_cdp.cjs` |
 | Thermal Printing / KOT / Cloud Relay | `src/core/platform-bridge.js`, `js/pos.js` (`computeKotDelta`, `markTableKotItemsPrinted`) | `test_single_printer_and_delta.cjs`, `test_logo_qr_and_kot_isolation.cjs` |
-| Staff Roles / PIN / 24h Shift / Lockout | `src/core/rbac.js`, `js/staff.js`, `server/auth-service.js` | `test_staff_pin_sessions_24h_lifecycle.cjs`, `test_multidevice_rbac_deltakot.cjs` |
+| Staff Roles / PIN / 24h Shift / Lockout | `src/core/rbac.js`, `js/staff.js`, `server/auth-service.js` | `test_p1_signed_staff_token_and_debug_hardening.cjs`, `test_multidevice_rbac_deltakot.cjs` |
+| Cloud Cost & Cache-First Sync (`?since=`) | `server/sync-service.js`, `server/quota-service.js`, `js/core.js`, `service-worker.js` | `test_stage1_firestore_cost_optimization.cjs`, `test_comprehensive_data_sync_verification.cjs` |
 
 ---
 

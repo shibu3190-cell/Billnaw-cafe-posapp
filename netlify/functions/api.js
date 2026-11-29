@@ -1075,14 +1075,16 @@ export async function handler(event, context) {
   if (event.httpMethod === 'GET' && (cleanPath === '/sync/store-data' || cleanPath.endsWith('/sync/store-data'))) {
     const storeCode = sanitizeTenantStoreCode(event, body);
     if (!storeCode) {
-      return jsonResponse(400, { success: false, error: 'A valid storeCode is required. Tenant separation enforced.' });
+      return jsonResponse(400, { success: false, error: 'A valid storeCode is required. Tenant separation enforced.' }, { 'Cache-Control': 'no-store' });
     }
     const token = extractAuthToken(event, body);
     const auth = verifyTenantAuthorization({ token, targetStoreCode: storeCode, allowGracefulMigration: process.env.ALLOW_GRACEFUL_AUTH_MIGRATION === 'true' });
     if (!auth.authorized) {
-      return jsonResponse(auth.status || 401, { success: false, error: auth.error });
+      return jsonResponse(auth.status || 401, { success: false, error: auth.error }, { 'Cache-Control': 'no-store' });
     }
-    const extraHeaders = auth.refreshedToken ? { 'x-refreshed-token': auth.refreshedToken } : {};
+    const extraHeaders = auth.refreshedToken
+      ? { 'x-refreshed-token': auth.refreshedToken, 'Cache-Control': 'no-store' }
+      : { 'Cache-Control': 'no-store' };
     const queryParams = event.queryStringParameters || {};
     const since = typeof queryParams.since === 'string' ? queryParams.since.trim() : null;
     let forceRefresh = queryParams.force === '1' || queryParams.force === 'true';

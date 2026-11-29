@@ -55,7 +55,7 @@ flowchart TD
 - **Real-Time Sync Timings**:
   - **Table edits (`addToCart` / `modifyQty`)**: Debounced `350ms` client push -> Firestore `/tables/{tId}` (`onSnapshot` delivers to peers in ~200–800ms) + REST backup.
   - **KOT & Checkout settlement**: Immediate flush (`flushDebouncedTablePersist()`) before KOT print or checkout; settled order writes immediately to `/invoices/{invId}` and root `history`.
-  - **Background REST fallback poll**: Automatically throttled to `>= 15s` when Firestore live listeners are active and offline queue is empty (protects battery, cellular data, and Firestore quota).
+  - **Background REST fallback poll**: `SYNC_ACTIVE_INTERVAL = 8s` when listeners aren't active and `SYNC_REALTIME_FALLBACK_INTERVAL = 60s` when Firestore live listeners are active and offline queue is empty; unchanged `?since=` polls return `~110B` `notModified: true` (**0 Firestore reads**), and polling **pauses completely when `document.hidden === true`** (15s resume debounce) — protecting battery, cellular data, and Firestore quota.
 
 ---
 
@@ -123,11 +123,12 @@ flowchart TD
 
 ## 5. Team Lead & PM Release Verification Checklist
 
-Run these checks before merging `feat/rush-hour-sync-pwa-hardening` into `main` or deploying to existing customer cafes:
+Run these checks before committing to `main` or deploying to existing customer cafes:
 
-1. **Build & Syntax Integrity**:
+1. **Full Automated Suite + Build & Syntax Integrity**:
    ```powershell
-   npm run build
+   npm test
+   npm run test:refactor
    node --check server.js
    node --check server/sync-service.js
    node --check js/core.js
@@ -135,8 +136,10 @@ Run these checks before merging `feat/rush-hour-sync-pwa-hardening` into `main` 
    node --check js/dashboard.js
    node --check js/shop-auth.js
    ```
-2. **Core Feature & Security Regression Suites**:
+2. **Core Feature, Cost Optimization & Security Regression Suites**:
    ```powershell
+   node scratch/test_stage1_firestore_cost_optimization.cjs
+   node scratch/test_p1_signed_staff_token_and_debug_hardening.cjs
    node scratch/test_addon_item_notification_and_sync.cjs
    node scratch/test_whatsapp_bill_share_and_modal_stack.cjs
    node scratch/test_report_total_orders_card_view.cjs

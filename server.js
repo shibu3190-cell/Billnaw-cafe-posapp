@@ -1681,6 +1681,7 @@ function requireStrictTenantRbac(req, res, { targetStoreCode, requiredPermission
 
 // 6B2. High-Reliability Store Data & Staff Dual-Sync API (Multi-Tenant Isolated)
 app.get('/api/sync/store-data', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const storeCode = sanitizeTenantStoreCode(req);
     if (!storeCode) {

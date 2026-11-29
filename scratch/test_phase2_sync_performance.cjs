@@ -190,10 +190,14 @@ test('P2-SUBCOL-05: subscribeTablesCloudListener uses per-doc hasPendingWrites, 
   assert.strictEqual(sandbox.tablesInfo['1'].notes, undefined, 'Remote clear must not carry over stale table notes');
 });
 
-test('P2-BACKEND-06: server/sync-service.js parallelizes root+cache reads and all post-root subcollection writes', () => {
+test('P2-BACKEND-06: server/sync-service.js uses cache-first reads with parallel subcollection writes', () => {
   assert.ok(syncServiceJs.includes('const [rootReadRes, cachedStore] = await Promise.all(['), 'syncStoreToFirestoreREST must parallelize root fetch and persistent cache read');
   assert.ok(syncServiceJs.includes('const postRootTasks = [') && syncServiceJs.includes('await Promise.allSettled(postRootTasks);'), 'syncStoreToFirestoreREST must run post-root cache + subcollections concurrently');
-  assert.ok(syncServiceJs.includes('const [cached, res] = await Promise.all(['), 'getStoreFromFirestoreREST must parallelize cache read and Firestore fetch');
+  const cacheHelperBlock = syncServiceJs.slice(syncServiceJs.indexOf('async function getStoreStateFromPersistentCache('), syncServiceJs.indexOf('async function saveStoreStateToPersistentCache('));
+  assert.ok(cacheHelperBlock.includes('getStoreCacheAdapter()'), 'getStoreStateFromPersistentCache must read through pluggable getStoreCacheAdapter()');
+  const getStoreBlock = syncServiceJs.slice(syncServiceJs.indexOf('async function getStoreFromFirestoreREST('));
+  assert.ok(getStoreBlock.includes('getStoreStateFromPersistentCache(code)') && getStoreBlock.includes('isCacheFresh'), 'getStoreFromFirestoreREST must check warm cache before fetching Firestore');
+  assert.ok(getStoreBlock.includes('notModified: true') && getStoreBlock.includes('maybeNotModified('), 'getStoreFromFirestoreREST must support ?since= notModified short-circuit');
 });
 
 console.log('\n====================================================');

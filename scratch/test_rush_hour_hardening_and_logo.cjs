@@ -372,9 +372,22 @@ test('SEC-02: server sync-service enforces cold-container history root read, voi
 
 // 5. Low-Network Polling Backoff, Exponential Queue Retry & flushPendingBackendSyncs
 test('NET-01: startBackgroundSync throttles polling to >=15000ms when Firestore listeners are active & queue empty', () => {
-    const bgSyncMatch = coreJs.match(/function startBackgroundSync\(\)[\s\S]*?function stopBackgroundSync/);
-    assert.ok(bgSyncMatch, 'startBackgroundSync must exist');
-    assert.ok(bgSyncMatch[0].includes('firestoreInvoicesUnsubscribe') && bgSyncMatch[0].includes('SYNC_REALTIME_FALLBACK_INTERVAL'), 'startBackgroundSync must throttle polling when realtime listeners are active');
+    const bgSyncMatch = coreJs.match(/const SYNC_ACTIVE_INTERVAL[\s\S]*?function stopBackgroundSync/);
+    assert.ok(bgSyncMatch, '_getBackgroundSyncInterval & startBackgroundSync must exist');
+    assert.ok(bgSyncMatch[0].includes('firestoreInvoicesUnsubscribe') && bgSyncMatch[0].includes('SYNC_REALTIME_FALLBACK_INTERVAL'), 'Background sync interval helper must throttle polling when realtime listeners are active');
+    assert.ok(bgSyncMatch[0].includes('document.hidden'), 'Background sync must pause while tab is hidden');
+    const fnMatch = bgSyncMatch[0].match(/const SYNC_ACTIVE_INTERVAL[\s\S]*?function _getBackgroundSyncInterval\(\)\s*\{[\s\S]*?\}/);
+    assert.ok(fnMatch, '_getBackgroundSyncInterval must be extractable');
+    const sandbox = {
+        firestoreInvoicesUnsubscribe: () => {},
+        firestoreTablesUnsubscribe: null,
+        firestoreUnsubscribe: null,
+        readOfflineSyncQueueMap: () => ({}),
+        localStorage: { getItem: () => null },
+        Object, Array, JSON, Boolean
+    };
+    vm.runInNewContext(fnMatch[0], sandbox);
+    assert.ok(sandbox._getBackgroundSyncInterval() >= 15000, 'Interval with active listener and empty queue must be >= 15000ms');
 });
 
 test('NET-02: flushPendingBackendSyncs bypasses retry backoff while periodic flush respects exponential backoff & single-flight lock', async () => {

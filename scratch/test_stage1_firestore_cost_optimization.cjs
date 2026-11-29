@@ -302,6 +302,24 @@ async function runTests() {
 
   assert.ok(serverSrc.includes('req.query?.since') || serverSrc.includes('req.query.since'), 'server.js GET /api/sync/store-data must forward ?since=');
   assert.ok(netlifySrc.includes('since') && netlifySrc.includes('getStoreFromFirestoreREST(storeCode,'), 'netlify/functions/api.js GET /sync/store-data must forward ?since=');
+  const serverGetIdx = serverSrc.indexOf("app.get('/api/sync/store-data'");
+  const serverGetEnd = serverSrc.indexOf("app.get('/api/sync/invoices'", serverGetIdx);
+  const serverGetBlock = serverSrc.slice(serverGetIdx, serverGetEnd);
+  assert.ok(serverGetBlock.includes("'Cache-Control', 'no-store'"), 'server.js GET /api/sync/store-data must set Cache-Control: no-store');
+  const netGetIdx = netlifySrc.indexOf("'/sync/store-data' || cleanPath.endsWith('/sync/store-data')");
+  const netGetEnd = netlifySrc.indexOf("'/sync/invoices'", netGetIdx);
+  const netGetBlock = netlifySrc.slice(netGetIdx, netGetEnd);
+  assert.ok(netGetBlock.includes("'Cache-Control': 'no-store'"), 'netlify/functions/api.js GET /sync/store-data must set Cache-Control: no-store');
+
+  // Verify PWA asset version busting so live customer tablets cleanly fetch Stage 1 client code
+  const swRootSrc = fs.readFileSync(path.resolve(__dirname, '../service-worker.js'), 'utf8');
+  const swPublicSrc = fs.readFileSync(path.resolve(__dirname, '../public/sw.js'), 'utf8');
+  const htmlSrc = fs.readFileSync(path.resolve(__dirname, '../index.html'), 'utf8');
+  const verMatch = swRootSrc.match(/const ASSET_VER = '(\d+)';/);
+  assert.ok(verMatch && Number(verMatch[1]) >= 3004, 'service-worker.js ASSET_VER must be bumped >= 3004 for Stage 1 rollout');
+  assert.strictEqual(swRootSrc, swPublicSrc, 'service-worker.js and public/sw.js must be identical');
+  assert.ok(htmlSrc.includes(`js/core.js?v=${verMatch[1]}`), 'index.html must reference matching ASSET_VER for js/core.js');
+  assert.ok(!htmlSrc.includes('?v=3003'), 'index.html must not leave stale ?v=3003 asset tags behind');
 
   const serverStaffTokIdx = serverSrc.indexOf("'/api/auth/staff-token'");
   const serverStaffTokBlock = serverSrc.slice(serverStaffTokIdx, serverStaffTokIdx + 2400);

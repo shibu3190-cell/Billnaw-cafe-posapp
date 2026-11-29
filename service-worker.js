@@ -10,7 +10,7 @@
  */
 
 const CACHE_VERSION = 'billnaw-pos-shell-v4.1.0';
-const ASSET_VER = '3003';
+const ASSET_VER = '3004';
 
 // Core boot shell cached eagerly in small batches matching index.html ?v= query strings
 // so even the very first warm reload hits CacheStorage in 0ms without 304 round-trips
@@ -141,7 +141,7 @@ self.addEventListener('install', (event) => {
   );
 });
 
-// Activate Phase: Clean up previous shell caches, preserve IndexedDB, claim clients
+// Activate Phase: Clean up previous shell caches + orphaned ?v= asset entries, preserve IndexedDB, claim clients
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) => {
@@ -151,6 +151,19 @@ self.addEventListener('activate', (event) => {
             console.log('[SW] Purging outdated shell cache:', key);
             return caches.delete(key);
           }
+          return caches.open(key).then((cache) => {
+            return cache.keys().then((reqs) => Promise.all(
+              reqs.map((req) => {
+                try {
+                  const vParam = req.url ? new URL(req.url).searchParams.get('v') : null;
+                  if (vParam !== null && vParam !== ASSET_VER) {
+                    return cache.delete(req);
+                  }
+                } catch (_) {}
+                return Promise.resolve();
+              })
+            ));
+          });
         })
       );
     })
@@ -182,6 +195,7 @@ self.addEventListener('fetch', (event) => {
   // 2. Strictly bypass API endpoints and external cloud databases
   if (
     url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/.netlify/functions/') ||
     url.hostname.includes('firestore.googleapis.com') ||
     url.hostname.includes('firebase.googleapis.com') ||
     url.hostname.includes('identitytoolkit.googleapis.com')
