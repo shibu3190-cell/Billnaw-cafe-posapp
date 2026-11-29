@@ -7109,13 +7109,28 @@ let _isBgSyncRunning = false;
 let _bgSyncActive = false;
 let _bgSyncGen = 0;
 let _bgSyncListenersAttached = false;
+let _lastBgHealthCheckAt = 0;
+const _lastCloudStoreUpdatedAtByStore = Object.create(null);
 
-async function runBackgroundHealthCheck(silent = true) {
+function resetCloudSyncSinceCache(storeCode = null) {
+    if (storeCode) {
+        delete _lastCloudStoreUpdatedAtByStore[String(storeCode).trim().toUpperCase()];
+    } else {
+        for (const k of Object.keys(_lastCloudStoreUpdatedAtByStore)) {
+            delete _lastCloudStoreUpdatedAtByStore[k];
+        }
+    }
+    _lastBgHealthCheckAt = 0;
+}
+window.resetCloudSyncSinceCache = resetCloudSyncSinceCache;
+
+async function runBackgroundHealthCheck(silent = true, options = {}) {
     if (_isBgSyncRunning) return;
     _isBgSyncRunning = true;
     try {
         const storeCode = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (window.shopProfile && window.shopProfile.id);
         if (!storeCode) return;
+        const normStoreKey = String(storeCode).trim().toUpperCase();
 
         // Flush any offline queued changes first before pulling remote changes
         if (typeof flushOfflineSyncQueue === 'function') {
@@ -7151,13 +7166,37 @@ async function runBackgroundHealthCheck(silent = true) {
 
         if (!data) {
             try {
-                const res = await fetch('/api/sync/store-data?storeCode=' + encodeURIComponent(storeCode), {
+                const knownUpdatedAt = (!options || !options.forceFull) ? _lastCloudStoreUpdatedAtByStore[normStoreKey] : null;
+                let syncUrl = '/api/sync/store-data?storeCode=' + encodeURIComponent(storeCode);
+                if (knownUpdatedAt) {
+                    syncUrl += '&since=' + encodeURIComponent(knownUpdatedAt);
+                }
+                const res = await fetch(syncUrl, {
                     headers: reqHeaders
                 });
                 if (res.ok) {
                     data = await res.json();
                 }
             } catch (restErr) {}
+        }
+
+        _lastBgHealthCheckAt = Date.now();
+        // Verify active tenant did not switch while fetch was in flight before recording ?since= cache
+        const activeAfterFetch = String(
+            (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) ||
+            (window.shopProfile && window.shopProfile.id) || ''
+        ).trim().toUpperCase();
+        if (!activeAfterFetch || activeAfterFetch !== normStoreKey) {
+            return;
+        }
+        if (data && data.notModified === true) {
+            if (data.updatedAt) _lastCloudStoreUpdatedAtByStore[normStoreKey] = data.updatedAt;
+            lastCloudSyncTime = Date.now();
+            return;
+        }
+
+        if (data && data.updatedAt) {
+            _lastCloudStoreUpdatedAtByStore[normStoreKey] = data.updatedAt;
         }
 
         if (data && typeof handleRemoteFirestoreUpdate === 'function') {
@@ -7171,57 +7210,65 @@ async function runBackgroundHealthCheck(silent = true) {
     }
 }
 
-function startBackgroundSync() {
-    _bgSyncActive = true;
-    const currentGen = ++_bgSyncGen;
+const SYNC_ACTIVE_INTERVAL = 8000;  // 8s responsive active-tab sync (backed by ?since= 0-read cache hits when unchanged)
+const SYNC_REALTIME_FALLBACK_INTERVAL = 60000; // 60s low-network heartbeat when Firestore realtime listeners are streaming
+
+function _hasPendingOfflineQueueForBgSync() {
+    try {
+        const q = (typeof readOfflineSyncQueueMap === 'function') ? readOfflineSyncQueueMap() : null;
+        if (q && Object.keys(q).length > 0) return true;
+        if (typeof localStorage !== 'undefined') {
+            const rawUnsynced = localStorage.getItem('billnaw_unsynced_orders');
+            if (rawUnsynced) {
+                const list = JSON.parse(rawUnsynced);
+                if (Array.isArray(list) && list.length > 0) return true;
+            }
+        }
+        return false;
+    } catch (_) {
+        return false;
+    }
+}
+
+function _getBackgroundSyncInterval() {
+    const hasRealtime = Boolean(
+        (typeof firestoreInvoicesUnsubscribe === 'function' || typeof firestoreTablesUnsubscribe === 'function' || typeof firestoreUnsubscribe === 'function') &&
+        !_hasPendingOfflineQueueForBgSync()
+    );
+    return hasRealtime ? SYNC_REALTIME_FALLBACK_INTERVAL : SYNC_ACTIVE_INTERVAL;
+}
+
+// Module-scoped scheduler reads live _bgSyncGen so visibilitychange/focus listeners NEVER hold a stale generation closure after re-login!
+function _scheduleNextBgSync() {
+    if (!_bgSyncActive) return;
     if (_bgSyncTimer) {
         clearTimeout(_bgSyncTimer);
         _bgSyncTimer = null;
     }
-    runBackgroundHealthCheck(true);
+    // Pause background polling completely while tab is hidden/minimized/overnight (eliminates idle egress)
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const expectedGen = _bgSyncGen;
+    _bgSyncTimer = setTimeout(async () => {
+        if (!_bgSyncActive || expectedGen !== _bgSyncGen) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        await runBackgroundHealthCheck(true);
+        if (!_bgSyncActive || expectedGen !== _bgSyncGen) return;
+        _scheduleNextBgSync();
+    }, _getBackgroundSyncInterval());
+}
 
-    const SYNC_ACTIVE_INTERVAL = 4000;  // 4s fast fallback when realtime listeners are disconnected
-    const SYNC_REALTIME_FALLBACK_INTERVAL = 20000; // 20s low-network heartbeat when Firestore realtime listeners are streaming
-    const SYNC_IDLE_INTERVAL = 30000;   // 30s for backgrounded terminal (30000ms idle fallback)
+function startBackgroundSync() {
+    _bgSyncActive = true;
+    ++_bgSyncGen;
+    if (_bgSyncTimer) {
+        clearTimeout(_bgSyncTimer);
+        _bgSyncTimer = null;
+    }
+    if (typeof document === 'undefined' || !document.hidden) {
+        runBackgroundHealthCheck(true);
+    }
 
-    const _hasPendingOfflineQueue = () => {
-        try {
-            const q = (typeof readOfflineSyncQueueMap === 'function') ? readOfflineSyncQueueMap() : null;
-            if (q && Object.keys(q).length > 0) return true;
-            if (typeof localStorage !== 'undefined') {
-                const rawUnsynced = localStorage.getItem('billnaw_unsynced_orders');
-                if (rawUnsynced) {
-                    const list = JSON.parse(rawUnsynced);
-                    if (Array.isArray(list) && list.length > 0) return true;
-                }
-            }
-            return false;
-        } catch (_) {
-            return false;
-        }
-    };
-    const _hasRealtimeListenersActive = () => Boolean(
-        (typeof firestoreInvoicesUnsubscribe === 'function' || typeof firestoreTablesUnsubscribe === 'function' || typeof firestoreUnsubscribe === 'function') &&
-        !_hasPendingOfflineQueue()
-    );
-    const getInterval = () => {
-        if (typeof document !== 'undefined' && document.hidden) return SYNC_IDLE_INTERVAL;
-        if (_hasRealtimeListenersActive()) return SYNC_REALTIME_FALLBACK_INTERVAL;
-        return SYNC_ACTIVE_INTERVAL;
-    };
-
-    const scheduleNextSync = () => {
-        if (!_bgSyncActive || currentGen !== _bgSyncGen) return;
-        if (_bgSyncTimer) clearTimeout(_bgSyncTimer);
-        _bgSyncTimer = setTimeout(async () => {
-            if (!_bgSyncActive || currentGen !== _bgSyncGen) return;
-            await runBackgroundHealthCheck(true);
-            if (!_bgSyncActive || currentGen !== _bgSyncGen) return;
-            scheduleNextSync();
-        }, getInterval());
-    };
-
-    scheduleNextSync();
+    _scheduleNextBgSync();
 
     if (typeof document !== 'undefined' && !_bgSyncListenersAttached) {
         _bgSyncListenersAttached = true;
@@ -7230,21 +7277,30 @@ function startBackgroundSync() {
                 checkAndApplySessionEpoch().catch(() => {});
             }
             if (!_bgSyncActive) return;
-            if (!document.hidden) {
+            if (document.hidden) {
+                if (_bgSyncTimer) {
+                    clearTimeout(_bgSyncTimer);
+                    _bgSyncTimer = null;
+                }
+                return;
+            }
+            if ((Date.now() - _lastBgHealthCheckAt) >= 15000) {
                 runBackgroundHealthCheck(true);
             }
-            scheduleNextSync();
+            _scheduleNextBgSync();
         });
         window.addEventListener('focus', () => {
             if (typeof checkAndApplySessionEpoch === 'function') {
                 checkAndApplySessionEpoch().catch(() => {});
             }
             if (!_bgSyncActive) return;
-            runBackgroundHealthCheck(true);
-            scheduleNextSync();
+            if ((Date.now() - _lastBgHealthCheckAt) >= 15000) {
+                runBackgroundHealthCheck(true);
+            }
+            _scheduleNextBgSync();
         });
     }
-    console.info("[BackgroundSync] High-frequency (4s) real-time POS sync initialized.");
+    console.info("[BackgroundSync] Cost-optimized responsive POS sync initialized (pauses when hidden).");
 }
 
 function stopBackgroundSync() {
@@ -7310,6 +7366,9 @@ function clearAllTenantLocalData() {
         }
         if (typeof stopBackgroundSync === 'function') {
             try { stopBackgroundSync(); } catch (e) {}
+        }
+        if (typeof resetCloudSyncSinceCache === 'function') {
+            try { resetCloudSyncSinceCache(); } catch (e) {}
         }
         if (typeof window !== 'undefined' && typeof window.stopSessionHeartbeat === 'function') {
             try { window.stopSessionHeartbeat(); } catch (e) {}
@@ -8788,26 +8847,20 @@ async function initDatabase() {
         }
     }
 
-    // Auto-reconcile with Cloud Firestore: if local device has staff, tables, or profile,
-    // sync to Cloud Firestore via backend REST bridge so cloud stays 100% up-to-date.
+    // Cost-Optimized Boot Reconcile: Only push local state on reload if an offline queue actually exists.
+    // Otherwise let startBackgroundSync() pull authoritative cloud state first without wasted boot writes!
     if (typeof dispatchBackendStoreSync === 'function') {
         const currentStoreCode = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : (shopProfile?.storeCode || null);
-        if (currentStoreCode) {
-            const nonEmptyBootTables = {};
-            if (storedTables && typeof storedTables === 'object') {
-                for (const [tKey, tVal] of Object.entries(tablesInfo || {})) {
-                    if (tVal && ((Array.isArray(tVal.items) && tVal.items.length > 0) || tVal.updatedAt || tVal.clearedAt)) {
-                        nonEmptyBootTables[tKey] = tVal;
-                    }
-                }
-            }
+        const qBoot = (typeof readOfflineSyncQueueMap === 'function') ? readOfflineSyncQueueMap() : {};
+        const hasPendingOfflineBootQueue = Boolean(
+            currentStoreCode &&
+            qBoot &&
+            Object.keys(qBoot).some(k => String(qBoot[k]?.storeCode || k).trim().toUpperCase() === String(currentStoreCode).trim().toUpperCase())
+        );
+        if (currentStoreCode && hasPendingOfflineBootQueue) {
             const bootSyncPayload = {
-                profile: shopProfile,
                 storeCode: currentStoreCode
             };
-            if (Object.keys(nonEmptyBootTables).length > 0) {
-                bootSyncPayload.tables = nonEmptyBootTables;
-            }
             dispatchBackendStoreSync(bootSyncPayload, true);
         }
     }

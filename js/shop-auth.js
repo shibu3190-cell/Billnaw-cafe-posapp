@@ -1720,6 +1720,9 @@
             if (typeof window.clearAlertDedupeCaches === 'function') {
                 window.clearAlertDedupeCaches();
             }
+            if (typeof window.resetCloudSyncSinceCache === 'function') {
+                window.resetCloudSyncSinceCache();
+            }
             if (typeof sessionStorage !== 'undefined') {
                 sessionStorage.clear();
             }

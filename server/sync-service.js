@@ -9,6 +9,12 @@ const isServerlessEnv = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FU
 const STORE_CACHE_FILE = path.join(isServerlessEnv ? '/tmp' : path.resolve(process.cwd(), 'data'), 'stores_state_cache.json');
 const serverStoreMemoryCache = new Map();
 export const MAX_ROOT_HISTORY_COUNT = 50;
+export const STORE_CACHE_TTL_MS = 25000; // 25s warm read TTL (invalidated immediately on every write)
+
+let _customStoreCacheAdapter = null;
+export function setStoreCacheAdapter(adapter) {
+  _customStoreCacheAdapter = (adapter && typeof adapter.get === 'function' && typeof adapter.set === 'function') ? adapter : null;
+}
 
 export const BAPI_QUARANTINE_STAFF_IDS = Object.freeze([
   '1793965135000',
@@ -54,7 +60,7 @@ async function getNetlifyBlobStore() {
   try {
     const blobs = await import('@netlify/blobs');
     if (blobs && typeof blobs.getStore === 'function') {
-      return blobs.getStore({ name: 'billnaw-pos-stores', consistency: 'eventual' });
+      return blobs.getStore({ name: 'billnaw-pos-stores', consistency: 'strong' });
     }
   } catch (e) {
     if (process.env.NODE_ENV !== 'test') {
@@ -64,6 +70,27 @@ async function getNetlifyBlobStore() {
   return null;
 }
 
+/**
+ * Pluggable Store Cache Adapter (Memory + Disk + Netlify Blobs today; 1-file swap to Cloudflare KV later).
+ */
+export function getStoreCacheAdapter() {
+  if (_customStoreCacheAdapter) return _customStoreCacheAdapter;
+  return {
+    name: isServerlessEnv ? 'netlify-blobs-strong' : 'local-memory-disk',
+    async get(code) {
+      const blobStore = await getNetlifyBlobStore();
+      if (!blobStore) return null;
+      return await blobStore.get(code, { type: 'json' });
+    },
+    async set(code, state) {
+      const blobStore = await getNetlifyBlobStore();
+      if (!blobStore) return false;
+      await blobStore.setJSON(code, state);
+      return true;
+    }
+  };
+}
+
 export async function getStoreStateFromPersistentCache(code) {
   if (!code || typeof code !== 'string' || !/^[A-Za-z0-9_-]{3,64}$/.test(code.trim())) {
     return null;
@@ -71,20 +98,20 @@ export async function getStoreStateFromPersistentCache(code) {
   const cleanCode = code.trim();
   let cached = serverStoreMemoryCache.get(cleanCode);
   try {
-    const blobStore = await getNetlifyBlobStore();
-    if (blobStore) {
-      const blobData = await blobStore.get(cleanCode, { type: 'json' });
-      if (blobData && typeof blobData === 'object') {
-        const bTime = Date.parse(blobData.updatedAt || 0) || 0;
+    const adapter = getStoreCacheAdapter();
+    if (adapter && typeof adapter.get === 'function') {
+      const extData = await adapter.get(cleanCode);
+      if (extData && typeof extData === 'object') {
+        const bTime = Date.parse(extData.updatedAt || 0) || 0;
         const mTime = Date.parse(cached?.updatedAt || 0) || 0;
         if (!cached || bTime > mTime) {
-          cached = blobData;
-          serverStoreMemoryCache.set(cleanCode, blobData);
+          cached = extData;
+          serverStoreMemoryCache.set(cleanCode, extData);
         }
       }
     }
   } catch (e) {
-    console.warn('[SYNC BLOB] Blob read error:', e.message);
+    console.warn('[SYNC CACHE] External cache read error:', e.message);
   }
   return sanitizeStaffForTenant(cleanCode, cached);
 }
@@ -130,16 +157,24 @@ export async function saveStoreStateToPersistentCache(code, state) {
   if (state && state.staff === undefined && existing.staff !== undefined) {
     mergedState.staff = existing.staff;
   }
-  const cleanState = sanitizeStaffForTenant(cleanCode, mergedState);
+  const cleanState = sanitizeStaffForTenant(cleanCode, {
+    ...mergedState,
+    _hasFullSnapshot: Boolean(mergedState._hasFullSnapshot || existing._hasFullSnapshot),
+    _cachedAt: Date.now()
+  });
   serverStoreMemoryCache.set(cleanCode, cleanState);
+  // Never skip persistence during active Firestore 429 quota fallback (durability critical!)
+  if (isSyntheticTestStoreCode(cleanCode) && !cleanState._quotaFallbackActive) {
+    return;
+  }
   saveServerStoreCacheToDisk();
   try {
-    const blobStore = await getNetlifyBlobStore();
-    if (blobStore) {
-      await blobStore.setJSON(cleanCode, cleanState);
+    const adapter = getStoreCacheAdapter();
+    if (adapter && typeof adapter.set === 'function') {
+      await adapter.set(cleanCode, cleanState);
     }
   } catch (e) {
-    console.warn('[SYNC BLOB] Blob write error:', e.message);
+    console.warn('[SYNC CACHE] External cache write error:', e.message);
   }
 }
 
@@ -150,19 +185,25 @@ try {
     const raw = JSON.parse(fs.readFileSync(STORE_CACHE_FILE, 'utf8'));
     if (raw && typeof raw === 'object') {
       for (const [k, v] of Object.entries(raw)) {
-        if (k && v && typeof v === 'object') serverStoreMemoryCache.set(k, v);
+        if (k && isSafeObjectKey(k) && v && typeof v === 'object') serverStoreMemoryCache.set(k, v);
       }
     }
   }
 } catch (e) {}
 
+function isSyntheticTestStoreCode(code) {
+  return /^(SHOP_TEST_|SHOP_SCALING_|SHOP_STAGE1_|SHOP_RESET_TEST_|SHOP_DIAG_|SHOP_P1_|SHOP_P2_|SHOP_WA_RBAC_|SHOP_AUDIT_|SHOP_MULTIDEVICE_BENCHMARK_|SHOP_LWW_|SHOP_DEBUG_|SHOP_RESTORE_|SHOP_QUOTA_|SHOP_SENIOR_AUDIT_|SHOP_STAFF_DEL$|SHOP_PIN_01$|SHOP_CLEAR_TEST$|TEST_TOMB$)/i.test(String(code || '').trim());
+}
+
 function saveServerStoreCacheToDisk() {
   try {
     const dir = path.dirname(STORE_CACHE_FILE);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const serialized = {};
+    const serialized = Object.create(null);
     for (const [k, v] of serverStoreMemoryCache.entries()) {
-      serialized[k] = v;
+      if (isSafeObjectKey(k) && (!isSyntheticTestStoreCode(k) || v?._quotaFallbackActive)) {
+        serialized[k] = v;
+      }
     }
     fs.writeFileSync(STORE_CACHE_FILE, JSON.stringify(serialized), 'utf8');
   } catch (e) {}
@@ -507,13 +548,18 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
 
   // Deduplicate deletedStaffId + deletedStaffIds
   const deletedStaffIdSet = new Set();
+  const explicitDeletedStaffIdSet = new Set();
   if (payload.deletedStaffId !== undefined && payload.deletedStaffId !== null && String(payload.deletedStaffId).trim() !== '') {
-    deletedStaffIdSet.add(String(payload.deletedStaffId).trim());
+    const cleanDel = String(payload.deletedStaffId).trim();
+    deletedStaffIdSet.add(cleanDel);
+    explicitDeletedStaffIdSet.add(cleanDel);
   }
   if (Array.isArray(payload.deletedStaffIds)) {
     for (const rawId of payload.deletedStaffIds) {
       if (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') {
-        deletedStaffIdSet.add(String(rawId).trim());
+        const cleanDel = String(rawId).trim();
+        deletedStaffIdSet.add(cleanDel);
+        explicitDeletedStaffIdSet.add(cleanDel);
       }
     }
   }
@@ -1066,8 +1112,28 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
     };
   }
 
-  // Root write succeeded on Firestore: keep persistent cache synchronized and mark quotaFallback false
-  const mergedTablesState = { ...(cachedStore?.tables || {}) };
+  // Hydrate missing root fields from existingRootFields when rootReadSucceeded so partial cold writes
+  // never poison the persistent cache with an incomplete skeleton lacking profile/staff/menu/tables!
+  const hydratedRootSnapshot = {};
+  if (rootReadSucceeded && existingRootFields && typeof existingRootFields === 'object') {
+    const rootKeys = ['ownerEmail', 'profile', 'name', 'staff', 'deletedStaffIds', 'menu', 'deletedMenuIds', 'deletedMenuNames', 'menuVersion', 'categories', 'tables', 'history', 'expenses', 'customers', 'khata', 'kots', 'subscription'];
+    for (const rk of rootKeys) {
+      if (existingRootFields[rk] !== undefined) {
+        hydratedRootSnapshot[rk] = firestoreValueToJson(existingRootFields[rk]);
+      }
+    }
+  }
+
+  // Root write succeeded on Firestore: seed mergedTablesState from hydratedRootSnapshot.tables first
+  // so a cold non-table write (e.g. menu/profile/history) NEVER wipes active occupied tables to {}!
+  const mergedTablesState = { ...(hydratedRootSnapshot.tables && typeof hydratedRootSnapshot.tables === 'object' ? hydratedRootSnapshot.tables : {}) };
+  if (cachedStore?.tables && typeof cachedStore.tables === 'object') {
+    for (const [tId, tData] of Object.entries(cachedStore.tables)) {
+      if (tData !== undefined && tData !== null) {
+        mergedTablesState[tId] = mergeTableEntry(mergedTablesState[tId], tData);
+      }
+    }
+  }
   if (fieldsToPatch.tables && typeof fieldsToPatch.tables === 'object') {
     for (const [tId, tData] of Object.entries(fieldsToPatch.tables)) {
       if (tData !== undefined && tData !== null) {
@@ -1077,13 +1143,21 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
   }
   const effectiveStaff = (fieldsToPatch.staff !== undefined)
     ? fieldsToPatch.staff
-    : cachedStore?.staff;
+    : (cachedStore?.staff !== undefined
+        ? cachedStore.staff
+        : (hydratedRootSnapshot.staff !== undefined ? hydratedRootSnapshot.staff : undefined));
+
+  const fullCachedBase = (cachedStore && cachedStore._hasFullSnapshot === true) ? cachedStore : {};
+  const partialCachedFallback = (cachedStore && !cachedStore._hasFullSnapshot) ? cachedStore : {};
   const updatedState = {
-    ...(cachedStore || {}),
+    ...partialCachedFallback,
+    ...fullCachedBase,
+    ...hydratedRootSnapshot,
     ...fieldsToPatch,
     staff: effectiveStaff,
-    history: fullMergedHistory,
+    history: fullMergedHistory.length > 0 ? fullMergedHistory : (hydratedRootSnapshot.history || []),
     tables: mergedTablesState,
+    _hasFullSnapshot: Boolean(rootReadSucceeded || cachedStore?._hasFullSnapshot),
     _quotaFallbackActive: false
   };
 
@@ -1094,21 +1168,31 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
   ];
 
   // 2. Sync Staff Subcollection (/{collection}/{storeCode}/staff/{staffId})
+  // Cost Guard: Only execute Firestore DELETE + staffSessions revoke PATCH for explicitly requested deletions
+  // or quarantined IDs actually detected in existingStaff/payload.staff (eliminates 18 redundant ops/sync on clean stores!)
   if (deletedStaffIdSet.size > 0) {
     const existingStaffIds = new Set(
-      existingStaff.map(s => String(s?.id || s?.staffId || '').trim()).filter(Boolean)
+      [
+        ...existingStaff,
+        ...(Array.isArray(payload.staff) ? payload.staff : [])
+      ].map(s => String(s?.id || s?.staffId || '').trim()).filter(Boolean)
     );
+    const activeDeletionSet = new Set();
+    for (const id of explicitDeletedStaffIdSet) activeDeletionSet.add(id);
+    for (const id of deletedStaffIdSet) {
+      if (existingStaffIds.has(id)) activeDeletionSet.add(id);
+    }
+
     let idsToDelete = [];
-    if (deletedStaffIdSet.size <= 10) {
-      idsToDelete = Array.from(deletedStaffIdSet);
+    if (activeDeletionSet.size <= 10) {
+      idsToDelete = Array.from(activeDeletionSet);
     } else {
       const bounded = new Set();
       if (deletedIdStr) bounded.add(deletedIdStr);
-      for (const id of deletedStaffIdSet) {
+      for (const id of activeDeletionSet) {
         if (existingStaffIds.has(id)) bounded.add(id);
       }
-      // Also include the most recent 10 entries in case existingStaff wasn't fetched (e.g. replaceStaff: true)
-      const recentSlice = Array.from(deletedStaffIdSet).slice(-10);
+      const recentSlice = Array.from(activeDeletionSet).slice(-10);
       for (const id of recentSlice) bounded.add(id);
       idsToDelete = Array.from(bounded);
     }
@@ -1199,14 +1283,23 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
   }
 
   // 5. Sync Invoices Subcollection (/{collection}/{storeCode}/invoices/{invoiceId})
+  // Cost Guard: Diff against BOTH persistent cache AND existingRootFields.history (already fetched above)
+  // so serverless cold starts NEVER re-patch 50 unchanged historical invoices!
   if (Array.isArray(payload.history) && payload.history.length > 0) {
     const cachedHistoryMap = new Map();
-    if (Array.isArray(cachedStore?.history)) {
-      cachedStore.history.forEach(item => {
-        const key = String(item?.id || item?.billNo || item?.bill_no || item?.invoiceNo || '').trim();
-        if (key) cachedHistoryMap.set(key, item);
-      });
-    }
+    const rootExistingForDiff = existingRootFields?.history ? firestoreValueToJson(existingRootFields.history) : [];
+    const baselineHistoryList = [
+      ...(Array.isArray(rootExistingForDiff) ? rootExistingForDiff : []),
+      ...(Array.isArray(cachedStore?.history) ? cachedStore.history : [])
+    ];
+    baselineHistoryList.forEach(item => {
+      const key = String(item?.id || item?.billNo || item?.bill_no || item?.invoiceNo || '').trim();
+      if (key) {
+        cachedHistoryMap.set(key, _mergeBaselineOrderEntry(cachedHistoryMap.get(key), item));
+      }
+    });
+    const isColdUnknownBaseline = !rootReadSucceeded && cachedHistoryMap.size === 0;
+    const coldRecentCutoffMs = Date.now() - (10 * 60 * 1000);
 
     const ordersToArchive = (sortedHistory || payload.history)
       .filter(order => {
@@ -1214,7 +1307,13 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
         const key = String(order.id || order.billNo || order.bill_no || order.invoiceNo || '').trim();
         if (!key) return false;
         const cached = cachedHistoryMap.get(key);
-        if (!cached) return true;
+        if (!cached) {
+          if (isColdUnknownBaseline) {
+            const oTs = _parseServerOrderTs(order);
+            return oTs === 0 || oTs >= coldRecentCutoffMs;
+          }
+          return true;
+        }
         const incomingVoid = _isServerOrderVoid(order);
         const cachedVoid = _isServerOrderVoid(cached);
         if (incomingVoid && !cachedVoid) return true;
@@ -1225,7 +1324,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
         if (_parseServerOrderTs(order) > _parseServerOrderTs(cached)) return true;
         return Boolean(_extractSafeWhatsappMetadata(cached, order, { allowOverwrite: false }));
       })
-      .slice(0, 50);
+      .slice(0, isColdUnknownBaseline ? 5 : 50);
 
     for (const order of ordersToArchive) {
       if (!order) continue;
@@ -1356,7 +1455,7 @@ export async function deleteStaffFromFirestoreREST(storeCode, staffId, remaining
   if (!sId) return { success: false, error: 'staffId is required' };
   let staffList = remainingStaff;
   if (!Array.isArray(staffList)) {
-    const existing = await getStoreFromFirestoreREST(code);
+    const existing = await getStoreFromFirestoreREST(code, { forceRefresh: true });
     if (existing && Array.isArray(existing.staff)) {
       staffList = existing.staff.filter(s => String(s?.id || s?.staffId || '') !== sId);
     } else {
@@ -1371,7 +1470,7 @@ export async function deleteStaffFromFirestoreREST(storeCode, staffId, remaining
 }
 
 export async function getStoreFromFirestoreREST(storeCode, options = {}) {
-  const { fullHistory = false } = (typeof options === 'object' && options !== null) ? options : {};
+  const { fullHistory = false, since = null, forceRefresh = false } = (typeof options === 'object' && options !== null) ? options : {};
   const cleanCode = (typeof storeCode === 'string') ? storeCode.trim() : '';
   if (!cleanCode || !/^[A-Za-z0-9_-]{3,64}$/.test(cleanCode)) {
     return { success: false, error: 'Tenant isolation error: valid storeCode required.' };
@@ -1381,41 +1480,73 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
     return { success: false, error: 'Firebase configuration missing on server' };
   }
 
+  const sinceMs = parseComparableTimestamp(since);
+  const buildCachedStoreResponse = (cachedObj) => sanitizeStaffForTenant(code, {
+    success: true,
+    storeCode: code,
+    ownerEmail: cachedObj.ownerEmail || cachedObj.profile?.ownerEmail || null,
+    profile: cachedObj.profile || null,
+    logo: cachedObj.profile?.logo || cachedObj.logo || null,
+    upiId: cachedObj.profile?.upiId || cachedObj.upiId || null,
+    showQr: cachedObj.profile?.showQr !== undefined ? cachedObj.profile.showQr : (cachedObj.showQr !== undefined ? cachedObj.showQr : null),
+    staff: Array.isArray(cachedObj.staff) ? cachedObj.staff : [],
+    deletedStaffIds: cachedObj.deletedStaffIds || [],
+    menu: cachedObj.menu || [],
+    deletedMenuIds: cachedObj.deletedMenuIds || [],
+    deletedMenuNames: cachedObj.deletedMenuNames || [],
+    menuVersion: cachedObj.menuVersion || 0,
+    categories: cachedObj.categories || [],
+    tables: cachedObj.tables || {},
+    history: fullHistory ? (cachedObj.history || []) : (cachedObj.history || []).slice(0, MAX_ROOT_HISTORY_COUNT),
+    expenses: cachedObj.expenses || [],
+    customers: cachedObj.customers || [],
+    khata: cachedObj.khata || [],
+    kots: cachedObj.kots || [],
+    subscription: cachedObj.subscription || null,
+    updatedAt: cachedObj.updatedAt || new Date().toISOString(),
+    _fromCache: true,
+    _hasFullSnapshot: Boolean(cachedObj._hasFullSnapshot)
+  });
+
+  const maybeNotModified = (payloadObj) => {
+    if (sinceMs !== null && payloadObj && payloadObj.updatedAt) {
+      const currentMs = parseComparableTimestamp(payloadObj.updatedAt);
+      if (currentMs !== null && currentMs <= sinceMs) {
+        return {
+          success: true,
+          storeCode: code,
+          notModified: true,
+          updatedAt: payloadObj.updatedAt
+        };
+      }
+    }
+    return payloadObj;
+  };
+
+  // Phase 1 Cache-First Check: serve ONLY complete snapshots (_hasFullSnapshot === true) within STORE_CACHE_TTL_MS
+  // with 0 Firestore reads! Partial cold-container writes NEVER short-circuit GET /api/sync/store-data.
+  const cached = await getStoreStateFromPersistentCache(code);
+  const isCacheFresh = Boolean(
+    !forceRefresh &&
+    cached &&
+    cached._hasFullSnapshot === true &&
+    !cached._quotaFallbackActive &&
+    typeof cached._cachedAt === 'number' &&
+    (Date.now() - cached._cachedAt) < STORE_CACHE_TTL_MS
+  );
+  if (isCacheFresh) {
+    return maybeNotModified(buildCachedStoreResponse(cached));
+  }
+
   const collection = getStoreCollectionName(code);
   const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
   const rootUrl = `${base}/${collection}/${encodeURIComponent(code)}`;
 
   try {
-    const [cached, res] = await Promise.all([
-      getStoreStateFromPersistentCache(code),
-      fetch(rootUrl)
-    ]);
+    const res = await fetch(rootUrl);
     if (!res.ok) {
-      if (cached && (cached._quotaFallbackActive || Object.keys(cached).length > 0)) {
-        return sanitizeStaffForTenant(code, {
-          success: true,
-          storeCode: code,
-          ownerEmail: cached.ownerEmail || cached.profile?.ownerEmail || null,
-          profile: cached.profile || null,
-          logo: cached.profile?.logo || cached.logo || null,
-          upiId: cached.profile?.upiId || cached.upiId || null,
-          showQr: cached.profile?.showQr !== undefined ? cached.profile.showQr : (cached.showQr !== undefined ? cached.showQr : null),
-          staff: Array.isArray(cached.staff) ? cached.staff : [],
-          deletedStaffIds: cached.deletedStaffIds || [],
-          menu: cached.menu || [],
-          deletedMenuIds: cached.deletedMenuIds || [],
-          deletedMenuNames: cached.deletedMenuNames || [],
-          menuVersion: cached.menuVersion || 0,
-          categories: cached.categories || [],
-          tables: cached.tables || {},
-          history: fullHistory ? (cached.history || []) : (cached.history || []).slice(0, MAX_ROOT_HISTORY_COUNT),
-          expenses: cached.expenses || [],
-          customers: cached.customers || [],
-          khata: cached.khata || [],
-          kots: cached.kots || [],
-          subscription: cached.subscription || null,
-          updatedAt: cached.updatedAt || new Date().toISOString()
-        });
+      if (cached && (cached._quotaFallbackActive || cached._hasFullSnapshot === true)) {
+        return maybeNotModified(buildCachedStoreResponse(cached));
       }
       return { success: false, status: res.status, error: await res.text() };
     }
@@ -1459,8 +1590,9 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
       : baseResult.history;
     const cTime = Date.parse(cached?.updatedAt || 0) || 0;
     const fTime = Date.parse(baseResult.updatedAt || 0) || 0;
+    let finalResponse;
     if (cached && (cached._quotaFallbackActive || cTime > fTime)) {
-      return sanitizeStaffForTenant(code, {
+      finalResponse = sanitizeStaffForTenant(code, {
         ...baseResult,
         ownerEmail: (cTime > fTime ? cached.ownerEmail : undefined) ?? baseResult.ownerEmail,
         profile: (cached.profile && cTime > fTime)
@@ -1493,39 +1625,49 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
         subscription: (cached.subscription && cTime > fTime) ? cached.subscription : baseResult.subscription,
         updatedAt: (cTime > fTime ? cached.updatedAt : undefined) || baseResult.updatedAt
       });
-    }
-    return sanitizeStaffForTenant(code, {
-      ...baseResult,
-      history: resolvedHistory,
-      tables: resolvedTables
-    });
-  } catch (err) {
-    const cached = await getStoreStateFromPersistentCache(code);
-    if (cached && (cached._quotaFallbackActive || Object.keys(cached).length > 0)) {
-      return sanitizeStaffForTenant(code, {
-        success: true,
-        storeCode: code,
-        ownerEmail: cached.ownerEmail || cached.profile?.ownerEmail || null,
-        profile: cached.profile || null,
-        logo: cached.profile?.logo || cached.logo || null,
-        upiId: cached.profile?.upiId || cached.upiId || null,
-        showQr: cached.profile?.showQr !== undefined ? cached.profile.showQr : (cached.showQr !== undefined ? cached.showQr : null),
-        staff: Array.isArray(cached.staff) ? cached.staff : [],
-        deletedStaffIds: cached.deletedStaffIds || [],
-        menu: cached.menu || [],
-        deletedMenuIds: cached.deletedMenuIds || [],
-        deletedMenuNames: cached.deletedMenuNames || [],
-        menuVersion: cached.menuVersion || 0,
-        categories: cached.categories || [],
-        tables: cached.tables || {},
-        history: fullHistory ? (cached.history || []) : (cached.history || []).slice(0, MAX_ROOT_HISTORY_COUNT),
-        expenses: cached.expenses || [],
-        customers: cached.customers || [],
-        khata: cached.khata || [],
-        kots: cached.kots || [],
-        subscription: cached.subscription || null,
-        updatedAt: cached.updatedAt || new Date().toISOString()
+    } else {
+      finalResponse = sanitizeStaffForTenant(code, {
+        ...baseResult,
+        history: resolvedHistory,
+        tables: resolvedTables
       });
+    }
+
+    // Warm in-memory TTL cache as a complete snapshot (_hasFullSnapshot: true),
+    // merging authoritative finalResponse.history OVER cached.history so new/voided bills are NEVER reverted!
+    if (!cached?._quotaFallbackActive) {
+      let mergedCachedHistory = Array.isArray(finalResponse.history) ? finalResponse.history : [];
+      if (Array.isArray(cached?.history) && cached.history.length > 0) {
+        const histByKey = new Map();
+        cached.history.forEach(item => {
+          const k = String(item?.id || item?.billNo || item?.bill_no || item?.invoiceNo || '').trim();
+          if (k) histByKey.set(k, item);
+        });
+        // Authoritative latest 50 from Firestore always override stale cached entries (preserving VOIDs & edits)
+        mergedCachedHistory.forEach(item => {
+          const k = String(item?.id || item?.billNo || item?.bill_no || item?.invoiceNo || '').trim();
+          if (k) histByKey.set(k, item);
+        });
+        mergedCachedHistory = Array.from(histByKey.values()).sort((a, b) => {
+          const tA = parseComparableTimestamp(a?.created_at || a?.createdAt || a?.settled_at || a?.date || a?.id) || 0;
+          const tB = parseComparableTimestamp(b?.created_at || b?.createdAt || b?.settled_at || b?.date || b?.id) || 0;
+          return tB - tA;
+        });
+      }
+      serverStoreMemoryCache.set(code, {
+        ...(cached || {}),
+        ...finalResponse,
+        history: mergedCachedHistory,
+        _hasFullSnapshot: true,
+        _quotaFallbackActive: false,
+        _cachedAt: Date.now()
+      });
+    }
+
+    return maybeNotModified(finalResponse);
+  } catch (err) {
+    if (cached && (cached._quotaFallbackActive || cached._hasFullSnapshot === true)) {
+      return maybeNotModified(buildCachedStoreResponse(cached));
     }
     return { success: false, error: err.message };
   }

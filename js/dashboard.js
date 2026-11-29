@@ -2094,8 +2094,6 @@ async function voidTransaction(orderId) {
         if (typeof updateAllUI === 'function') updateAllUI();
         return;
     }
-    if (typeof persistAllToFirestore === 'function') persistAllToFirestore();
-
     closeTransactionActionSheet();
     if (typeof showToast === 'function') showToast(`Bill #${order.billNo || orderId} has been cancelled / voided.`);
     renderDashboardAnalytics();

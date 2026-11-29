@@ -1043,6 +1043,7 @@ export function createDefaultShopDocument(storeCode, name, ownerEmail, ownerUid,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     menuVersion: seedStarterMenu ? 1 : 0,
+    _isLoginPlaceholder: Boolean(options && options.isExistingLogin === true),
     profile: {
       name: shopTitle,
       address: '',

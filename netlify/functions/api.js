@@ -1083,8 +1083,15 @@ export async function handler(event, context) {
       return jsonResponse(auth.status || 401, { success: false, error: auth.error });
     }
     const extraHeaders = auth.refreshedToken ? { 'x-refreshed-token': auth.refreshedToken } : {};
+    const queryParams = event.queryStringParameters || {};
+    const since = typeof queryParams.since === 'string' ? queryParams.since.trim() : null;
+    let forceRefresh = queryParams.force === '1' || queryParams.force === 'true';
+    if (forceRefresh) {
+      const forceRate = checkRateLimit({ key: `sync_force_${String(storeCode).toUpperCase()}`, limit: 10, windowSeconds: 60 });
+      if (!forceRate.allowed) forceRefresh = false;
+    }
     try {
-      const result = await getStoreFromFirestoreREST(storeCode);
+      const result = await getStoreFromFirestoreREST(storeCode, { since, forceRefresh });
       const status = result.status || (result.success ? 200 : 500);
       return jsonResponse(status, result, extraHeaders);
     } catch (err) {
@@ -2549,16 +2556,26 @@ export async function handler(event, context) {
     }
 
     const { pin, staffId, elevateMenu } = body || {};
+    // Auth Security Guard (CRITICAL-1): ALWAYS verify staff PIN & Active/Revoked status against authoritative Firestore;
+    // fall back to full-snapshot cache / in-memory store ONLY if Firestore itself is unreachable.
     let storeState = null;
     try {
-      const cloudRes = await getStoreFromFirestoreREST(storeCode);
-      if (cloudRes && cloudRes.success) storeState = cloudRes;
+      const cloudRes = await getStoreFromFirestoreREST(storeCode, { forceRefresh: true });
+      if (cloudRes && cloudRes.success && (!cloudRes._fromCache || cloudRes._hasFullSnapshot === true)) {
+        storeState = cloudRes;
+      }
     } catch (_) {}
     if (!storeState) {
-      storeState = await getStoreStateFromPersistentCache(storeCode).catch(() => null);
+      const cachedFallback = await getStoreStateFromPersistentCache(storeCode).catch(() => null);
+      if (cachedFallback && cachedFallback._hasFullSnapshot === true) {
+        storeState = cachedFallback;
+      }
     }
     if (!storeState) {
-      storeState = getShopRecord(storeCode) || null;
+      const memShop = getShopRecord(storeCode) || null;
+      if (memShop && memShop._isLoginPlaceholder !== true) {
+        storeState = memShop;
+      }
     }
 
     const issued = issueStaffSessionTokenForStore({

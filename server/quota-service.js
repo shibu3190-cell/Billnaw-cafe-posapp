@@ -53,8 +53,9 @@ function saveQuotaStoreToDisk() {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    const data = {};
+    const data = Object.create(null);
     for (const [k, v] of localClientMemoryStore.entries()) {
+      if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
       // Exclude synthetic test prefixes from persistent disk store
       if (k.startsWith('TEST') || k.startsWith('ADV_') || k.startsWith('AUDITOR') || k.startsWith('BURST') || k.startsWith('EXHAUST') || k.startsWith('PROBE')) {
         continue;
@@ -115,11 +116,26 @@ export function releaseAiQuotaSlot(shopId) {
   return true;
 }
 
+const QUOTA_READ_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes TTL for passive quota badge lookups
+const MAX_QUOTA_CACHE_ENTRIES = 500;
+const quotaReadCacheMeta = new Map();
+
+function setBoundedMapEntry(map, key, val) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  while (map.size > MAX_QUOTA_CACHE_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
 /**
  * Clear in-memory quota tracking state (for tests and cache clearing)
  */
 export function resetQuotaMemoryStore() {
   localClientMemoryStore.clear();
+  quotaReadCacheMeta.clear();
   shopMutexMap.clear();
   shopInFlightMap.clear();
   return true;
@@ -136,19 +152,31 @@ export function getCurrentYearMonth(date = new Date()) {
 /**
  * Fetch client/shop quota document directly from Firestore REST API or memory store.
  * Checks /shops/{shopId}/quota/menu_scans, falling back to /clients/{clientId}.
+ * Caches positive hits & confirmed dual-404 misses in bounded memory with TTL to eliminate repeat reads.
  */
-export async function getClientProfileData(clientId) {
+export async function getClientProfileData(clientId, { forceRefresh = false } = {}) {
   const targetId = normalizeShopId(clientId);
+  if (!targetId || targetId === '__proto__' || targetId === 'constructor' || targetId === 'prototype') {
+    return null;
+  }
   const memoryCached = localClientMemoryStore.get(targetId) || {};
-  
+  const cacheMeta = quotaReadCacheMeta.get(targetId);
+
+  if (!forceRefresh && cacheMeta && (Date.now() - cacheMeta.fetchedAt) < QUOTA_READ_CACHE_TTL_MS) {
+    return Object.keys(memoryCached).length > 0 ? { ...memoryCached } : null;
+  }
+
   // Try subcollection /shops/{shopId}/quota/menu_scans first
   const shopQuotaUrl = `${FIRESTORE_BASE}/shops/${encodeURIComponent(targetId)}/quota/menu_scans`;
   const legacyClientUrl = `${FIRESTORE_BASE}/clients/${encodeURIComponent(targetId)}`;
 
+  let confirmedNotFoundCount = 0;
   for (const url of [shopQuotaUrl, legacyClientUrl]) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined });
-      if (res.ok) {
+      if (res && res.status === 404) {
+        confirmedNotFoundCount++;
+      } else if (res && res.ok) {
         const doc = await res.json();
         if (doc && doc.fields) {
           const data = {};
@@ -158,14 +186,21 @@ export async function getClientProfileData(clientId) {
             else if ('doubleValue' in valueObj) data[key] = parseFloat(valueObj.doubleValue);
             else if ('booleanValue' in valueObj) data[key] = valueObj.booleanValue;
           }
-          return { ...memoryCached, ...data };
+          const merged = { ...memoryCached, ...data };
+          setBoundedMapEntry(localClientMemoryStore, targetId, merged);
+          setBoundedMapEntry(quotaReadCacheMeta, targetId, { fetchedAt: Date.now(), found: true });
+          return merged;
         }
       }
     } catch (err) {
-      // Offline fallback
+      // Offline / transient network error — do NOT negative-cache
     }
   }
 
+  // Only cache a negative miss when BOTH fallback URLs definitively returned 404 (no network/5xx failure)
+  if (confirmedNotFoundCount === 2) {
+    setBoundedMapEntry(quotaReadCacheMeta, targetId, { fetchedAt: Date.now(), found: Object.keys(memoryCached).length > 0 });
+  }
   return Object.keys(memoryCached).length > 0 ? memoryCached : null;
 }
 
@@ -177,8 +212,12 @@ export const getShopQuotaData = getClientProfileData;
  */
 export async function updateClientProfileData(clientId, fieldsToUpdate) {
   const targetId = normalizeShopId(clientId);
+  if (!targetId || targetId === '__proto__' || targetId === 'constructor' || targetId === 'prototype') {
+    return false;
+  }
   const existingMemory = localClientMemoryStore.get(targetId) || {};
-  localClientMemoryStore.set(targetId, { ...existingMemory, ...fieldsToUpdate });
+  setBoundedMapEntry(localClientMemoryStore, targetId, { ...existingMemory, ...fieldsToUpdate });
+  setBoundedMapEntry(quotaReadCacheMeta, targetId, { fetchedAt: Date.now(), found: true });
   saveQuotaStoreToDisk();
 
   const fieldPaths = Object.keys(fieldsToUpdate);
@@ -248,7 +287,7 @@ export async function checkAiQuotaAndKey(targetOrOptions) {
 
   return await withShopLock(shopId, async () => {
     const currentMonth = getCurrentYearMonth();
-    const profile = await getClientProfileData(shopId);
+    const profile = await getClientProfileData(shopId, { forceRefresh: true });
 
     // 1. Resolve Monthly Limit (default 15 or custom specified for this shop)
     let monthlyLimit = DEFAULT_MONTHLY_LIMIT;
@@ -330,7 +369,7 @@ export async function recordSuccessfulAiUsage(targetOrOptions, checkResult) {
     releaseAiQuotaSlot(shopId);
 
     const currentMonth = checkResult?.currentMonth || getCurrentYearMonth();
-    const profile = await getClientProfileData(shopId);
+    const profile = await getClientProfileData(shopId, { forceRefresh: true });
 
     // 2. Resolve Monthly Limit
     let limit = DEFAULT_MONTHLY_LIMIT;

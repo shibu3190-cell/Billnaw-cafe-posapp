@@ -1419,16 +1419,27 @@ app.post('/api/auth/staff-token', async (req, res) => {
     }
 
     const { pin, staffId, elevateMenu } = req.body || {};
+    // Auth Security Guard (CRITICAL-1): ALWAYS verify staff PIN & Active/Revoked status against authoritative Firestore
+    // (staff unlock happens ~1x/24h shift; never accept revoked staff or login-seeded default '1234' from stale cache).
+    // Fall back to persistent cache / in-memory store ONLY if Firestore itself is unreachable.
     let storeState = null;
     try {
-      const cloudRes = await getStoreFromFirestoreREST(storeCode);
-      if (cloudRes && cloudRes.success) storeState = cloudRes;
+      const cloudRes = await getStoreFromFirestoreREST(storeCode, { forceRefresh: true });
+      if (cloudRes && cloudRes.success && (!cloudRes._fromCache || cloudRes._hasFullSnapshot === true)) {
+        storeState = cloudRes;
+      }
     } catch (_) {}
     if (!storeState) {
-      storeState = await getStoreStateFromPersistentCache(storeCode).catch(() => null);
+      const cachedFallback = await getStoreStateFromPersistentCache(storeCode).catch(() => null);
+      if (cachedFallback && cachedFallback._hasFullSnapshot === true) {
+        storeState = cachedFallback;
+      }
     }
     if (!storeState) {
-      storeState = getShopRecord(storeCode) || null;
+      const memShop = getShopRecord(storeCode) || null;
+      if (memShop && memShop._isLoginPlaceholder !== true) {
+        storeState = memShop;
+      }
     }
 
     const issued = issueStaffSessionTokenForStore({
@@ -1679,7 +1690,13 @@ app.get('/api/sync/store-data', async (req, res) => {
     if (!auth.authorized) {
       return res.status(auth.status || 401).json({ success: false, error: auth.error });
     }
-    const result = await getStoreFromFirestoreREST(storeCode);
+    const since = typeof req.query?.since === 'string' ? req.query.since.trim() : null;
+    let forceRefresh = req.query?.force === '1' || req.query?.force === 'true';
+    if (forceRefresh) {
+      const forceRate = checkRateLimit({ key: `sync_force_${String(storeCode).toUpperCase()}`, limit: 10, windowSeconds: 60 });
+      if (!forceRate.allowed) forceRefresh = false;
+    }
+    const result = await getStoreFromFirestoreREST(storeCode, { since, forceRefresh });
     const status = result.status || (result.success ? 200 : 500);
     res.status(status).json(result);
   } catch (err) {

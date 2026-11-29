@@ -144,10 +144,10 @@ check('SYNC-05: startBackgroundSync / runBackgroundHealthCheck defined', () => {
   );
 });
 
-check('SYNC-06: 30-second interval for background health check', () => {
+check('SYNC-06: Cost-optimized background health check intervals & hidden-tab pause', () => {
   assert.ok(
-    corejs.includes('30000') || corejs.includes('30 * 1000'),
-    '30-second sync interval not found in core.js'
+    corejs.includes('SYNC_ACTIVE_INTERVAL') && corejs.includes('SYNC_REALTIME_FALLBACK_INTERVAL') && corejs.includes('document.hidden'),
+    'Cost-optimized background sync intervals & hidden-tab pause not found in core.js'
   );
 });
 

@@ -179,10 +179,10 @@ function renderTablesView(filter) {
     if (filter) _tablesViewFilter = filter;
     const currentFilter = _tablesViewFilter || 'all';
     
-    // Immediate reactive sync when viewing tables to guarantee peer updates reflect instantly
+    // Throttled reactive sync when viewing tables (15s guard prevents redundant Firestore reads on tab switching)
     if (typeof runBackgroundHealthCheck === 'function') {
         const lastSync = window._lastTablesViewSync || 0;
-        if (Date.now() - lastSync > 2000) {
+        if (Date.now() - lastSync > 15000) {
             window._lastTablesViewSync = Date.now();
             runBackgroundHealthCheck(true);
         }
@@ -2857,7 +2857,6 @@ async function confirmCheckout() {
             if (shopProfile) shopProfile.lastBillNo = generatedBillNo;
         }
         if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
-        persistHistoryFirebase(newOrder); 
         if (typeof deductInventoryForOrder === 'function') deductInventoryForOrder(newOrder);
         const settledAtTs = Date.now();
         tablesInfo[activeTable] = { items: [], status: 'empty', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, clearedAt: settledAtTs, updatedAt: settledAtTs }; 
@@ -2911,15 +2910,17 @@ async function confirmCheckout() {
         showToast(isOfflineNow
             ? `✅ Bill #${generatedBillNo} saved locally (Offline — will auto-sync).`
             : "✅ Payment recorded & Table cleared.");
+        // Open WhatsApp AFTER local state, table clear, modal hide & KOT SERVED are safely committed,
+        // and right BEFORE persistHistoryFirebase(newOrder) so only ONE history sync is dispatched!
         if (resolvedCustomerPhone && typeof openWhatsAppBillLink === 'function' && typeof formatOrderBillWhatsAppText === 'function') {
             const waOpenRes = openWhatsAppBillLink(resolvedCustomerPhone, formatOrderBillWhatsAppText(newOrder), generatedBillNo);
             if (waOpenRes && waOpenRes.opened) {
                 newOrder.whatsappSharedAt = Date.now();
                 newOrder.whatsappShareCount = 1;
                 if (typeof saveToLocal === 'function') { try { saveToLocal(); } catch (_) {} }
-                if (typeof persistHistoryFirebase === 'function') { try { persistHistoryFirebase(newOrder); } catch (_) {} }
             }
         }
+        persistHistoryFirebase(newOrder); 
         await sendEscPosToPrinter(newOrder);
 
     } catch (e) { 
