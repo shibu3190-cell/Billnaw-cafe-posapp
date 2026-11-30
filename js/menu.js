@@ -118,9 +118,10 @@ window.openAddDishModal = openAddDishModal;
 function renderCategoryFilters() {
     const el = document.getElementById('categoryFiltersUI');
     if (!el) return;
-    el.innerHTML = (Array.isArray(menuCategories) ? menuCategories : []).map(cat =>
+    const nextHtml = (Array.isArray(menuCategories) ? menuCategories : []).map(cat =>
         `<div class="cat-chip ${cat === activeCategory ? 'active' : ''}" data-category="${_menuEsc(cat)}" onclick="filterMenu(this.dataset.category)">${_menuEsc(cat)}</div>`
     ).join('');
+    if (el.innerHTML !== nextHtml) el.innerHTML = nextHtml;
 }
 window.renderCategoryFilters = renderCategoryFilters;
 
@@ -1171,7 +1172,7 @@ function closeForYouModal() {
 }
 window.closeForYouModal = closeForYouModal;
 
-function syncMenuUIQuantities() {
+function syncMenuUIQuantities(onlyItemId = null) {
     const currentCart = tablesInfo[activeTable]?.items || [];
     const cartQtyById = new Map();
     for (let c = 0; c < currentCart.length; c++) {
@@ -1180,11 +1181,10 @@ function syncMenuUIQuantities() {
             cartQtyById.set(String(ci.id), Number(ci.qty) || 0);
         }
     }
-    menuItems.forEach(item => {
-        const wrapper = document.getElementById(`menu-action-wrap-${item.id}`);
-        if(!wrapper) return;
-        const qtyInCart = cartQtyById.get(String(item.id)) || 0;
 
+    const patchItemWrapper = (item, wrapper) => {
+        if (!item || !wrapper) return;
+        const qtyInCart = cartQtyById.get(String(item.id)) || 0;
         const safeItemId = _menuEsc(String(item.id));
         let buttonHtml = '';
         if (item.trackStock && item.stockQty <= 0) {
@@ -1195,6 +1195,47 @@ function syncMenuUIQuantities() {
             buttonHtml = `<button type="button" class="add-btn" data-item-id="${safeItemId}" onclick="addToCart(this.dataset.itemId, event)">+ ADD</button>`;
         }
         if (wrapper.innerHTML !== buttonHtml) { wrapper.innerHTML = buttonHtml; }
+    };
+
+    const itemsPool = Array.isArray(menuItems) ? menuItems : [];
+
+    // O(1) single-item fast path during rush-hour rapid cart taps
+    if (onlyItemId !== undefined && onlyItemId !== null && onlyItemId !== '') {
+        const targetIdStr = String(onlyItemId);
+        const wrapper = typeof document !== 'undefined' ? document.getElementById(`menu-action-wrap-${targetIdStr}`) : null;
+        if (wrapper) {
+            const matched = itemsPool.find(i => i && String(i.id) === targetIdStr);
+            if (matched) patchItemWrapper(matched, wrapper);
+        }
+        return;
+    }
+
+    // Scan ONLY rendered DOM wrappers inside #menuGridUI (max ~36 windowed cards) instead of 300+ offscreen menuItems
+    const posGrid = (typeof document !== 'undefined') ? document.getElementById('menuGridUI') : null;
+    if (posGrid && typeof posGrid.querySelectorAll === 'function') {
+        const renderedWrappers = posGrid.querySelectorAll('[id^="menu-action-wrap-"]');
+        if (renderedWrappers && renderedWrappers.length > 0) {
+            const itemsById = new Map();
+            for (let i = 0; i < itemsPool.length; i++) {
+                const it = itemsPool[i];
+                if (it && it.id !== undefined) itemsById.set(String(it.id), it);
+            }
+            for (let w = 0; w < renderedWrappers.length; w++) {
+                const wrapper = renderedWrappers[w];
+                const wrapId = wrapper && wrapper.id ? String(wrapper.id) : '';
+                const itemIdStr = wrapId.startsWith('menu-action-wrap-') ? wrapId.slice('menu-action-wrap-'.length) : '';
+                if (!itemIdStr) continue;
+                const item = itemsById.get(itemIdStr);
+                if (item) patchItemWrapper(item, wrapper);
+            }
+            return;
+        }
+    }
+
+    itemsPool.forEach(item => {
+        if (!item) return;
+        const wrapper = typeof document !== 'undefined' ? document.getElementById(`menu-action-wrap-${item.id}`) : null;
+        if (wrapper) patchItemWrapper(item, wrapper);
     });
 }
 window.syncMenuUIQuantities = syncMenuUIQuantities;

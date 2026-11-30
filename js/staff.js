@@ -848,10 +848,13 @@ function lockTerminal(notify = true) {
 
     isTerminalLocked = true;
     window.isTerminalLocked = true;
+    currentStaff = null;
+    window.currentStaff = null;
     if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
     clearSignedStaffTokens();
     try {
         sessionStorage.removeItem('billnaw_admin_pin_auth_until');
+        localStorage.removeItem('billnaw_active_staff');
         localStorage.setItem('billnaw_terminal_locked', 'true');
     } catch (e) {}
 

@@ -51,6 +51,7 @@ class CdpClient {
     this.pending = new Map();
     this.exceptions = [];
     this.failedAssets = [];
+    this.inventoryRequests = [];
     this.ready = new Promise((resolve, reject) => {
       this.ws.onopen = resolve;
       this.ws.onerror = reject;
@@ -65,6 +66,11 @@ class CdpClient {
       } else if (msg.method === 'Runtime.exceptionThrown') {
         const desc = msg.params?.exceptionDetails?.exception?.description || msg.params?.exceptionDetails?.text || 'Unknown exception';
         this.exceptions.push(desc);
+      } else if (msg.method === 'Network.requestWillBeSent') {
+        const reqUrl = msg.params?.request?.url || '';
+        if (reqUrl.includes('/api/inventory/')) {
+          this.inventoryRequests.push(reqUrl);
+        }
       } else if (msg.method === 'Network.responseReceived') {
         const resp = msg.params?.response;
         if (resp && resp.status >= 400 && resp.url && resp.url.startsWith(BASE_URL) && !resp.url.includes('/api/')) {
@@ -267,6 +273,57 @@ async function run() {
     console.log(`  ⚡ 4x CPU Throttled 260-Dish Catalog (40 sliced): ${perfStats.catalogRenderMs.toFixed(2)}ms`);
     console.log(`  ⚡ 4x CPU Throttled 20 Rapid Cart Taps (in-place): ${perfStats.cart20TapsMs.toFixed(2)}ms (${(perfStats.cart20TapsMs / 20).toFixed(2)}ms/tap)`);
     console.log('  ✅ PASS: Zero DOM thrashing & lag-free performance verified in real throttled Chromium');
+
+    // 4. Verify ZERO unauthenticated /api/inventory/* calls fired on Slow 3G boot
+    assert.strictEqual(cdp.inventoryRequests.length, 0, `Expected 0 unauthenticated /api/inventory/* boot calls, got ${cdp.inventoryRequests.length}`);
+    console.log('  ✅ PASS: 0 unauthenticated /api/inventory/* boot calls (Slow 3G boot preserved)');
+
+    // 5. Simulate WhatsApp external share + mobile return recovery + post-return cart tap
+    const waReturnStats = await cdp.eval(`(() => {
+      const fakeOpened = { opener: window, closed: false };
+      window.open = () => fakeOpened;
+      const phoneInput = document.getElementById('waBillPhoneInput');
+      if (phoneInput) {
+        const modal = document.getElementById('waBillPhoneModal');
+        if (modal) modal.style.display = 'flex';
+        phoneInput.focus();
+      }
+      document.body.classList.add('printing-kot');
+      document.body.style.overflow = 'hidden';
+      window._isCheckoutInFlight = true;
+      window._checkoutStartedAt = Date.now() - 20000;
+
+      const res = window.openWhatsAppBillLink('9876501234', 'Bill #1001 Total Rs.50', 1001);
+      if (typeof window.closeWaBillPhoneModal === 'function') window.closeWaBillPhoneModal();
+
+      // Simulate OS switching back to POS app (visibilitychange + focus + pageshow burst)
+      window.dispatchEvent(new Event('focus'));
+      window.dispatchEvent(new Event('pageshow'));
+      if (typeof window.recoverUiAfterExternalReturn === 'function') {
+        window.recoverUiAfterExternalReturn({ force: true });
+      }
+
+      // Verify post-return interactive tap adds item cleanly
+      if (typeof window.addToCart === 'function') {
+        window.addToCart(1002);
+      }
+      const cartCountAfterReturn = (window.tablesInfo?.[1]?.items || []).reduce((s, i) => s + Number(i.qty || 0), 0);
+      return {
+        opened: Boolean(res && res.opened),
+        openerNulled: fakeOpened.opener === null,
+        hasPrintingKotClass: document.body.classList.contains('printing-kot'),
+        overflowCleared: document.body.style.overflow !== 'hidden',
+        checkoutUnlocked: window._isCheckoutInFlight === false,
+        cartCountAfterReturn
+      };
+    })()`);
+    assert.strictEqual(waReturnStats.opened, true, 'WhatsApp link must open');
+    assert.strictEqual(waReturnStats.openerNulled, true, 'opener must be nulled cleanly');
+    assert.strictEqual(waReturnStats.hasPrintingKotClass, false, 'printing-kot class must be cleared upon WhatsApp/return');
+    assert.strictEqual(waReturnStats.overflowCleared, true, 'body overflow must not stay frozen hidden');
+    assert.strictEqual(waReturnStats.checkoutUnlocked, true, 'stale checkout lock must heal upon return');
+    assert.ok(waReturnStats.cartCountAfterReturn >= 22, `Post-return cart tap must add item interactively (got qty ${waReturnStats.cartCountAfterReturn})`);
+    console.log('  ✅ PASS: WhatsApp bill share -> app return recovery & interactive POS billing verified under 4x CPU throttle');
 
     assert.strictEqual(cdp.failedAssets.length, 0, `Failed assets: ${cdp.failedAssets.join(', ')}`);
     assert.strictEqual(cdp.exceptions.length, 0, `Uncaught exceptions: ${cdp.exceptions.join('; ')}`);

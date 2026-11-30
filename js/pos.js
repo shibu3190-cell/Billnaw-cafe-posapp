@@ -780,7 +780,7 @@ function addToCart(itemId, event) {
     debouncedPersistTables(350); 
     syncTableUI(); 
     updateCartUI(); 
-    if (typeof syncMenuUIQuantities === 'function') syncMenuUIQuantities();
+    if (typeof syncMenuUIQuantities === 'function') syncMenuUIQuantities(menuItem.id);
 }
 window.addToCart = addToCart;
 
@@ -840,7 +840,7 @@ function modifyQty(itemId, delta, event) {
         debouncedPersistTables(350); 
         syncTableUI(); 
         updateCartUI(); 
-        if (typeof syncMenuUIQuantities === 'function') syncMenuUIQuantities();
+        if (typeof syncMenuUIQuantities === 'function') syncMenuUIQuantities(item.id);
 
         // Sync Kitchen Order Tickets when dish quantity changes or dish is removed
         try {
@@ -2501,27 +2501,94 @@ function executeHtmlPrint(divId) {
             }
         }
 
-        const printElem = document.getElementById(divId);
-        const content = printElem ? printElem.innerHTML : '';
-        const doc = iframe.contentWindow.document;
-        const docTitle = divId === 'print-kot' ? 'KOT' : 'Receipt';
-        doc.open();
-        doc.write(`<html><head><title>${docTitle}</title><style>body{font-family:'Courier New',Courier,monospace;font-size:12px;color:#000;margin:0;padding:10px;width:300px;}.print-center{text-align:center;}.print-row{display:flex;justify-content:space-between;margin-bottom:5px;}.print-line{border-bottom:1px dashed #000;margin:8px 0;}#printLogo{max-width:72px;max-height:72px;margin:0 auto 6px auto;object-fit:contain;filter:grayscale(100%) contrast(200%);}.print-qr-img{width:144px !important;height:144px !important;max-width:144px !important;filter:none !important;}</style></head><body>${content} ${qrScript}</body></html>`);
-        doc.close();
-        setTimeout(() => {
-            iframe.contentWindow.focus();
-            iframe.contentWindow.print();
-            if (typeof document !== 'undefined' && document.body && document.body.classList) {
-                document.body.classList.remove('printing-kot');
+        let settled = false;
+        let printTimerId = null;
+        let failsafeTimerId = null;
+        const finishPrint = () => {
+            if (settled) return;
+            settled = true;
+            if (printTimerId) {
+                clearTimeout(printTimerId);
+                printTimerId = null;
             }
+            if (failsafeTimerId) {
+                clearTimeout(failsafeTimerId);
+                failsafeTimerId = null;
+            }
+            try {
+                if (typeof document !== 'undefined' && document.body && document.body.classList) {
+                    document.body.classList.remove('printing-kot', 'printing');
+                }
+            } catch (_) {}
+            try {
+                if (typeof window !== 'undefined' && typeof window.focus === 'function') {
+                    window.focus();
+                }
+            } catch (_) {}
             resolve();
+        };
+
+        try {
+            if (!iframe || !iframe.contentWindow || !iframe.contentWindow.document) {
+                finishPrint();
+                return;
+            }
+            const printElem = document.getElementById(divId);
+            const content = printElem ? printElem.innerHTML : '';
+            const doc = iframe.contentWindow.document;
+            const docTitle = divId === 'print-kot' ? 'KOT' : 'Receipt';
+            doc.open();
+            doc.write(`<html><head><title>${docTitle}</title><style>body{font-family:'Courier New',Courier,monospace;font-size:12px;color:#000;margin:0;padding:10px;width:300px;}.print-center{text-align:center;}.print-row{display:flex;justify-content:space-between;margin-bottom:5px;}.print-line{border-bottom:1px dashed #000;margin:8px 0;}#printLogo{max-width:72px;max-height:72px;margin:0 auto 6px auto;object-fit:contain;filter:grayscale(100%) contrast(200%);}.print-qr-img{width:144px !important;height:144px !important;max-width:144px !important;filter:none !important;}</style></head><body>${content} ${qrScript}</body></html>`);
+            doc.close();
+        } catch (docErr) {
+            console.warn('[Print] Document render warning:', docErr?.message || docErr);
+            finishPrint();
+            return;
+        }
+
+        // Failsafe deadline guarantees Promise settlement even if mobile WebView throttles/blocks print()
+        failsafeTimerId = setTimeout(finishPrint, 2500);
+        printTimerId = setTimeout(() => {
+            try {
+                const isBg = typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
+                if (!isBg && iframe && iframe.contentWindow) {
+                    try {
+                        if (typeof iframe.contentWindow.focus === 'function') {
+                            iframe.contentWindow.focus();
+                        }
+                    } catch (_) {}
+                    try {
+                        if (typeof iframe.contentWindow.print === 'function') {
+                            iframe.contentWindow.print();
+                        }
+                    } catch (printErr) {
+                        console.warn('[Print] System print dialog warning:', printErr?.message || printErr);
+                    }
+                    try {
+                        if (typeof iframe.blur === 'function') iframe.blur();
+                    } catch (_) {}
+                }
+            } finally {
+                finishPrint();
+            }
         }, 500);
     });
 }
 window.executeHtmlPrint = executeHtmlPrint;
 
 let _isCheckoutInFlight = false;
-if (typeof window !== 'undefined') window._isCheckoutInFlight = _isCheckoutInFlight;
+if (typeof window !== 'undefined') {
+    try {
+        Object.defineProperty(window, '_isCheckoutInFlight', {
+            configurable: true,
+            enumerable: true,
+            get() { return _isCheckoutInFlight; },
+            set(val) { _isCheckoutInFlight = Boolean(val); }
+        });
+    } catch (_) {
+        window._isCheckoutInFlight = _isCheckoutInFlight;
+    }
+}
 
 async function confirmCheckout() {
     if (typeof canAccessStoreData === 'function' && !canAccessStoreData()) {
@@ -2540,7 +2607,10 @@ async function confirmCheckout() {
         return;
     }
     if (typeof _isCheckoutInFlight !== 'undefined') _isCheckoutInFlight = true;
-    if (typeof window !== 'undefined') window._isCheckoutInFlight = true;
+    if (typeof window !== 'undefined') {
+        window._isCheckoutInFlight = true;
+        window._checkoutStartedAt = Date.now();
+    }
 
     let payBtn = null;
     let didAttemptExecution = false;
@@ -2912,16 +2982,42 @@ async function confirmCheckout() {
             : "✅ Payment recorded & Table cleared.");
         // Open WhatsApp AFTER local state, table clear, modal hide & KOT SERVED are safely committed,
         // and right BEFORE persistHistoryFirebase(newOrder) so only ONE history sync is dispatched!
+        let waOpenedOnCheckout = false;
         if (resolvedCustomerPhone && typeof openWhatsAppBillLink === 'function' && typeof formatOrderBillWhatsAppText === 'function') {
             const waOpenRes = openWhatsAppBillLink(resolvedCustomerPhone, formatOrderBillWhatsAppText(newOrder), generatedBillNo);
             if (waOpenRes && waOpenRes.opened) {
+                waOpenedOnCheckout = true;
                 newOrder.whatsappSharedAt = Date.now();
                 newOrder.whatsappShareCount = 1;
                 if (typeof saveToLocal === 'function') { try { saveToLocal(); } catch (_) {} }
             }
         }
         persistHistoryFirebase(newOrder); 
-        await sendEscPosToPrinter(newOrder);
+        const bridge = (typeof window !== 'undefined' && window.ThermalPrinterBridge) ? window.ThermalPrinterBridge : null;
+        const receiptSlot = (bridge && bridge.routing)
+            ? (bridge.routing.singlePrinterMode ? 'printer1' : (bridge.routing.defaultReceiptPrinter || 'printer1'))
+            : 'printer1';
+        const receiptCfg = (bridge && bridge.printers && bridge.printers[receiptSlot])
+            ? bridge.printers[receiptSlot]
+            : ((typeof window !== 'undefined' && window.posPrinters && window.posPrinters[receiptSlot]) ? window.posPrinters[receiptSlot] : null);
+        const hasNativePrintBridge = Boolean(
+            typeof window !== 'undefined' && (window.Capacitor?.isNativePlatform?.() || window.__TAURI__)
+        );
+        const hasActiveHardwareOrSystemPrinter = Boolean(
+            printCharacteristic ||
+            (bridge && bridge.activeCharacteristic) ||
+            hasNativePrintBridge ||
+            (receiptCfg && (
+                receiptCfg.characteristic ||
+                receiptCfg.serialPort ||
+                receiptCfg.device ||
+                receiptCfg.host ||
+                receiptCfg.transport === 'SYSTEM_DIALOG'
+            ))
+        );
+        if (!waOpenedOnCheckout || hasActiveHardwareOrSystemPrinter) {
+            await sendEscPosToPrinter(newOrder);
+        }
 
     } catch (e) { 
         if (e && e.message === 'Device revoked; transaction aborted') {
@@ -2940,14 +3036,20 @@ async function confirmCheckout() {
             if (typeof _isCheckoutInFlight !== 'undefined') _isCheckoutInFlight = false;
             if (typeof window !== 'undefined') {
                 window._isCheckoutInFlight = false;
-                window.dispatchEvent(new CustomEvent('billnaw:checkout-settled'));
+                window._checkoutStartedAt = 0;
+                if (typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+                    window.dispatchEvent(new CustomEvent('billnaw:checkout-settled'));
+                }
             }
         } else {
             setTimeout(() => {
                 if (typeof _isCheckoutInFlight !== 'undefined') _isCheckoutInFlight = false;
                 if (typeof window !== 'undefined') {
                     window._isCheckoutInFlight = false;
-                    window.dispatchEvent(new CustomEvent('billnaw:checkout-settled'));
+                    window._checkoutStartedAt = 0;
+                    if (typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+                        window.dispatchEvent(new CustomEvent('billnaw:checkout-settled'));
+                    }
                 }
             }, 800);
         }
@@ -5212,7 +5314,7 @@ function _showWhatsAppFallbackToast(waUrl, billNo) {
             if (!host && document.body && typeof document.body.appendChild === 'function') {
                 host = document.createElement('div');
                 host.id = 'waFallbackToastHost';
-                host.style.cssText = 'position:fixed;bottom:84px;left:50%;transform:translateX(-50%);z-index:1000065;display:flex;flex-direction:column;gap:8px;max-width:92%;';
+                host.style.cssText = 'position:fixed;bottom:84px;left:50%;transform:translateX(-50%);z-index:1000065;display:flex;flex-direction:column;gap:8px;max-width:92%;pointer-events:none;';
                 document.body.appendChild(host);
             }
             const targetContainer = host || document.getElementById('toast-container');
@@ -5222,8 +5324,12 @@ function _showWhatsAppFallbackToast(waUrl, billNo) {
                 link.target = '_blank';
                 link.rel = 'noopener noreferrer';
                 link.className = 'wa-fallback-toast-link';
+                link.style.pointerEvents = 'auto';
                 link.textContent = `Tap to open WhatsApp for Bill #${billNo || ''}`.trim();
                 link.onclick = () => {
+                    try {
+                        if (typeof window !== 'undefined') window._waExternalSharePendingAt = Date.now();
+                    } catch (_) {}
                     setTimeout(() => { try { link.remove(); } catch (_) {} }, 300);
                 };
                 targetContainer.appendChild(link);
@@ -5249,6 +5355,22 @@ function openWhatsAppBillLink(phone, billText, billNo) {
     const waUrl = cleanPhone
         ? `https://wa.me/${cleanPhone}?text=${encoded}`
         : `https://wa.me/?text=${encoded}`;
+
+    // Release active input focus & any leftover print body class BEFORE switching apps to WhatsApp
+    // so mobile WebViews/PWAs never freeze or keep keyboard/focus trapped upon return.
+    try {
+        if (typeof document !== 'undefined') {
+            if (document.activeElement && typeof document.activeElement.blur === 'function') {
+                document.activeElement.blur();
+            }
+            if (document.body && document.body.classList) {
+                document.body.classList.remove('printing-kot', 'printing');
+            }
+        }
+        if (typeof window !== 'undefined') {
+            window._waExternalSharePendingAt = Date.now();
+        }
+    } catch (_) {}
 
     let opened = null;
     try {
@@ -5298,6 +5420,10 @@ function openWaBillPhoneModal(order) {
 window.openWaBillPhoneModal = openWaBillPhoneModal;
 
 function closeWaBillPhoneModal() {
+    const phoneInput = document.getElementById('waBillPhoneInput');
+    if (phoneInput && typeof phoneInput.blur === 'function') {
+        try { phoneInput.blur(); } catch (_) {}
+    }
     const modal = document.getElementById('waBillPhoneModal');
     if (modal) modal.style.display = 'none';
 }

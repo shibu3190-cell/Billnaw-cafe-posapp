@@ -38,18 +38,31 @@
     const DEFAULT_LOCAL_RECIPES = [];
     const DEFAULT_LOCAL_SUB_RECIPES = [];
 
-    // Load initial state from backend or local fallback
+    // Load initial state from backend or local fallback (with 8s low-network timeout)
     async function loadAllInventoryData() {
+        const _invFetchJson = async (url) => {
+            const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+            const tid = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 8000) : null;
+            try {
+                const res = await fetch(url, ctrl ? { signal: ctrl.signal } : undefined);
+                if (!res || !res.ok) return null;
+                return await res.json();
+            } catch (_) {
+                return null;
+            } finally {
+                if (tid) clearTimeout(tid);
+            }
+        };
         try {
             const [matRes, subRes, recipeRes, costRes, trfRes, poRes, fcastRes, wstRes] = await Promise.all([
-                fetch('/api/inventory/raw-materials').then(r => r.json()).catch(() => null),
-                fetch('/api/inventory/sub-recipes').then(r => r.json()).catch(() => null),
-                fetch('/api/inventory/recipes').then(r => r.json()).catch(() => null),
-                fetch('/api/inventory/costing').then(r => r.json()).catch(() => null),
-                fetch('/api/inventory/transfers').then(r => r.json()).catch(() => null),
-                fetch('/api/inventory/purchase-orders').then(r => r.json()).catch(() => null),
-                fetch('/api/inventory/forecast').then(r => r.json()).catch(() => null),
-                fetch('/api/inventory/wastage').then(r => r.json()).catch(() => null)
+                _invFetchJson('/api/inventory/raw-materials'),
+                _invFetchJson('/api/inventory/sub-recipes'),
+                _invFetchJson('/api/inventory/recipes'),
+                _invFetchJson('/api/inventory/costing'),
+                _invFetchJson('/api/inventory/transfers'),
+                _invFetchJson('/api/inventory/purchase-orders'),
+                _invFetchJson('/api/inventory/forecast'),
+                _invFetchJson('/api/inventory/wastage')
             ]);
 
             if (matRes && matRes.materials) rawMaterials = matRes.materials;
@@ -1936,8 +1949,12 @@
     }
 
     function syncMenuItems() {
-        loadAllInventoryData();
-        if (typeof showToast === 'function') showToast('🔄 RTR Tracker synchronized with Menu items!');
+        const isInvActive = typeof document !== 'undefined' && document.getElementById('inventory')?.classList?.contains('active');
+        const hasLoadedAlready = rawMaterials.length > 0 || recipes.length > 0 || Boolean(window._culinaryInventoryLoadedOnce);
+        if (isInvActive || hasLoadedAlready) {
+            loadAllInventoryData();
+        }
+        if (typeof showToast === 'function' && isInvActive) showToast('🔄 RTR Tracker synchronized with Menu items!');
     }
 
     // --- TAB 1: RAW MATERIALS & INGREDIENT MATRIX ---
@@ -3764,9 +3781,23 @@
     window.submitRestockExpense = submitRestockExpense;
     window.recalcRestockTotal = recalcRestockTotal;
 
-    // Auto-init on load
+    // Auto-init on load: hydrate local cache only (never fire 8 /api/inventory/* calls on unauthenticated boot or during Slow 3G POS startup)
     document.addEventListener('DOMContentLoaded', () => {
-        loadAllInventoryData();
+        try {
+            const cachedMats = JSON.parse(localStorage.getItem('billnaw_culinary_materials') || '[]');
+            const cachedSubs = JSON.parse(localStorage.getItem('billnaw_culinary_subs') || '[]');
+            if (Array.isArray(cachedMats) && cachedMats.length > 0) rawMaterials = cachedMats;
+            if (Array.isArray(cachedSubs) && cachedSubs.length > 0) subRecipes = cachedSubs;
+        } catch (_) {}
+        setTimeout(() => {
+            const canSync = (typeof window.canAccessStoreData === 'function' && window.canAccessStoreData()) &&
+                (typeof document === 'undefined' || document.visibilityState !== 'hidden');
+            const isInvVisible = typeof document !== 'undefined' && document.getElementById('inventory')?.classList?.contains('active');
+            if (canSync && isInvVisible && !window._culinaryInventoryLoadedOnce) {
+                window._culinaryInventoryLoadedOnce = true;
+                loadAllInventoryData();
+            }
+        }, 1200);
     });
 
 })();

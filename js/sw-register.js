@@ -39,14 +39,22 @@ if ('serviceWorker' in navigator) {
             if (!syncWaitStartedAt) syncWaitStartedAt = Date.now();
             return (Date.now() - syncWaitStartedAt) < 12000;
         };
-        const _isPosTransactionActive = () => Boolean(
-            window._isCheckoutInFlight ||
-            window._isKotDispatchInFlight ||
-            _hasActiveBackendSync() ||
-            _isModalVisible('checkoutModal') ||
-            _isModalVisible('kotModal') ||
-            _isModalVisible('editOrderModal')
-        );
+        const _isPosTransactionActive = () => {
+            const waRecent = Boolean(window._waExternalSharePendingAt && (Date.now() - Number(window._waExternalSharePendingAt)) < 12000);
+            const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+            return Boolean(
+                isHidden ||
+                waRecent ||
+                window._isCheckoutInFlight ||
+                window._isKotDispatchInFlight ||
+                _hasActiveBackendSync() ||
+                _isModalVisible('checkoutModal') ||
+                _isModalVisible('kotModal') ||
+                _isModalVisible('editOrderModal') ||
+                _isModalVisible('billInvoiceModal') ||
+                _isModalVisible('waBillPhoneModal')
+            );
+        };
         const _performSafeReload = () => {
             if (refreshing || window._isApplyingAppUpdate) return;
             if (_isPosTransactionActive()) {

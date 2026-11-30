@@ -521,8 +521,26 @@ window.dailyExpenses = dailyExpenses;
 window.tablesInfo = tablesInfo;
 window.menuCategories = menuCategories;
 window.customersList = customersList;
-window.staffList = staffList;
-window.currentStaff = currentStaff;
+try {
+    Object.defineProperty(window, 'staffList', {
+        configurable: true,
+        enumerable: true,
+        get() { return staffList; },
+        set(val) { staffList = Array.isArray(val) ? val : []; }
+    });
+} catch (e) {
+    window.staffList = staffList;
+}
+try {
+    Object.defineProperty(window, 'currentStaff', {
+        configurable: true,
+        enumerable: true,
+        get() { return currentStaff; },
+        set(val) { currentStaff = val; }
+    });
+} catch (e) {
+    window.currentStaff = currentStaff;
+}
 window.myClientID = myClientID;
 
 // Toast Notifications (Polymorphic: info, success, warning, error - Deduplicated Single-Instance)
@@ -1733,14 +1751,18 @@ function withActionLock(buttonEl, asyncCallback, minLockMs = 600) {
     if (buttonEl.getAttribute('data-action-locked') === 'true') {
         return Promise.resolve();
     }
-    buttonEl.setAttribute('data-action-locked', 'true');
     const startTime = Date.now();
+    buttonEl.setAttribute('data-action-locked', 'true');
+    buttonEl.setAttribute('data-action-locked-at', String(startTime));
 
     const unlock = () => {
         const elapsed = Date.now() - startTime;
         const remaining = Math.max(0, minLockMs - elapsed);
         setTimeout(() => {
-            if (buttonEl) buttonEl.removeAttribute('data-action-locked');
+            if (buttonEl) {
+                buttonEl.removeAttribute('data-action-locked');
+                buttonEl.removeAttribute('data-action-locked-at');
+            }
         }, remaining);
     };
 
@@ -1773,15 +1795,8 @@ function setupTouchProtection() {
     let _lastTapTarget = null;
     let _lastStepperTime = 0;
 
-    // Multi-finger ghost touch rejection on interactive controls
-    window.addEventListener('touchstart', (e) => {
-        if (e.touches && e.touches.length > 1) {
-            const target = e.target;
-            if (target && target.closest && target.closest('button, .item-card, .table-btn, .cat-chip')) {
-                e.preventDefault();
-            }
-        }
-    }, { passive: false });
+    // Passive listener preserves Android/iOS GPU compositor scrolling on low-RAM phones
+    window.addEventListener('touchstart', () => {}, { passive: true });
 
     // Global tap debouncing and in-flight action lock enforcement
     window.addEventListener('click', (e) => {
@@ -1790,11 +1805,18 @@ function setupTouchProtection() {
 
         const now = Date.now();
 
-        // Action-locked element suppression
+        // Action-locked element suppression (self-heal if lock was orphaned > 15s across app-switch)
         if (btn.getAttribute('data-action-locked') === 'true') {
-            e.preventDefault();
-            e.stopImmediatePropagation();
-            return;
+            const lockedAt = Number(btn.getAttribute('data-action-locked-at') || 0);
+            if (lockedAt > 0 && (now - lockedAt) > 15000) {
+                btn.removeAttribute('data-action-locked');
+                btn.removeAttribute('data-action-locked-at');
+                btn.disabled = false;
+            } else {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                return;
+            }
         }
 
         // Fast quantity stepper throttling (+ / - buttons at 180ms)
@@ -1811,8 +1833,8 @@ function setupTouchProtection() {
             return;
         }
 
-        // Duplicate button tap suppression (300ms debounce on exact same button)
-        if (btn === _lastTapTarget && (now - _lastTapTime < 300)) {
+        // Duplicate button tap suppression (300ms debounce on exact same button; handle clock reset cleanly)
+        if (btn === _lastTapTarget && now >= _lastTapTime && (now - _lastTapTime < 300)) {
             e.preventDefault();
             e.stopImmediatePropagation();
             return;
@@ -3911,7 +3933,9 @@ function subscribeSessionsCloudListener(targetStoreCode = null) {
             if (typeof idb !== 'undefined' && idb.set) { idb.set('billnaw_sessions', sessions); }
 
             const myDevId = typeof getOrCreateDeviceId === 'function' ? getOrCreateDeviceId() : (localStorage.getItem('billnaw_device_id') || localStorage.getItem('bongbhoj_device_id'));
-            const activeStaffObj = (typeof window !== 'undefined' && window.currentStaff) || (typeof currentStaff !== 'undefined' ? currentStaff : null);
+            const activeStaffObj = (typeof window !== 'undefined' && 'currentStaff' in window)
+                ? window.currentStaff
+                : (typeof currentStaff !== 'undefined' ? currentStaff : null);
             const activeStaffId = activeStaffObj && activeStaffObj.id;
             const activeRoleNorm = activeStaffObj && activeStaffObj.role
                 ? (typeof normalizeRole === 'function' ? normalizeRole(activeStaffObj.role) : activeStaffObj.role)
@@ -5258,10 +5282,37 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
             }
             const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
             const isPinElevated = pinAuthUntil > Date.now();
-            const activeStaffObj = (typeof window !== 'undefined' && window.currentStaff) || (typeof currentStaff !== 'undefined' ? currentStaff : null);
+            const activeStaffObj = (typeof window !== 'undefined' && 'currentStaff' in window)
+                ? window.currentStaff
+                : (typeof currentStaff !== 'undefined' ? currentStaff : null);
             const hasActiveStaff = Boolean(activeStaffObj && activeStaffObj.role);
-            const isOwnerSetupSession = !hasActiveStaff && (typeof staffList === 'undefined' || !Array.isArray(staffList) || staffList.length === 0) &&
-                (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') !== 'staff');
+            const storedStaffRaw = (typeof localStorage !== 'undefined') ? localStorage.getItem('billnaw_store_staff') : '';
+            let hasStoredStaff = false;
+            if (storedStaffRaw) {
+                try {
+                    const parsedStored = JSON.parse(storedStaffRaw);
+                    hasStoredStaff = Array.isArray(parsedStored) && parsedStored.length > 0;
+                } catch (_) {
+                    hasStoredStaff = true;
+                }
+            }
+            const isExplicitMaster = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_is_master') === 'true');
+            const isShopAuthedMode = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'authenticated');
+            const hasShopAuthToken = Boolean(
+                (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token')) ||
+                (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
+            );
+            const isOwnerSetupSession = !hasActiveStaff &&
+                !hasStoredStaff &&
+                isExplicitMaster &&
+                isShopAuthedMode &&
+                hasShopAuthToken &&
+                (typeof staffList === 'undefined' || !Array.isArray(staffList) || staffList.length === 0);
+            if (!hasActiveStaff && !isOwnerSetupSession) {
+                // Terminal is awaiting Staff PIN selection (no staff session/token issued yet): defer queue locally instead of firing a 403 burst
+                _persistDeferredQueueSnapshot();
+                return false;
+            }
             const normStaffRole = hasActiveStaff
                 ? String(activeStaffObj.role).trim().toLowerCase()
                 : (isOwnerSetupSession ? 'admin' : '');
@@ -5273,7 +5324,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                     delete finalPayload[key];
                 }
             };
-            const hasOperationalFields = finalPayload.tables !== undefined || finalPayload.menu !== undefined || finalPayload.history !== undefined || finalPayload.kots !== undefined || finalPayload.customers !== undefined || finalPayload.expenses !== undefined || finalPayload.dailyReport !== undefined || finalPayload.khata !== undefined;
+            const hasOperationalFields = finalPayload.tables !== undefined || finalPayload.menu !== undefined || finalPayload.categories !== undefined || finalPayload.history !== undefined || finalPayload.kots !== undefined || finalPayload.customers !== undefined || finalPayload.expenses !== undefined || finalPayload.dailyReport !== undefined || finalPayload.khata !== undefined;
             if (!isAdminStaff && hasOperationalFields) {
                 preserveKey('staff');
                 preserveKey('replaceStaff');
@@ -5286,7 +5337,8 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                 delete finalPayload.deletedStaffIds;
                 delete finalPayload.profile;
             }
-            if (!isAdminStaff && !hasOperationalFields && (finalPayload.staff !== undefined || finalPayload.profile !== undefined || finalPayload.replaceStaff !== undefined)) {
+            if (!isAdminStaff && !hasOperationalFields && (finalPayload.staff !== undefined || finalPayload.profile !== undefined || finalPayload.replaceStaff !== undefined || finalPayload.deletedStaffId !== undefined || finalPayload.deletedStaffIds !== undefined)) {
+                _persistDeferredQueueSnapshot();
                 return false;
             }
             const canSyncMenu = isAdminStaff || isPinElevated || normStaffRole === 'manager' || normStaffRole === 'cashier' || (hasActiveStaff && typeof canCurrentStaffManageMenu === 'function' && canCurrentStaffManageMenu());
@@ -5301,10 +5353,47 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                 delete finalPayload.deletedMenuIds;
                 delete finalPayload.deletedMenuNames;
                 delete finalPayload.categories;
-                const hasRemainingFields = finalPayload.tables !== undefined || finalPayload.history !== undefined || finalPayload.kots !== undefined || finalPayload.customers !== undefined || finalPayload.expenses !== undefined || finalPayload.dailyReport !== undefined || finalPayload.khata !== undefined;
-                if (!hasRemainingFields) {
-                    return false;
+            }
+            const canSettleOrReport = isAdminStaff || normStaffRole === 'manager' || normStaffRole === 'cashier';
+            if (!canSettleOrReport) {
+                preserveKey('history');
+                preserveKey('khata');
+                preserveKey('dailyReport');
+                preserveKey('expenses');
+                preserveKey('customers');
+            }
+            const canTakeOrders = isAdminStaff || normStaffRole === 'manager' || normStaffRole === 'cashier' || normStaffRole === 'floor server' || normStaffRole === 'server' || normStaffRole === 'waiter';
+            if (!canTakeOrders) {
+                preserveKey('tables');
+                // Kitchen Chef only has update_prep_status (kots)
+            }
+            const hasRemainingPayloads = (
+                finalPayload.tables !== undefined ||
+                finalPayload.menu !== undefined ||
+                finalPayload.categories !== undefined ||
+                finalPayload.menuVersion !== undefined ||
+                finalPayload.deletedMenuIds !== undefined ||
+                finalPayload.deletedMenuNames !== undefined ||
+                finalPayload.history !== undefined ||
+                finalPayload.kots !== undefined ||
+                finalPayload.customers !== undefined ||
+                finalPayload.expenses !== undefined ||
+                finalPayload.dailyReport !== undefined ||
+                finalPayload.khata !== undefined ||
+                finalPayload.staff !== undefined ||
+                finalPayload.replaceStaff !== undefined ||
+                finalPayload.deletedStaffId !== undefined ||
+                finalPayload.deletedStaffIds !== undefined ||
+                finalPayload.profile !== undefined
+            );
+            if (!hasRemainingPayloads) {
+                if (preservedRestrictedFields) {
+                    const qMapHold = readOfflineSyncQueueMap();
+                    const qKeyHold = existingQueueKey || targetStoreCode;
+                    qMapHold[qKeyHold] = _mergePendingPayloads(qMapHold[qKeyHold], preservedRestrictedFields, targetStoreCode);
+                    writeOfflineSyncQueueMap(qMapHold);
                 }
+                return false;
             }
         } catch (sanErr) {
             console.warn('[BACKEND SYNC] Sanitization error; deferring sync:', sanErr?.message || sanErr);
@@ -5402,7 +5491,11 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                     const isStaffTokenRejected = res.headers && res.headers.get('x-staff-token-invalid') === '1';
                     const qMapErr = readOfflineSyncQueueMap();
                     const qKey = existingQueueKey || targetStoreCode;
-                    qMapErr[qKey] = _mergePendingPayloads(qMapErr[qKey], finalPayload, targetStoreCode);
+                    let mergedErrPayload = _mergePendingPayloads(qMapErr[qKey], finalPayload, targetStoreCode);
+                    if (preservedRestrictedFields) {
+                        mergedErrPayload = _mergePendingPayloads(mergedErrPayload, preservedRestrictedFields, targetStoreCode);
+                    }
+                    qMapErr[qKey] = mergedErrPayload;
                     writeOfflineSyncQueueMap(qMapErr);
                     if (isStaffTokenRejected) {
                         // Staff PIN session expired/invalid: keep shop signed in, lock PIN pad only
@@ -5460,7 +5553,11 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
             console.warn('[BACKEND SYNC] Network defer / offline:', err.message);
             const qMapErr = readOfflineSyncQueueMap();
             const qKey = existingQueueKey || targetStoreCode;
-            qMapErr[qKey] = _mergePendingPayloads(qMapErr[qKey], finalPayload, targetStoreCode);
+            let mergedErrPayload = _mergePendingPayloads(qMapErr[qKey], finalPayload, targetStoreCode);
+            if (preservedRestrictedFields) {
+                mergedErrPayload = _mergePendingPayloads(mergedErrPayload, preservedRestrictedFields, targetStoreCode);
+            }
+            qMapErr[qKey] = mergedErrPayload;
             writeOfflineSyncQueueMap(qMapErr);
             setCloudSyncStatus('offline', 'Offline (Saved Locally)');
         } finally {
@@ -5625,7 +5722,9 @@ async function _executeOfflineSyncQueueFlush() {
                     _offlineQueueBackoffMs = Math.min(60000, 2000 * Math.pow(2, _offlineQueueRetryCount - 1));
                     _offlineQueueNextRetryAt = Date.now() + _offlineQueueBackoffMs;
                 }
-                const activeStaffObj = (typeof window !== 'undefined' && window.currentStaff) || (typeof currentStaff !== 'undefined' ? currentStaff : null);
+                const activeStaffObj = (typeof window !== 'undefined' && 'currentStaff' in window)
+                ? window.currentStaff
+                : (typeof currentStaff !== 'undefined' ? currentStaff : null);
                 const normStaffRole = activeStaffObj && activeStaffObj.role ? String(activeStaffObj.role).trim().toLowerCase() : '';
                 const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
                 const canPublishMenu = normStaffRole === 'admin' || normStaffRole === 'owner' || normStaffRole === 'manager' || normStaffRole === 'cashier' || (pinAuthUntil > Date.now()) || (activeStaffObj && typeof canCurrentStaffManageMenu === 'function' && canCurrentStaffManageMenu());
@@ -7124,9 +7223,19 @@ function resetCloudSyncSinceCache(storeCode = null) {
 }
 window.resetCloudSyncSinceCache = resetCloudSyncSinceCache;
 
+let _bgSyncStartedAt = 0;
+
 async function runBackgroundHealthCheck(silent = true, options = {}) {
-    if (_isBgSyncRunning) return;
+    if (_isBgSyncRunning) {
+        // Self-heal orphaned background sync lock on stalled mobile/WhatsApp sockets
+        if (_bgSyncStartedAt && (Date.now() - _bgSyncStartedAt) > 15000) {
+            _isBgSyncRunning = false;
+        } else {
+            return;
+        }
+    }
     _isBgSyncRunning = true;
+    _bgSyncStartedAt = Date.now();
     try {
         const storeCode = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (window.shopProfile && window.shopProfile.id);
         if (!storeCode) return;
@@ -7165,19 +7274,27 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
         }
 
         if (!data) {
+            let syncTimeoutId = null;
             try {
                 const knownUpdatedAt = (!options || !options.forceFull) ? _lastCloudStoreUpdatedAtByStore[normStoreKey] : null;
                 let syncUrl = '/api/sync/store-data?storeCode=' + encodeURIComponent(storeCode);
                 if (knownUpdatedAt) {
                     syncUrl += '&since=' + encodeURIComponent(knownUpdatedAt);
                 }
-                const res = await fetch(syncUrl, {
-                    headers: reqHeaders
-                });
-                if (res.ok) {
+                const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+                if (controller) {
+                    syncTimeoutId = setTimeout(() => { try { controller.abort(); } catch (_) {} }, 10000);
+                }
+                const fetchOpts = { headers: reqHeaders };
+                if (controller) fetchOpts.signal = controller.signal;
+                const res = await fetch(syncUrl, fetchOpts);
+                if (res && res.ok) {
                     data = await res.json();
                 }
-            } catch (restErr) {}
+            } catch (restErr) {
+            } finally {
+                if (syncTimeoutId) clearTimeout(syncTimeoutId);
+            }
         }
 
         _lastBgHealthCheckAt = Date.now();
@@ -7207,6 +7324,7 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
         if (!silent) console.warn("[BackgroundSync] Health check defer:", err.message);
     } finally {
         _isBgSyncRunning = false;
+        _bgSyncStartedAt = 0;
     }
 }
 
@@ -7257,6 +7375,158 @@ function _scheduleNextBgSync() {
     }, _getBackgroundSyncInterval());
 }
 
+let _resumeWakeTimer = null;
+let _lastResumeWakeAt = 0;
+let _wasDocumentHidden = false;
+let _lastRecoveredWaShareAt = 0;
+let _activeEpochWakePromise = null;
+let _epochWakeClearTimer = null;
+
+function recoverUiAfterExternalReturn(options = {}) {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+    const now = Date.now();
+    const force = Boolean(options && options.force);
+    let cleaned = false;
+
+    // 1. Always strip orphaned print body classes that hide overlays/UI on Android/iOS return
+    try {
+        if (document.body && document.body.classList) {
+            if (document.body.classList.contains('printing-kot') || document.body.classList.contains('printing')) {
+                document.body.classList.remove('printing-kot', 'printing');
+                cleaned = true;
+            }
+        }
+    } catch (_) {}
+
+    // 2. Release focus if stuck on 0x0 #print-iframe or inside a hidden (display:none) modal overlay
+    try {
+        const ae = document.activeElement;
+        if (ae) {
+            const aeId = ae.id ? String(ae.id) : '';
+            const parentOverlay = (typeof ae.closest === 'function') ? ae.closest('.modal-overlay') : null;
+            const inHiddenOverlay = Boolean(parentOverlay && parentOverlay.style && parentOverlay.style.display === 'none');
+            if (aeId === 'print-iframe' || inHiddenOverlay || (force && typeof ae.blur === 'function' && ae.tagName === 'INPUT' && aeId === 'waBillPhoneInput')) {
+                if (typeof ae.blur === 'function') ae.blur();
+                cleaned = true;
+            }
+        }
+    } catch (_) {}
+
+    // 3. Clear genuinely orphaned data-action-locked buttons (> 15s old via data-action-locked-at, or explicit force recovery)
+    try {
+        if (typeof document.querySelectorAll === 'function') {
+            const lockedEls = document.querySelectorAll('[data-action-locked="true"]');
+            lockedEls.forEach(el => {
+                if (!el) return;
+                const lockedAt = Number((el.getAttribute && el.getAttribute('data-action-locked-at')) || 0);
+                if (force || (lockedAt > 0 && (now - lockedAt) > 15000)) {
+                    if (typeof el.removeAttribute === 'function') {
+                        el.removeAttribute('data-action-locked');
+                        el.removeAttribute('data-action-locked-at');
+                    }
+                    if ('disabled' in el) el.disabled = false;
+                    cleaned = true;
+                }
+            });
+        }
+    } catch (_) {}
+
+    // 4. Heal orphaned checkout lock if stalled > 15s (e.g. interrupted by background/print switch)
+    try {
+        const startedAt = Number(window._checkoutStartedAt || 0);
+        if (window._isCheckoutInFlight && (force || (startedAt > 0 && (now - startedAt) > 15000))) {
+            window._isCheckoutInFlight = false;
+            window._checkoutStartedAt = 0;
+            if (typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('billnaw:checkout-settled'));
+            }
+            cleaned = true;
+        }
+    } catch (_) {}
+
+    // 5. Clear stuck body scroll lock when no visible modal overlay remains open
+    try {
+        if (document.body && document.body.style && document.body.style.overflow === 'hidden') {
+            const overlays = typeof document.querySelectorAll === 'function' ? document.querySelectorAll('.modal-overlay') : [];
+            const anyModalVisible = Array.from(overlays || []).some(m => m && m.style && m.style.display && m.style.display !== 'none');
+            if (!anyModalVisible || force) {
+                document.body.style.overflow = '';
+                cleaned = true;
+            }
+        }
+    } catch (_) {}
+
+    return cleaned;
+}
+window.recoverUiAfterExternalReturn = recoverUiAfterExternalReturn;
+
+function _scheduleLifecycleResumeRecovery(source = 'visibility') {
+    if (typeof document !== 'undefined' && document.hidden) {
+        _wasDocumentHidden = true;
+        if (_bgSyncTimer) {
+            clearTimeout(_bgSyncTimer);
+            _bgSyncTimer = null;
+        }
+        return Promise.resolve({ migrated: false, preservedDraftTables: [] });
+    }
+
+    const now = Date.now();
+    const waPendingAt = (typeof window !== 'undefined' && Number(window._waExternalSharePendingAt)) || 0;
+    const isFreshUnrecoveredWaReturn = waPendingAt > _lastRecoveredWaShareAt && (now - waPendingAt) < 120000;
+    const returnedFromExternal = _wasDocumentHidden || isFreshUnrecoveredWaReturn;
+    if (returnedFromExternal) {
+        if (isFreshUnrecoveredWaReturn) {
+            _lastRecoveredWaShareAt = waPendingAt;
+        }
+        recoverUiAfterExternalReturn({ force: false });
+        _wasDocumentHidden = false;
+    }
+
+    if (_resumeWakeTimer) {
+        clearTimeout(_resumeWakeTimer);
+    }
+    _resumeWakeTimer = setTimeout(() => {
+        _resumeWakeTimer = null;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        const now = Date.now();
+        if ((now - _lastResumeWakeAt) < 2000) return;
+        _lastResumeWakeAt = now;
+
+        if (_bgSyncActive) {
+            if ((now - _lastBgHealthCheckAt) >= 15000) {
+                runBackgroundHealthCheck(true);
+            }
+            _scheduleNextBgSync();
+        }
+    }, 150);
+
+    // Coalesce burst visibilitychange + focus + pageshow epoch checks within 5ms
+    // while immediately returning an awaitable Promise so callers/upgrades never wait 150ms.
+    if (typeof checkAndApplySessionEpoch === 'function') {
+        if (_activeEpochWakePromise) {
+            return _activeEpochWakePromise;
+        }
+        if (_epochWakeClearTimer) {
+            clearTimeout(_epochWakeClearTimer);
+            _epochWakeClearTimer = null;
+        }
+        _activeEpochWakePromise = Promise.resolve()
+            .then(() => checkAndApplySessionEpoch())
+            .catch((err) => {
+                console.warn(`[SessionEpoch] ${source} check failed:`, err);
+                return { migrated: false, preservedDraftTables: [] };
+            })
+            .finally(() => {
+                _epochWakeClearTimer = setTimeout(() => {
+                    _activeEpochWakePromise = null;
+                    _epochWakeClearTimer = null;
+                }, 5);
+            });
+        return _activeEpochWakePromise;
+    }
+    return Promise.resolve({ migrated: false, preservedDraftTables: [] });
+}
+
 function startBackgroundSync() {
     _bgSyncActive = true;
     ++_bgSyncGen;
@@ -7273,32 +7543,16 @@ function startBackgroundSync() {
     if (typeof document !== 'undefined' && !_bgSyncListenersAttached) {
         _bgSyncListenersAttached = true;
         document.addEventListener('visibilitychange', () => {
-            if (typeof checkAndApplySessionEpoch === 'function' && !document.hidden) {
-                checkAndApplySessionEpoch().catch(() => {});
-            }
-            if (!_bgSyncActive) return;
-            if (document.hidden) {
-                if (_bgSyncTimer) {
-                    clearTimeout(_bgSyncTimer);
-                    _bgSyncTimer = null;
-                }
-                return;
-            }
-            if ((Date.now() - _lastBgHealthCheckAt) >= 15000) {
-                runBackgroundHealthCheck(true);
-            }
-            _scheduleNextBgSync();
+            _scheduleLifecycleResumeRecovery('visibilitychange');
         });
-        window.addEventListener('focus', () => {
-            if (typeof checkAndApplySessionEpoch === 'function') {
-                checkAndApplySessionEpoch().catch(() => {});
-            }
-            if (!_bgSyncActive) return;
-            if ((Date.now() - _lastBgHealthCheckAt) >= 15000) {
-                runBackgroundHealthCheck(true);
-            }
-            _scheduleNextBgSync();
-        });
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('focus', () => {
+                _scheduleLifecycleResumeRecovery('focus');
+            });
+            window.addEventListener('pageshow', () => {
+                _scheduleLifecycleResumeRecovery('pageshow');
+            });
+        }
     }
     console.info("[BackgroundSync] Cost-optimized responsive POS sync initialized (pauses when hidden).");
 }
@@ -7512,6 +7766,8 @@ if (typeof window !== 'undefined') {
  * @param {boolean} force - Force soft upgrade even if epoch matches.
  * @returns {Promise<{ migrated: boolean, preservedDraftTables: string[] }>}
  */
+let _sessionEpochInFlight = null;
+
 async function checkAndApplySessionEpoch(force = false) {
     if (typeof localStorage === 'undefined') {
         return { migrated: false, preservedDraftTables: [] };
@@ -7521,6 +7777,22 @@ async function checkAndApplySessionEpoch(force = false) {
     if (!force && storedEpoch === APP_DATA_EPOCH) {
         return { migrated: false, preservedDraftTables: [] };
     }
+
+    if (_sessionEpochInFlight) {
+        return _sessionEpochInFlight;
+    }
+
+    _sessionEpochInFlight = (async () => {
+        try {
+            return await _runSessionEpochMigration(force, storedEpoch);
+        } finally {
+            _sessionEpochInFlight = null;
+        }
+    })();
+    return _sessionEpochInFlight;
+}
+
+async function _runSessionEpochMigration(force = false, storedEpoch = '') {
 
     console.info(`[SessionEpoch] Epoch mismatch or upgrade triggered: current="${storedEpoch || 'none'}" -> target="${APP_DATA_EPOCH}". Performing soft upgrade.`);
 
@@ -7717,25 +7989,20 @@ if (typeof module !== 'undefined' && module.exports) {
     module.exports.checkAndApplySessionEpoch = checkAndApplySessionEpoch;
 }
 
-// Global Lifecycle Wake Listeners (visibilitychange, focus, pageshow)
-if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+// Global Lifecycle Wake Listeners (coalesced across visibilitychange, focus, pageshow to prevent WhatsApp-return storms)
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function' && !_bgSyncListenersAttached) {
+    _bgSyncListenersAttached = true;
     document.addEventListener('visibilitychange', () => {
-        if (!document.hidden && typeof checkAndApplySessionEpoch === 'function') {
-            return checkAndApplySessionEpoch().catch((err) => console.warn('[SessionEpoch] visibilitychange check failed:', err));
-        }
+        _scheduleLifecycleResumeRecovery('visibilitychange');
     });
-}
-if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('focus', () => {
-        if (typeof checkAndApplySessionEpoch === 'function') {
-            return checkAndApplySessionEpoch().catch((err) => console.warn('[SessionEpoch] focus check failed:', err));
-        }
-    });
-    window.addEventListener('pageshow', () => {
-        if (typeof checkAndApplySessionEpoch === 'function') {
-            return checkAndApplySessionEpoch().catch((err) => console.warn('[SessionEpoch] pageshow check failed:', err));
-        }
-    });
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('focus', () => {
+            _scheduleLifecycleResumeRecovery('focus');
+        });
+        window.addEventListener('pageshow', () => {
+            _scheduleLifecycleResumeRecovery('pageshow');
+        });
+    }
 }
 
 function playKdsAudioChime() {
@@ -8967,9 +9234,14 @@ function initStaffSystem() {
         }
     } catch(e) {}
 
+    const isTerminalLockedStored = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true');
     if (!currentStaff) {
-        currentStaff = staffList[0];
-        selectedLoginStaffId = staffList[0].id;
+        if (isTerminalLockedStored) {
+            currentStaff = null;
+        } else {
+            currentStaff = staffList[0];
+            selectedLoginStaffId = staffList[0].id;
+        }
     }
     window.currentStaff = currentStaff;
     if (typeof updateStaffTopbarDisplay === 'function') updateStaffTopbarDisplay();

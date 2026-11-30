@@ -1890,7 +1890,12 @@ function switchTabDirect(tabId) {
         if (typeof renderWhatsAppHubUI === 'function') renderWhatsAppHubUI();
     }
     if (tabId === 'inventory') {
-        if (typeof renderInventoryTelemetryUI === 'function') renderInventoryTelemetryUI();
+        if (window.culinaryInventory && typeof window.culinaryInventory.init === 'function' && !window._culinaryInventoryLoadedOnce) {
+            window._culinaryInventoryLoadedOnce = true;
+            window.culinaryInventory.init();
+        } else if (typeof renderInventoryTelemetryUI === 'function') {
+            renderInventoryTelemetryUI();
+        }
     }
     if (tabId === 'staff') {
         if (typeof renderStaffManagementUI === 'function') renderStaffManagementUI();

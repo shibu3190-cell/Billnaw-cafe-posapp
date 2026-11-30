@@ -15,8 +15,13 @@
     -webkit-backdrop-filter: blur(6px);
     padding: 16px; 
     pointer-events: auto;
-    touch-action: none;
+    touch-action: pan-y;
+    overscroll-behavior: contain;
     box-sizing: border-box;
+}
+.modal-overlay[style*="display: none"],
+.modal-overlay[style*="display:none"] {
+    pointer-events: none !important;
 }
 .modal-overlay > * {
     pointer-events: auto;

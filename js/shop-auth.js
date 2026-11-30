@@ -734,8 +734,10 @@
 
                     // Enforce mandatory Staff Profile + 4-digit PIN selection after every shop login
                     if (typeof clearSignedStaffTokens === 'function') clearSignedStaffTokens('all');
+                    if (typeof window !== 'undefined') window.currentStaff = null;
                     try {
                         localStorage.setItem('billnaw_terminal_locked', 'true');
+                        localStorage.removeItem('billnaw_active_staff');
                         localStorage.removeItem('billnaw_pin_verified_at');
                         localStorage.removeItem('billnaw_staff_token');
                         sessionStorage.removeItem('billnaw_staff_token');
@@ -1057,8 +1059,10 @@
 
                     // Enforce mandatory Staff Profile + 4-digit PIN selection after every shop login
                     if (typeof clearSignedStaffTokens === 'function') clearSignedStaffTokens('all');
+                    if (typeof window !== 'undefined') window.currentStaff = null;
                     try {
                         localStorage.setItem('billnaw_terminal_locked', 'true');
+                        localStorage.removeItem('billnaw_active_staff');
                         localStorage.removeItem('billnaw_pin_verified_at');
                         localStorage.removeItem('billnaw_staff_token');
                         sessionStorage.removeItem('billnaw_staff_token');
