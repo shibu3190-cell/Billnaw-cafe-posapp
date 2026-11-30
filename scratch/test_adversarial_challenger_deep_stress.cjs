@@ -165,6 +165,9 @@ async function runDeepStressSuite() {
 
   process.env.NODE_ENV = 'test';
   const { app } = await import('../server.js');
+  const { createSignedAuthToken } = await import('../server/auth-service.js');
+  const printTok = createSignedAuthToken({ storeCode: 'SHOP_STRESS_PRINT', email: 'stress@billnawcafe.com', role: 'Cashier' });
+  const printHeaders = { 'Content-Type': 'application/json', authorization: `Bearer ${printTok}` };
   const server = app.listen(0);
   const port = server.address().port;
   const targetUrl = `http://127.0.0.1:${port}/api/print/network`;
@@ -207,7 +210,7 @@ async function runDeepStressSuite() {
 
       const res = await fetch(targetUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: printHeaders,
         body: JSON.stringify(body)
       });
 
@@ -252,7 +255,7 @@ async function runDeepStressSuite() {
     for (const vector of hostAttackVectors) {
       const res = await fetch(targetUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: printHeaders,
         body: JSON.stringify({
           host: vector.host,
           port: 9100,
@@ -285,7 +288,7 @@ async function runDeepStressSuite() {
     for (const vector of dataAttackVectors) {
       const res = await fetch(targetUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: printHeaders,
         body: JSON.stringify({
           host: '127.0.0.1',
           port: 9100,
@@ -319,7 +322,7 @@ async function runDeepStressSuite() {
 
     const res = await fetch(targetUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: printHeaders,
       body: JSON.stringify({
         host: '127.0.0.1',
         port: testPort,

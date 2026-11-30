@@ -115,10 +115,14 @@ loadSubscriptionsFromDisk();
 export async function getShopSubscription(shopId, shopEmail) {
   const cleanEmail = shopEmail ? normalizeEmail(shopEmail) : '';
   const cleanShopId = shopId ? String(shopId).trim() : '';
+  const upperShopId = cleanShopId ? cleanShopId.toUpperCase() : '';
 
-  // 1. In-memory check
+  // 1. In-memory check (case-insensitive for storeCode)
   if (cleanShopId && subscriptionStore.has(cleanShopId)) {
     return JSON.parse(JSON.stringify(subscriptionStore.get(cleanShopId)));
+  }
+  if (upperShopId && subscriptionStore.has(upperShopId)) {
+    return JSON.parse(JSON.stringify(subscriptionStore.get(upperShopId)));
   }
   if (cleanEmail && subscriptionStore.has(cleanEmail)) {
     return JSON.parse(JSON.stringify(subscriptionStore.get(cleanEmail)));
@@ -134,7 +138,8 @@ export async function getShopSubscription(shopId, shopEmail) {
 
       if (Array.isArray(authData.shops)) {
         for (const [code, shop] of authData.shops) {
-          if ((cleanShopId && code === cleanShopId) || (cleanEmail && shop.ownerEmail && normalizeEmail(shop.ownerEmail) === cleanEmail)) {
+          const codeUpper = String(code || '').trim().toUpperCase();
+          if ((upperShopId && codeUpper === upperShopId) || (cleanEmail && shop.ownerEmail && normalizeEmail(shop.ownerEmail) === cleanEmail)) {
             matchedShop = shop;
             matchedStoreCode = code;
             break;
@@ -178,12 +183,46 @@ export async function getShopSubscription(shopId, shopEmail) {
     console.warn('[SUBSCRIPTION SERVICE] Store lookup error:', err.message);
   }
 
-  // 3. Fallback for valid identified shops
+  // 3. Cold-start authoritative Firestore check (prevents REVOKED stores appearing ACTIVE on fresh containers)
+  if (cleanShopId && /^[A-Za-z0-9_-]{3,64}$/.test(cleanShopId) && typeof fetch === 'function' && CONFIG?.firebase?.projectId && CONFIG?.firebase?.firestoreDatabaseId) {
+    const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
+    const decodeFsField = (val) => {
+      if (!val || typeof val !== 'object') return null;
+      if ('stringValue' in val) return val.stringValue;
+      if ('booleanValue' in val) return Boolean(val.booleanValue);
+      if ('integerValue' in val) return Number(val.integerValue);
+      if ('doubleValue' in val) return Number(val.doubleValue);
+      if ('mapValue' in val && val.mapValue?.fields) {
+        const out = {};
+        for (const [k, v] of Object.entries(val.mapValue.fields)) {
+          out[k] = decodeFsField(v);
+        }
+        return out;
+      }
+      return null;
+    };
+    for (const coll of ['shops', 'cafes']) {
+      try {
+        const res = await fetch(`${base}/${coll}/${encodeURIComponent(cleanShopId)}`);
+        if (!res || !res.ok) continue;
+        const doc = await res.json().catch(() => null);
+        const subObj = decodeFsField(doc?.fields?.subscription);
+        if (subObj && typeof subObj === 'object' && subObj.status) {
+          const authoritativeSub = {
+            ...createDefaultSubscription(cleanShopId, subObj.shopEmail || cleanEmail),
+            ...subObj,
+            shopId: subObj.shopId || cleanShopId
+          };
+          subscriptionStore.set(cleanShopId, authoritativeSub);
+          return JSON.parse(JSON.stringify(authoritativeSub));
+        }
+      } catch (_) {}
+    }
+  }
+
+  // 4. Read-only fallback for unidentified/unseeded shops (avoids unbounded memory pollution)
   if (cleanShopId || cleanEmail) {
-    const defaultSub = createDefaultSubscription(cleanShopId, cleanEmail);
-    subscriptionStore.set(defaultSub.shopId, defaultSub);
-    if (cleanEmail) subscriptionStore.set(cleanEmail, defaultSub);
-    return defaultSub;
+    return createDefaultSubscription(cleanShopId, cleanEmail);
   }
 
   return null;

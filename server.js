@@ -47,6 +47,7 @@ import {
   requestPasswordResetOtp,
   resetPasswordWithOtp,
   getShopRecord,
+  generateStoreCode,
   normalizeEmail,
   isValidEmail,
   normalizeBackendRole,
@@ -56,7 +57,10 @@ import {
   hasRolePermission,
   verifyEndpointAccess,
   issueStaffSessionTokenForStore,
-  checkRateLimit
+  checkRateLimit,
+  enforceTenantRbac,
+  resolveAndValidateNetworkPrinterTarget,
+  validateGoogleSheetsWebhookUrl
 } from './server/auth-service.js';
 import { getShopSubscription, updateShopSubscription, validateSubscriptionTransition } from './server/subscription-service.js';
 import { executeValidateDeviceAndLogin } from './database/server-functions/device-security.js';
@@ -121,10 +125,10 @@ process.on('uncaughtException', (err, origin) => {
   }
 });
 
-// Persistent Disk Storage for Food Images & Offloaded Reports
+// Persistent Disk Storage for Food Images & Offloaded Reports (reports stored outside public /uploads)
 const uploadsDir = path.join(__dirname, 'uploads');
 const uploadsFoodImagesDir = path.join(uploadsDir, 'food-images');
-const uploadsReportsDir = path.join(uploadsDir, 'reports');
+const uploadsReportsDir = path.resolve(__dirname, 'data', 'reports');
 try {
   fs.mkdirSync(uploadsFoodImagesDir, { recursive: true });
   fs.mkdirSync(uploadsReportsDir, { recursive: true });
@@ -146,17 +150,48 @@ app.use((req, res, next) => {
 // Firewall / Information Disclosure Protection Middleware
 // Strictly forbid direct static access to server code, database files, test scratch, and secrets
 app.use((req, res, next) => {
-  const p = req.path.toLowerCase();
+  const rawTarget = String(req.originalUrl || req.url || req.path || '').split('?')[0];
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(req.path || '/');
+  } catch (_) {
+    return res.status(400).json({ error: 'Malformed request path' });
+  }
+  const lowerRaw = rawTarget.toLowerCase();
   if (
-    p.startsWith('/server') ||
-    p.startsWith('/data') ||
-    p.startsWith('/scratch') ||
-    p.startsWith('/node_modules') ||
-    p.startsWith('/.') ||
-    p.includes('auth_store') ||
-    p.includes('.env') ||
-    p.includes('.git') ||
-    p.includes('package.json')
+    decodedPath.includes('\0') ||
+    decodedPath.includes('\\') ||
+    rawTarget.includes('..') ||
+    lowerRaw.includes('%2e') ||
+    lowerRaw.includes('%5c') ||
+    decodedPath.includes('..')
+  ) {
+    return res.status(403).json({ error: 'Access forbidden: Protected system resource' });
+  }
+  const normPath = path.posix.resolve('/', decodedPath.replace(/\/+/g, '/')).toLowerCase();
+  if (normPath === '/api' || normPath.startsWith('/api/')) return next();
+  if (
+    normPath.startsWith('/server') ||
+    normPath.startsWith('/data') ||
+    normPath.startsWith('/database') ||
+    normPath.startsWith('/scratch') ||
+    normPath.startsWith('/scripts') ||
+    normPath.startsWith('/netlify') ||
+    normPath.startsWith('/node_modules') ||
+    normPath.startsWith('/uploads/reports') ||
+    normPath.startsWith('/.') ||
+    normPath === '/package.json' ||
+    normPath === '/package-lock.json' ||
+    normPath === '/capacitor.config.json' ||
+    normPath === '/firebase.json' ||
+    normPath === '/firestore.rules' ||
+    normPath === '/firestore.indexes.json' ||
+    normPath === '/netlify.toml' ||
+    normPath.endsWith('.cjs') ||
+    normPath.endsWith('.md') ||
+    normPath.includes('auth_store') ||
+    normPath.includes('.env') ||
+    normPath.includes('.git')
   ) {
     return res.status(403).json({ error: 'Access forbidden: Protected system resource' });
   }
@@ -193,17 +228,39 @@ app.get('/api/version', (req, res) => {
   });
 });
 
+function guardRoute(req, res, options = {}) {
+  const auth = enforceTenantRbac(req, { allowGracefulMigration: false, ...options });
+  if (!auth.authorized) {
+    if (auth.staffTokenInvalid) {
+      res.setHeader('x-staff-token-invalid', '1');
+    }
+    res.status(auth.status || 401).json({ success: false, error: auth.error || 'Access denied.' });
+    return null;
+  }
+  if (auth.refreshedToken) {
+    res.setHeader('x-refreshed-token', auth.refreshedToken);
+  }
+  return {
+    ...auth,
+    isAdminSecret: Boolean(auth.viaAdminSecret)
+  };
+}
+
 app.get('/api/health', (req, res) => {
-  res.json({
+  const showDiag = process.env.NODE_ENV === 'test' || process.env.NODE_ENV === 'development';
+  const payload = {
     status: 'ok',
     version: APP_VERSION,
     buildTime: APP_BUILD_TIMESTAMP,
     serverTime: new Date().toISOString(),
     geminiConfigured: Boolean(CONFIG.gemini.apiKey),
-    geminiKeySource: process.env.GEMINI_API_KEY2 ? 'GEMINI_API_KEY2 (primary)' : (process.env.GEMINI_API_KEY ? 'GEMINI_API_KEY (fallback)' : 'none'),
-    sheetsConfigured: Boolean(CONFIG.sheets.defaultWebhookUrl),
-    firestoreDb: CONFIG.firebase.firestoreDatabaseId
-  });
+    sheetsConfigured: Boolean(CONFIG.sheets.defaultWebhookUrl)
+  };
+  if (showDiag) {
+    payload.geminiKeySource = process.env.GEMINI_API_KEY2 ? 'GEMINI_API_KEY2 (primary)' : (process.env.GEMINI_API_KEY ? 'GEMINI_API_KEY (fallback)' : 'none');
+    payload.firestoreDb = CONFIG.firebase.firestoreDatabaseId;
+  }
+  res.json(payload);
 });
 
 // Safe Client Handshake: Provides runtime client config without exposing private server secrets
@@ -216,36 +273,57 @@ app.get('/api/config/client', (req, res) => {
   }
 });
 
-// Client AI Quota Info: Returns current month usage, limit, and quota remaining
+// Client AI Quota Info: Returns current month usage, limit, and quota remaining (Authenticated & Tenant-Scoped)
 app.get('/api/ai/quota', async (req, res) => {
   try {
-    const rawShop = sanitizeTenantStoreCode(req) || req.query?.shopId || req.query?.clientId || req.query?.storeCode || req.headers['x-shop-id'];
-    const shopId = normalizeShopId(rawShop);
+    const auth = guardRoute(req, res, {
+      allowedPermissions: ['manage_menu', 'admin_quota', 'change_settings']
+    });
+    if (!auth) return;
+
+    const shopId = normalizeShopId(auth.storeCode);
     const quota = await getClientQuotaInfo(shopId);
+    const canSeeMaskedKey = auth.isSuperAdmin || hasRolePermission(auth.role, 'change_settings') || hasRolePermission(auth.role, 'admin_quota');
+    if (!canSeeMaskedKey && quota && typeof quota === 'object') {
+      const { keyMasked: _redactedKey, ...safeQuota } = quota;
+      return res.json(safeQuota);
+    }
     res.json(quota);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// Admin Client Quota & Custom Key Update Endpoint (Option B implementation)
-// Allows updating aiMonthlyLimit and dedicated customGeminiKey for any specific client/shop
+// Admin Client Quota & Custom Key Update Endpoint (Owners may set their own BYOK key; only SuperAdmin sets aiMonthlyLimit)
 app.post('/api/admin/client-quota', async (req, res) => {
   try {
-    const rawId = sanitizeTenantStoreCode(req) || String(req.body?.shopId || req.body?.clientId || '').trim();
-    const auth = requireStrictTenantRbac(req, res, {
-      targetStoreCode: rawId || undefined,
-      requiredPermission: 'admin_quota'
+    const requestedId = sanitizeTenantStoreCode(req) || '';
+    const auth = guardRoute(req, res, {
+      targetStoreCode: requestedId || undefined,
+      requiredPermission: 'admin_quota',
+      requireStoreCode: true
     });
     if (!auth) return;
 
     const { aiMonthlyLimit, customGeminiKey } = req.body || {};
-    if (!rawId || !/^[A-Za-z0-9_-]{3,64}$/.test(rawId)) {
+    const isSuper = Boolean(auth.isSuperAdmin || auth.isAdminSecret);
+    const targetId = isSuper
+      ? (requestedId && requestedId !== 'PLATFORM' ? requestedId : (auth.storeCode && auth.storeCode !== 'PLATFORM' ? auth.storeCode : ''))
+      : auth.storeCode;
+
+    if (!targetId || !/^[A-Za-z0-9_-]{3,64}$/.test(targetId) || PLACEHOLDER_STORE_CODES.has(targetId.toLowerCase())) {
       return res.status(400).json({ success: false, error: 'Valid clientId or shopId is required' });
     }
 
+    if (!isSuper && typeof aiMonthlyLimit === 'number' && typeof customGeminiKey !== 'string') {
+      return res.status(403).json({
+        success: false,
+        error: 'Only platform SuperAdmin can modify monthly scan quota limits.'
+      });
+    }
+
     const updates = {};
-    if (typeof aiMonthlyLimit === 'number' && Number.isFinite(aiMonthlyLimit)) {
+    if (isSuper && typeof aiMonthlyLimit === 'number' && Number.isFinite(aiMonthlyLimit)) {
       updates.aiMonthlyLimit = Math.max(0, aiMonthlyLimit);
       updates.monthlyLimit = Math.max(0, aiMonthlyLimit);
       updates.limit = Math.max(0, aiMonthlyLimit);
@@ -255,15 +333,15 @@ app.post('/api/admin/client-quota', async (req, res) => {
       invalidateGeminiKeyCache(updates.customGeminiKey || null);
     }
 
-    const success = await updateClientProfileData(rawId, updates);
+    const success = await updateClientProfileData(targetId, updates);
     if (!success) {
       return res.status(500).json({ success: false, error: 'Failed to update client profile in Firestore' });
     }
 
-    const updatedQuota = await getClientQuotaInfo(rawId);
+    const updatedQuota = await getClientQuotaInfo(targetId);
     res.json({
       success: true,
-      message: `Updated quota settings for client '${rawId}'`,
+      message: `Updated quota settings for client '${targetId}'`,
       quota: updatedQuota
     });
   } catch (err) {
@@ -274,8 +352,7 @@ app.post('/api/admin/client-quota', async (req, res) => {
 // Clear Server-side AI & Runtime Verification Caches
 app.post('/api/admin/clear-cache', (req, res) => {
   try {
-    const auth = requireStrictTenantRbac(req, res, {
-      targetStoreCode: sanitizeTenantStoreCode(req) || undefined,
+    const auth = guardRoute(req, res, {
       requiredPermission: 'admin_quota'
     });
     if (!auth) return;
@@ -288,46 +365,62 @@ app.post('/api/admin/clear-cache', (req, res) => {
 });
 
 // ============================================================================
-// UNIVERSAL THERMAL PRINTER NETWORK TCP PROXY (Port 9100 RAW Stream)
+// UNIVERSAL THERMAL PRINTER NETWORK TCP PROXY (Port 9100-9102 RAW Stream + SSRF Guard)
 // ============================================================================
-app.post('/api/print/network', (req, res) => {
-  const { host, port, data } = req.body || {};
+app.post('/api/print/network', async (req, res) => {
+  const auth = guardRoute(req, res, {
+    allowedPermissions: ['settle_bills', 'take_orders', 'dispatch_kot', 'update_prep_status']
+  });
+  if (!auth) return;
 
-  // 1. Validate Target Host
+  const { host, port, data, rawBase64 } = req.body || {};
+
+  // 1. Validate Target Host & Port against SSRF before opening any socket
   if (!host || typeof host !== 'string' || host.trim().length === 0) {
     return res.status(400).json({ success: false, error: 'Target printer host (IP address or hostname) is required.' });
   }
-  const targetHost = host.trim();
 
-  // 2. Validate Target Port (Standard RAW/JetDirect is 9100)
-  let targetPort = 9100;
+  let requestedPort = 9100;
   if (port !== undefined && port !== null && String(port).trim() !== '') {
-    const parsed = Number(port);
-    if (isNaN(parsed) || !Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
-      return res.status(400).json({ success: false, error: 'Target port must be a valid port number between 1 and 65535.' });
-    }
-    targetPort = parsed;
+    requestedPort = Number(port);
   }
 
-  // 3. Validate and Parse Byte Payload
+  // 2. Validate and Parse Byte Payload (enforce <= 262144 bytes BEFORE socket connect)
+  const MAX_PRINTER_BYTES = 262144;
+  const payloadInput = rawBase64 !== undefined ? rawBase64 : data;
   let byteBuffer;
-  if (Buffer.isBuffer(data)) {
-    byteBuffer = data;
-  } else if (Array.isArray(data)) {
-    byteBuffer = Buffer.from(data);
-  } else if (typeof data === 'string') {
+  if (Buffer.isBuffer(payloadInput)) {
+    byteBuffer = payloadInput;
+  } else if (Array.isArray(payloadInput)) {
+    byteBuffer = Buffer.from(payloadInput);
+  } else if (typeof payloadInput === 'string') {
     try {
-      byteBuffer = Buffer.from(data, 'base64');
+      byteBuffer = Buffer.from(payloadInput, 'base64');
     } catch {
-      byteBuffer = Buffer.from(data, 'utf-8');
+      byteBuffer = Buffer.from(payloadInput, 'utf-8');
     }
   }
 
   if (!byteBuffer || byteBuffer.length === 0) {
     return res.status(400).json({ success: false, error: 'Print data buffer is required and cannot be empty.' });
   }
+  if (byteBuffer.length > MAX_PRINTER_BYTES) {
+    return res.status(413).json({ success: false, error: `Print payload exceeds maximum allowed size (${MAX_PRINTER_BYTES} bytes).` });
+  }
 
-  // 4. Open Non-blocking TCP Socket to Printer
+  const targetCheck = await resolveAndValidateNetworkPrinterTarget(host, requestedPort);
+  if (!targetCheck.valid) {
+    return res.status(targetCheck.status || 400).json({
+      success: false,
+      error: targetCheck.error || 'Target printer host/port failed security validation.'
+    });
+  }
+
+  const targetHost = targetCheck.host;
+  const connectHost = targetCheck.resolvedIp || targetCheck.host;
+  const targetPort = targetCheck.port;
+
+  // 3. Open Non-blocking TCP Socket to validated LAN Printer
   const socket = new net.Socket();
   const SOCKET_TIMEOUT_MS = 5000;
   let responded = false;
@@ -358,7 +451,7 @@ app.post('/api/print/network', (req, res) => {
     });
   });
 
-  socket.connect(targetPort, targetHost, () => {
+  socket.connect(targetPort, connectHost, () => {
     socket.write(byteBuffer, (writeErr) => {
       if (writeErr) {
         return cleanupAndRespond(500, {
@@ -366,7 +459,6 @@ app.post('/api/print/network', (req, res) => {
           error: `Socket write error: ${writeErr.message}`
         });
       }
-      // Gracefully close connection after flushing bytes to trigger printer cut/spool
       socket.end(() => {
         cleanupAndRespond(200, {
           success: true,
@@ -379,12 +471,16 @@ app.post('/api/print/network', (req, res) => {
   });
 });
 
-// Check Gemini AI Operational Status for the active client / shop
+// Check Gemini AI Operational Status for the authenticated shop
 app.get('/api/gemini/status', async (req, res) => {
+  const auth = guardRoute(req, res, {
+    allowedPermissions: ['manage_menu', 'admin_quota', 'change_settings']
+  });
+  if (!auth) return;
+
   const headerKey = req.headers['x-gemini-api-key'] || req.headers['x-api-key'];
-  const customKey = (headerKey || req.query.apiKey || '').trim();
-  const rawShop = sanitizeTenantStoreCode(req) || req.query?.shopId || req.query?.clientId || req.headers['x-shop-id'];
-  const shopId = normalizeShopId(rawShop);
+  const customKey = (headerKey || '').trim();
+  const shopId = normalizeShopId(auth.storeCode);
 
   try {
     let keyCheck = null;
@@ -432,13 +528,14 @@ app.get('/api/gemini/status', async (req, res) => {
   }
 });
 
-// Protected Gemini Menu Extraction: AI key resolution + Monthly quota enforcement + Graceful Fallback
+// Protected Gemini Menu Extraction: AI key resolution + Monthly quota enforcement + Auth & RBAC
 const handleMenuScanRequest = async (req, res) => {
+  const auth = guardRoute(req, res, { requiredPermission: 'manage_menu' });
+  if (!auth) return;
+
   const customHeaderKey = req.headers['x-gemini-api-key'] || req.headers['x-api-key'];
   const customKey = (customHeaderKey || req.body?.apiKey || req.body?.customGeminiKey || '').trim();
-  const rawShop = sanitizeTenantStoreCode(req) || req.body?.shopId || req.query?.shopId || req.body?.clientId || req.query?.clientId || req.headers['x-shop-id'];
-  const shopId = normalizeShopId(rawShop);
-  const shopEmail = (req.headers['x-shop-email'] || req.body?.shopEmail || req.query?.shopEmail || '').trim();
+  const shopId = normalizeShopId(auth.storeCode);
   const { base64Data, mimeType, extractedText } = req.body || {};
   let keyCheck = null;
   let slotReserved = false;
@@ -604,15 +701,19 @@ const handleMenuScanRequest = async (req, res) => {
 app.post(['/api/extract-menu', '/api/menu/ocr', '/api/gemini'], handleMenuScanRequest);
 app.post('/api/ai/scan-menu', handleMenuScanRequest);
 app.post('/api/menu/scan', handleMenuScanRequest);
+app.post('/api/scan-menu', handleMenuScanRequest);
 
 // Protected Google Imagen 3 Food Image Generation Endpoint (Milestone M1)
-// Enforces server-side rate limits (5s cooldown, 20/hr burst), input validation,
+// Enforces server-side auth/RBAC, rate limits (5s cooldown, 20/hr burst), input validation,
 // strict API key security with error scrubbing, and non-crashing safe error envelope.
 app.post('/api/food-images/generate', async (req, res) => {
   try {
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_menu' });
+    if (!auth) return;
+
     const clientIp = req.ip || req.socket?.remoteAddress || '127.0.0.1';
-    const clientId = req.body?.clientId ? String(req.body.clientId).trim() : '';
-    const rateLimitKey = clientId ? `${clientIp}_${clientId}` : clientIp;
+    const clientId = normalizeShopId(auth.storeCode);
+    const rateLimitKey = `${clientIp}_${clientId}`;
 
     // 1. Rate Limiting (5-second cooldown and 20/hr burst limit)
     const rateLimit = checkFoodImageRateLimit(rateLimitKey);
@@ -977,7 +1078,27 @@ app.delete('/api/food-images/:filename', (req, res) => {
 // Protected Gemini Image Generation: AI key is read strictly server-side
 app.post('/api/generate-image', async (req, res) => {
   try {
-    const { prompt, itemName, category, variation, clientId } = req.body;
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_menu' });
+    if (!auth) return;
+
+    const clientIp = req.ip || req.socket?.remoteAddress || '127.0.0.1';
+    const clientId = normalizeShopId(auth.storeCode);
+    const rateLimit = checkFoodImageRateLimit(`genimg_${clientIp}_${clientId}`);
+    if (!rateLimit.allowed) {
+      return res.status(429).json({
+        success: false,
+        error: rateLimit.message,
+        cooldown: rateLimit.cooldown,
+        retryAfter: rateLimit.retryAfter
+      });
+    }
+
+    const validation = validateFoodImageGenRequest(req.body);
+    if (!validation.valid) {
+      return res.status(400).json({ success: false, error: validation.error });
+    }
+
+    const { prompt, itemName, category, variation } = req.body || {};
     let customKey = null;
     if (clientId) {
       const info = await getClientQuotaInfo(clientId).catch(() => null);
@@ -992,14 +1113,18 @@ app.post('/api/generate-image', async (req, res) => {
   } catch (error) {
     console.log('[Image Generator] Using culinary graphic placeholder:', error.message);
     const fallbackUrl = getCuratedFoodPhotoServer(req.body?.itemName || req.body?.prompt, req.body?.category, req.body?.variation || 0);
-    res.json({ success: true, imageUrl: fallbackUrl || null, fallback: true, error: error.message });
+    res.json({ success: true, imageUrl: fallbackUrl || null, fallback: true, error: sanitizeErrorForClient(error.message) });
   }
 });
 
-// Protected Gemini WhatsApp Marketing Campaign Generator
+// Protected Gemini WhatsApp Marketing Campaign Generator (Admin / Owner settings only)
 app.post('/api/generate-campaign', async (req, res) => {
   try {
-    const { theme, discountPercent, minOrder, validTill, storeName, customNotes, clientId } = req.body;
+    const auth = guardRoute(req, res, { requiredPermission: 'change_settings' });
+    if (!auth) return;
+
+    const { theme, discountPercent, minOrder, validTill, storeName, customNotes } = req.body || {};
+    const clientId = normalizeShopId(auth.storeCode);
     let customKey = null;
     if (clientId) {
       const info = await getClientQuotaInfo(clientId).catch(() => null);
@@ -1014,7 +1139,7 @@ app.post('/api/generate-campaign', async (req, res) => {
       discountPercent: discountPercent || 15,
       minOrder: minOrder || 199,
       validTill: validTill || 'this Sunday',
-      storeName: storeName || 'billnaw',
+      storeName: storeName || auth.storeCode || 'billnaw',
       customNotes: customNotes || '',
       apiKey: customKey
     });
@@ -1031,42 +1156,72 @@ app.post('/api/generate-campaign', async (req, res) => {
   }
 });
 
-// Protected Google Sheets Proxy: Sheet Webhook URL is managed on the server
+// Protected Google Sheets Proxy: Sheet Webhook URL validated & scoped by tenant/RBAC
 app.post('/api/sync-sheets', async (req, res) => {
   try {
-    const { webhookUrl, action, clientId, data } = req.body;
+    const auth = guardRoute(req, res, {
+      allowedPermissions: ['view_reports', 'change_settings']
+    });
+    if (!auth) return;
+
+    const { webhookUrl, customWebhookUrl, action, data } = req.body || {};
+    const requestedWebhook = String(customWebhookUrl || webhookUrl || '').trim();
+    if (requestedWebhook) {
+      if (!auth.isSuperAdmin && !hasRolePermission(auth.role, 'change_settings')) {
+        return res.status(403).json({
+          success: false,
+          error: 'Only Admin/Owner (change_settings) can supply a custom Google Sheets webhook URL.'
+        });
+      }
+      const hookCheck = validateGoogleSheetsWebhookUrl(requestedWebhook);
+      if (!hookCheck.valid) {
+        return res.status(400).json({ success: false, error: hookCheck.error });
+      }
+    }
+
     const result = await relayGoogleSheetsAction({
       action,
-      clientId,
+      clientId: auth.storeCode,
       data,
-      customWebhookUrl: webhookUrl
+      customWebhookUrl: requestedWebhook || undefined
     });
     res.json(result);
   } catch (error) {
     console.log('[Sheets Proxy] Sync request note:', error.message);
-    res.json({ success: false, queued: true, error: error.message });
+    const status = error.statusCode || 500;
+    res.status(status).json({ success: false, queued: status >= 500, error: error.message });
   }
 });
 
-// Backend Shop Status & Firestore Diagnostics
-app.get('/api/shop/status', (req, res) => {
+// Backend Shop Status & Firestore Diagnostics (Authenticated & Admin/Owner only)
+app.get(['/api/shop/status', '/api/sync/status'], (req, res) => {
+  const auth = guardRoute(req, res, { requiredPermission: 'change_settings' });
+  if (!auth) return;
   res.json(getShopStatus());
 });
 
-// Shop Backup & Export
+// Shop Backup & Export (Authenticated & Admin/Owner only, tenant bound)
 app.post('/api/shop/export', (req, res) => {
   try {
-    const bundle = createShopExportBundle(req.body);
+    const auth = guardRoute(req, res, { requiredPermission: 'change_settings' });
+    if (!auth) return;
+    const bundle = createShopExportBundle({
+      ...(req.body || {}),
+      clientId: auth.storeCode,
+      storeCode: auth.storeCode
+    });
     res.json({ success: true, bundle });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Shop Import Validation
+// Shop Import Validation (Authenticated & Admin/Owner only)
 app.post('/api/shop/import-validate', (req, res) => {
   try {
-    const summary = validateShopImportBundle(req.body.bundle);
+    const auth = guardRoute(req, res, { requiredPermission: 'change_settings' });
+    if (!auth) return;
+    const summary = validateShopImportBundle(req.body?.bundle);
     res.json({ success: true, summary });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -1077,9 +1232,25 @@ app.post('/api/shop/import-validate', (req, res) => {
 // Authentication & OTP Suite (Milestone 1)
 // ==========================================
 
+function enforceIpRateLimit(req, res, prefix, limit, windowSeconds, message) {
+  const clientIp = req.ip || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'client';
+  const rateCheck = checkRateLimit({
+    key: `${prefix}_${clientIp}`,
+    limit,
+    windowSeconds,
+    message
+  });
+  if (!rateCheck.allowed) {
+    res.status(429).json({ success: false, error: rateCheck.error, retryAfter: rateCheck.retryAfter });
+    return false;
+  }
+  return true;
+}
+
 // 1. Send OTP (Passwordless Login / Signup initiation)
 app.post('/api/auth/send-otp', (req, res) => {
   try {
+    if (!enforceIpRateLimit(req, res, 'otp_send', 30, 300, 'Too many verification code requests. Please wait 5 minutes.')) return;
     const { email, purpose } = req.body || {};
     const result = sendOtp(email, purpose);
     res.status(result.status).json(result.data);
@@ -1091,39 +1262,55 @@ app.post('/api/auth/send-otp', (req, res) => {
 // 2. Verify OTP (Validates code, rate-limits attempts, resolves store tenant, mints tokens)
 app.post('/api/auth/verify-otp', async (req, res) => {
   try {
-    const clientIp = req.ip || req.headers['x-forwarded-for'] || 'client';
-    const rateCheck = checkRateLimit({
-      key: `verify_req_${clientIp}`,
-      limit: 20,
-      windowSeconds: 300,
-      message: 'Too many verification attempts from this connection. Please wait 5 minutes.'
-    });
-    if (!rateCheck.allowed) {
-      return res.status(429).json({ success: false, error: rateCheck.error, retryAfter: rateCheck.retryAfter });
-    }
+    if (!enforceIpRateLimit(req, res, 'verify_req', 20, 300, 'Too many verification attempts from this connection. Please wait 5 minutes.')) return;
     const { email, otp, shopName, otpTicket } = req.body || {};
     const result = verifyOtp(email, otp, shopName, null, otpTicket, true);
     if (result.status === 200 && result.data?.success && result.data?.storeCode) {
+      const normEmail = normalizeEmail(email);
+      let cloudShop = null;
+      let lookupThrew = false;
       try {
-        const cloudShop = await getStoreFromFirestoreREST(result.data.storeCode).catch(() => null);
-        if (cloudShop && cloudShop.success) {
-          result.data.shop = {
-            ...(result.data.shop || {}),
-            storeCode: result.data.storeCode,
-            name: (cloudShop.profile?.name && cloudShop.profile.name !== 'My Cafe' && cloudShop.profile.name !== 'billnaw')
-              ? cloudShop.profile.name
-              : (result.data.shop?.name || result.data.storeCode),
-            profile: cloudShop.profile || result.data.shop?.profile,
-            staff: Array.isArray(cloudShop.staff) && cloudShop.staff.length > 0 ? cloudShop.staff : result.data.shop?.staff,
-            tables: cloudShop.tables && Object.keys(cloudShop.tables).length > 0 ? cloudShop.tables : result.data.shop?.tables,
-            menu: Array.isArray(cloudShop.menu) ? cloudShop.menu : result.data.shop?.menu,
-            menuVersion: Number(cloudShop.menuVersion || 0),
-            categories: Array.isArray(cloudShop.categories) && cloudShop.categories.length > 0 ? cloudShop.categories : result.data.shop?.categories,
-            deletedMenuIds: Array.isArray(cloudShop.deletedMenuIds) ? cloudShop.deletedMenuIds : [],
-            deletedMenuNames: Array.isArray(cloudShop.deletedMenuNames) ? cloudShop.deletedMenuNames : []
-          };
+        cloudShop = await getStoreFromFirestoreREST(result.data.storeCode);
+      } catch (_) {
+        lookupThrew = true;
+      }
+      if (cloudShop && cloudShop.success) {
+        const cloudOwner = normalizeEmail(cloudShop.ownerEmail || cloudShop.profile?.ownerEmail || cloudShop.profile?.email || '');
+        const hasStoreContent = Boolean(
+          cloudOwner ||
+          (cloudShop.profile && Object.keys(cloudShop.profile).length > 0) ||
+          (Array.isArray(cloudShop.staff) && cloudShop.staff.length > 0)
+        );
+        if ((hasStoreContent && !cloudOwner) || (cloudOwner && cloudOwner !== normEmail)) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden: storeCode belongs to another owner.'
+          });
         }
-      } catch (_) {}
+        result.data.shop = {
+          ...(result.data.shop || {}),
+          storeCode: result.data.storeCode,
+          name: (cloudShop.profile?.name && cloudShop.profile.name !== 'My Cafe' && cloudShop.profile.name !== 'billnaw')
+            ? cloudShop.profile.name
+            : (result.data.shop?.name || result.data.storeCode),
+          profile: cloudShop.profile || result.data.shop?.profile,
+          staff: Array.isArray(cloudShop.staff) && cloudShop.staff.length > 0 ? cloudShop.staff : result.data.shop?.staff,
+          tables: cloudShop.tables && Object.keys(cloudShop.tables).length > 0 ? cloudShop.tables : result.data.shop?.tables,
+          menu: Array.isArray(cloudShop.menu) ? cloudShop.menu : result.data.shop?.menu,
+          menuVersion: Number(cloudShop.menuVersion || 0),
+          categories: Array.isArray(cloudShop.categories) && cloudShop.categories.length > 0 ? cloudShop.categories : result.data.shop?.categories,
+          deletedMenuIds: Array.isArray(cloudShop.deletedMenuIds) ? cloudShop.deletedMenuIds : [],
+          deletedMenuNames: Array.isArray(cloudShop.deletedMenuNames) ? cloudShop.deletedMenuNames : []
+        };
+      } else {
+        const isAllowedTestMiss = process.env.NODE_ENV === 'test' && (lookupThrew || !cloudShop || !cloudShop.status || String(cloudShop.error || '').includes('Firebase configuration missing'));
+        if (!(cloudShop && cloudShop.status === 404) && !isAllowedTestMiss) {
+          return res.status(503).json({
+            success: false,
+            error: 'Unable to verify store ownership right now. Please try again.'
+          });
+        }
+      }
     }
     res.status(result.status).json(result.data);
   } catch (err) {
@@ -1134,6 +1321,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 // 2B. Admin Forgot PIN: Send OTP to store owner email
 app.post('/api/auth/admin-forgot-pin/send-otp', (req, res) => {
   try {
+    if (!enforceIpRateLimit(req, res, 'pin_otp_send', 20, 300, 'Too many PIN reset requests. Please wait 5 minutes.')) return;
     const { email, storeCode } = req.body || {};
     const result = requestAdminPinResetOtp(email, storeCode);
     res.status(result.status).json(result.data);
@@ -1145,16 +1333,7 @@ app.post('/api/auth/admin-forgot-pin/send-otp', (req, res) => {
 // 2C. Admin / Selective Staff Forgot PIN: Verify OTP & Reset PIN with Selective Role
 app.post('/api/auth/admin-forgot-pin/reset', async (req, res) => {
   try {
-    const clientIp = req.ip || req.headers['x-forwarded-for'] || 'client';
-    const rateCheck = checkRateLimit({
-      key: `pin_reset_req_${clientIp}`,
-      limit: 15,
-      windowSeconds: 300,
-      message: 'Too many PIN reset attempts. Please wait 5 minutes.'
-    });
-    if (!rateCheck.allowed) {
-      return res.status(429).json({ success: false, error: rateCheck.error, retryAfter: rateCheck.retryAfter });
-    }
+    if (!enforceIpRateLimit(req, res, 'pin_reset_req', 15, 300, 'Too many PIN reset attempts. Please wait 5 minutes.')) return;
     const { email, otp, newPin, storeCode, staffId, staffName, role, otpTicket } = req.body || {};
     const normEmail = normalizeEmail(email);
     const cleanCode = storeCode ? String(storeCode).trim() : '';
@@ -1162,10 +1341,23 @@ app.post('/api/auth/admin-forgot-pin/reset', async (req, res) => {
       const cloudShop = await getStoreFromFirestoreREST(cleanCode).catch(() => null);
       if (cloudShop && cloudShop.success) {
         const cloudOwner = normalizeEmail(cloudShop.ownerEmail || cloudShop.profile?.ownerEmail || cloudShop.profile?.email || '');
-        if (cloudOwner && cloudOwner !== normEmail) {
+        const hasStoreContent = Boolean(
+          cloudOwner ||
+          (cloudShop.profile && Object.keys(cloudShop.profile).length > 0) ||
+          (Array.isArray(cloudShop.staff) && cloudShop.staff.length > 0)
+        );
+        if ((hasStoreContent && !cloudOwner) || (cloudOwner && cloudOwner !== normEmail)) {
           return res.status(403).json({
             success: false,
             error: 'Forbidden: email does not match store owner.'
+          });
+        }
+      } else {
+        const isAllowedTestMiss = process.env.NODE_ENV === 'test' && (!cloudShop || !cloudShop.status || String(cloudShop.error || '').includes('Firebase configuration missing'));
+        if (!(cloudShop && cloudShop.status === 404) && !isAllowedTestMiss) {
+          return res.status(503).json({
+            success: false,
+            error: 'Unable to verify store ownership right now. Please try again.'
           });
         }
       }
@@ -1190,6 +1382,7 @@ app.post('/api/auth/admin-forgot-pin/reset', async (req, res) => {
 // 2C-2. Account Forgot Password: Send OTP & Reset Password via Email Verification
 app.post('/api/auth/forgot-password/send-otp', (req, res) => {
   try {
+    if (!enforceIpRateLimit(req, res, 'pw_otp_send', 20, 300, 'Too many password reset requests. Please wait 5 minutes.')) return;
     const { email } = req.body || {};
     const result = requestPasswordResetOtp(email);
     res.status(result.status).json(result.data);
@@ -1200,16 +1393,7 @@ app.post('/api/auth/forgot-password/send-otp', (req, res) => {
 
 app.post('/api/auth/forgot-password/reset', (req, res) => {
   try {
-    const clientIp = req.ip || req.headers['x-forwarded-for'] || 'client';
-    const rateCheck = checkRateLimit({
-      key: `pw_reset_req_${clientIp}`,
-      limit: 15,
-      windowSeconds: 300,
-      message: 'Too many password reset attempts. Please wait 5 minutes.'
-    });
-    if (!rateCheck.allowed) {
-      return res.status(429).json({ success: false, error: rateCheck.error, retryAfter: rateCheck.retryAfter });
-    }
+    if (!enforceIpRateLimit(req, res, 'pw_reset_req', 15, 300, 'Too many password reset attempts. Please wait 5 minutes.')) return;
     const { email, otp, newPassword, otpTicket } = req.body || {};
     const result = resetPasswordWithOtp(email, otp, newPassword, otpTicket);
     res.status(result.status).json(result.data);
@@ -1221,6 +1405,7 @@ app.post('/api/auth/forgot-password/reset', (req, res) => {
 // 2D. Hardware Device-Locking & Registration Ceiling Check (Max 2 accounts per physical device)
 app.post(['/api/auth/validate-device', '/api/auth/validate-device-and-login'], async (req, res) => {
   try {
+    if (!enforceIpRateLimit(req, res, 'validate_device', 30, 300, 'Too many device validation requests. Please wait 5 minutes.')) return;
     const { email, deviceId } = req.body || {};
     const db = getDbClient();
     const result = await executeValidateDeviceAndLogin({
@@ -1333,8 +1518,36 @@ app.post('/api/devices/resume', async (req, res) => {
 });
 
 // 3. User Signup (Email + Password account registration)
-app.post(['/api/auth/signup', '/api/auth/register'], (req, res) => {
+app.post(['/api/auth/signup', '/api/auth/register'], async (req, res) => {
   try {
+    if (!enforceIpRateLimit(req, res, 'signup_req', 20, 600, 'Too many signup attempts from this connection. Please wait 10 minutes.')) return;
+    const normEmail = normalizeEmail(req.body?.email || '');
+    const provisionalStoreCode = generateStoreCode(req.body?.shopName, normEmail);
+    if (normEmail && provisionalStoreCode) {
+      let existingTargetShop = null;
+      let lookupThrew = false;
+      try {
+        existingTargetShop = await getStoreFromFirestoreREST(provisionalStoreCode);
+      } catch (_) {
+        lookupThrew = true;
+      }
+      if (existingTargetShop && existingTargetShop.success) {
+        const targetOwner = normalizeEmail(existingTargetShop.ownerEmail || existingTargetShop.profile?.ownerEmail || existingTargetShop.profile?.email || '');
+        const hasContent = Boolean(
+          targetOwner ||
+          (existingTargetShop.profile && Object.keys(existingTargetShop.profile).length > 0) ||
+          (Array.isArray(existingTargetShop.staff) && existingTargetShop.staff.length > 0)
+        );
+        if ((hasContent && !targetOwner) || (targetOwner && targetOwner !== normEmail)) {
+          return res.status(403).json({ success: false, error: 'Forbidden: target store belongs to another owner.' });
+        }
+      } else {
+        const isAllowedTestMiss = process.env.NODE_ENV === 'test' && (lookupThrew || !existingTargetShop || !existingTargetShop.status || String(existingTargetShop.error || '').includes('Firebase configuration missing'));
+        if (!(existingTargetShop && existingTargetShop.status === 404) && !isAllowedTestMiss) {
+          return res.status(503).json({ success: false, error: 'Unable to verify store availability right now. Please try again.' });
+        }
+      }
+    }
     const result = registerUser(req.body || {});
     res.status(result.status).json(result.data);
   } catch (err) {
@@ -1345,6 +1558,7 @@ app.post(['/api/auth/signup', '/api/auth/register'], (req, res) => {
 // 4. User Login (Email + Password authentication fallback)
 app.post(['/api/auth/login', '/api/auth/login-password'], async (req, res) => {
   try {
+    if (!enforceIpRateLimit(req, res, 'login_req', 25, 300, 'Too many login attempts. Please wait 5 minutes.')) return;
     const result = loginWithPassword(req.body || {});
     if (result.status === 200 && result.data?.success && result.data?.storeCode) {
       try {
@@ -1466,10 +1680,29 @@ app.post('/api/auth/staff-token', async (req, res) => {
 
 app.post('/api/auth/logout', (req, res) => {
   try {
-    const authHeader = req.headers.authorization;
-    const token = authHeader || req.headers['x-session-token'] || req.body?.token;
-    const email = req.body?.email;
-    const result = logoutSession(token, email);
+    const auth = guardRoute(req, res, {
+      requireStoreCode: false,
+      requiredPermission: null
+    });
+    if (!auth) return;
+
+    const token = req.body?.token || req.headers.authorization || req.headers['x-auth-token'] || req.headers['x-session-token'];
+    const requestedEmail = req.body?.email ? normalizeEmail(req.body.email) : '';
+    const callerEmail = auth.user?.email ? normalizeEmail(auth.user.email) : '';
+    const canManageStaff = auth.isSuperAdmin || hasRolePermission(auth.role, 'manage_staff');
+
+    if (requestedEmail && requestedEmail !== callerEmail && !canManageStaff) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: cannot log out another user without manage_staff permission.'
+      });
+    }
+
+    const result = logoutSession(token, requestedEmail || callerEmail, {
+      callerStoreCode: auth.isSuperAdmin ? null : (auth.storeCode || '__MISSING_STORE__'),
+      callerEmail,
+      isSuperAdmin: auth.isSuperAdmin
+    });
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message || 'Logout failed' });
@@ -1593,34 +1826,31 @@ app.post('/api/store/reset-data', (req, res) => {
 });
 
 // Strict Multi-Tenant Store Code Validator & Injection Gate
+const PLACEHOLDER_STORE_CODES = new Set(['admin_pos', 'default', 'undefined', 'null', 'none']);
+
 function sanitizeTenantStoreCode(req) {
-  const raw = req.body?.storeCode ||
-              req.body?.shopId ||
-              req.body?.clientId ||
-              req.query?.storeCode ||
-              req.query?.shopId ||
-              req.query?.clientId ||
-              req.headers['x-shop-id'] ||
-              req.headers['x-store-code'] ||
-              req.headers['x-client-id'];
-  if (!raw || typeof raw !== 'string') return null;
-  const clean = raw.trim();
-  if (!/^[A-Za-z0-9_-]{3,64}$/.test(clean)) return null;
-  return clean;
+  const candidates = [
+    req.body?.storeCode,
+    req.body?.shopId,
+    req.body?.clientId,
+    req.query?.storeCode,
+    req.query?.shopId,
+    req.query?.clientId,
+    req.headers['x-shop-id'],
+    req.headers['x-store-code'],
+    req.headers['x-client-id']
+  ];
+  for (const raw of candidates) {
+    if (!raw || typeof raw !== 'string') continue;
+    const clean = raw.trim();
+    if (!clean || PLACEHOLDER_STORE_CODES.has(clean.toLowerCase())) continue;
+    if (/^[A-Za-z0-9_-]{3,64}$/.test(clean)) return clean;
+  }
+  return null;
 }
 
-function verifyAdminSecret(req) {
-  const expected = process.env.ADMIN_SECRET || '';
-  if (!expected) return false;
-  const provided = String(req.headers['x-admin-secret'] || '').trim();
-  if (!provided) return false;
-  const a = Buffer.from(provided, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
-
-// Authoritative Tenant Auth Gate Middleware / Helper (strict fail-closed by default)
-const ALLOW_GRACEFUL_SYNC_MIGRATION = () => process.env.ALLOW_GRACEFUL_AUTH_MIGRATION === 'true';
+// Authoritative Tenant Auth Gate Middleware / Helper (strict fail-closed)
+const ALLOW_GRACEFUL_SYNC_MIGRATION = () => false;
 
 function checkTenantAuth(req, res, targetStoreCode, allowGracefulMigration = false, options = {}) {
   const { allowBodyToken = true, allowQueryToken = true } = options;
@@ -1638,7 +1868,7 @@ function checkTenantAuth(req, res, targetStoreCode, allowGracefulMigration = fal
     token = String(req.body.token).trim();
   }
 
-  const auth = verifyTenantAuthorization({ token, targetStoreCode, allowGracefulMigration });
+  const auth = verifyTenantAuthorization({ token, targetStoreCode, allowGracefulMigration: false });
   if (auth.refreshedToken) {
     res.setHeader('x-refreshed-token', auth.refreshedToken);
   }
@@ -1655,28 +1885,8 @@ function sendRbacDenied(res, rbac) {
   });
 }
 
-function requireStrictTenantRbac(req, res, { targetStoreCode, requiredPermission, allowBodyToken = true, allowQueryToken = true } = {}) {
-  if (verifyAdminSecret(req)) {
-    return {
-      authorized: true,
-      isAdminSecret: true,
-      user: { role: 'SuperAdmin', storeCode: targetStoreCode || '*' },
-      storeCode: targetStoreCode || ''
-    };
-  }
-  const auth = checkTenantAuth(req, res, targetStoreCode || '', false, { allowBodyToken, allowQueryToken });
-  if (!auth.authorized) {
-    res.status(auth.status || 401).json({ success: false, error: auth.error });
-    return null;
-  }
-  if (requiredPermission) {
-    const rbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission });
-    if (!rbac.allowed) {
-      sendRbacDenied(res, rbac);
-      return null;
-    }
-  }
-  return auth;
+function requireStrictTenantRbac(req, res, options = {}) {
+  return guardRoute(req, res, options);
 }
 
 // 6B2. High-Reliability Store Data & Staff Dual-Sync API (Multi-Tenant Isolated)
@@ -1687,10 +1897,8 @@ app.get('/api/sync/store-data', async (req, res) => {
     if (!storeCode) {
       return res.status(400).json({ success: false, error: 'A valid storeCode is required. Tenant separation enforced.' });
     }
-    const auth = checkTenantAuth(req, res, storeCode, ALLOW_GRACEFUL_SYNC_MIGRATION());
-    if (!auth.authorized) {
-      return res.status(auth.status || 401).json({ success: false, error: auth.error });
-    }
+    const auth = guardRoute(req, res, { targetStoreCode: storeCode, requiredPermission: null });
+    if (!auth) return;
     const since = typeof req.query?.since === 'string' ? req.query.since.trim() : null;
     let forceRefresh = req.query?.force === '1' || req.query?.force === 'true';
     if (forceRefresh) {
@@ -1711,10 +1919,11 @@ app.get('/api/sync/invoices', async (req, res) => {
     if (!code) {
       return res.status(400).json({ success: false, error: 'A valid storeCode is required. Tenant separation enforced.' });
     }
-    const auth = checkTenantAuth(req, res, code, ALLOW_GRACEFUL_SYNC_MIGRATION());
-    if (!auth.authorized) {
-      return res.status(auth.status || 401).json({ success: false, error: auth.error });
-    }
+    const auth = guardRoute(req, res, {
+      targetStoreCode: code,
+      allowedPermissions: ['view_reports', 'settle_bills']
+    });
+    if (!auth) return;
     const pageSize = parseInt(req.query.pageSize, 10) || 50;
     const pageToken = req.query.pageToken || null;
     const result = await getInvoicesFromFirestoreREST(code, { pageSize, pageToken });
@@ -1730,10 +1939,11 @@ app.get('/api/sync/reports', async (req, res) => {
     if (!code) {
       return res.status(400).json({ success: false, error: 'A valid storeCode is required. Tenant separation enforced.' });
     }
-    const auth = checkTenantAuth(req, res, code, ALLOW_GRACEFUL_SYNC_MIGRATION());
-    if (!auth.authorized) {
-      return res.status(auth.status || 401).json({ success: false, error: auth.error });
-    }
+    const auth = guardRoute(req, res, {
+      targetStoreCode: code,
+      requiredPermission: 'view_reports'
+    });
+    if (!auth) return;
     const date = req.query.date || null;
     const pageSize = parseInt(req.query.pageSize, 10) || 30;
     const pageToken = req.query.pageToken || null;
@@ -1886,21 +2096,19 @@ app.post('/api/sync/staff/delete', async (req, res) => {
 
 // 6C. Subscription & Plan Features API (Milestone 1)
 
-// GET /api/subscription/status?email=...&shopId=...
+// GET /api/subscription/status?email=...&shopId=... (Authenticated & Tenant-Scoped)
 app.get('/api/subscription/status', async (req, res) => {
   try {
+    const auth = guardRoute(req, res, { requiredPermission: null });
+    if (!auth) return;
+
     const rawEmail = req.query.email || req.query.shopEmail;
     const rawShopId = req.query.shopId || req.query.storeCode;
 
     const email = rawEmail ? normalizeEmail(rawEmail) : '';
-    const shopId = rawShopId ? String(rawShopId).trim() : '';
-
-    if (!email && !shopId) {
-      return res.status(400).json({
-        success: false,
-        error: 'Either shopId or a valid email query parameter is required.'
-      });
-    }
+    const rawTrimmedShop = rawShopId ? String(rawShopId).trim() : '';
+    const isAdminPosPlaceholder = rawTrimmedShop.toLowerCase() === 'admin_pos';
+    const shopId = (!rawTrimmedShop || isAdminPosPlaceholder) ? auth.storeCode : rawTrimmedShop;
 
     if (email && !isValidEmail(email)) {
       return res.status(400).json({
@@ -1915,6 +2123,19 @@ app.get('/api/subscription/status', async (req, res) => {
         success: false,
         error: 'Shop not found for the provided identifier.'
       });
+    }
+
+    if (!auth.isSuperAdmin) {
+      const subStore = String(subscription.shopId || '').trim().toUpperCase();
+      const callerStore = String(auth.storeCode || '').trim().toUpperCase();
+      const subEmail = normalizeEmail(subscription.shopEmail || '');
+      const callerEmail = normalizeEmail(auth.user?.email || '');
+      if ((subStore && subStore !== callerStore) || (!subStore && email && subEmail !== callerEmail)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Cross-tenant subscription access forbidden.'
+        });
+      }
     }
 
     return res.status(200).json({
@@ -1932,10 +2153,11 @@ app.post('/api/subscription/manage', async (req, res) => {
     const { shopEmail, email: bodyEmail, shopId, storeCode: bodyStoreCode, action, reason, updatedBy } = req.body || {};
 
     const email = (shopEmail || bodyEmail || req.headers['x-shop-email']) ? normalizeEmail(shopEmail || bodyEmail || req.headers['x-shop-email']) : '';
-    const cleanShopId = (shopId || bodyStoreCode || req.headers['x-shop-id']) ? String(shopId || bodyStoreCode || req.headers['x-shop-id']).trim() : '';
+    const rawShopId = (shopId || bodyStoreCode || req.headers['x-shop-id']) ? String(shopId || bodyStoreCode || req.headers['x-shop-id']).trim() : '';
+    const cleanShopId = rawShopId && !PLACEHOLDER_STORE_CODES.has(rawShopId.toLowerCase()) ? rawShopId : '';
 
     // Enforce strict authentication and RBAC unconditionally (allowGracefulMigration = false)
-    const auth = requireStrictTenantRbac(req, res, {
+    const auth = guardRoute(req, res, {
       targetStoreCode: cleanShopId || undefined,
       requiredPermission: 'manage_subscription'
     });
@@ -1955,7 +2177,10 @@ app.post('/api/subscription/manage', async (req, res) => {
       });
     }
 
-    const currentSub = await getShopSubscription(cleanShopId, email);
+    const isSuper = Boolean(auth.isAdminSecret || auth.isSuperAdmin);
+    const lookupStoreId = isSuper ? cleanShopId : auth.storeCode;
+    const lookupEmail = (!lookupStoreId || isSuper) ? email : '';
+    const currentSub = await getShopSubscription(lookupStoreId, lookupEmail);
     if (!currentSub) {
       return res.status(404).json({
         success: false,
@@ -1963,8 +2188,7 @@ app.post('/api/subscription/manage', async (req, res) => {
       });
     }
 
-    const callerRole = normalizeBackendRole(auth.user?.role || 'Cashier');
-    if (!auth.isAdminSecret && callerRole !== 'SuperAdmin') {
+    if (!isSuper) {
       const authStore = String(auth.storeCode || '').trim().toUpperCase();
       const subStore = String(currentSub.shopId || '').trim().toUpperCase();
       if (!authStore || (subStore && authStore !== subStore)) {
@@ -1977,6 +2201,18 @@ app.post('/api/subscription/manage', async (req, res) => {
         return res.status(403).json({
           success: false,
           error: 'Cross-tenant access forbidden: email does not match authenticated account.'
+        });
+      }
+      if (cleanShopId && email && currentSub.shopEmail && normalizeEmail(currentSub.shopEmail) !== email) {
+        return res.status(403).json({
+          success: false,
+          error: 'Cross-tenant access forbidden: email does not match target store subscription.'
+        });
+      }
+      if (String(currentSub.status || '').toUpperCase() === 'REVOKED') {
+        return res.status(403).json({
+          success: false,
+          error: 'Only platform SuperAdmin can reinstate a revoked subscription.'
         });
       }
     }
@@ -2037,13 +2273,16 @@ app.get('/api/subscription/features', (req, res) => {
 });
 
 // ==========================================
-// 7. Restaurant Inventory & Indian Culinary Architecture API
+// ==========================================
+// 7. Restaurant Inventory & Indian Culinary Architecture API (Authenticated, Multi-Tenant & RBAC)
 // ==========================================
 
 // Raw materials
 app.get('/api/inventory/raw-materials', (req, res) => {
   try {
-    res.json({ success: true, materials: getRawMaterials() });
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    res.json({ success: true, materials: getRawMaterials(auth.storeCode) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -2051,7 +2290,9 @@ app.get('/api/inventory/raw-materials', (req, res) => {
 
 app.post('/api/inventory/raw-materials', (req, res) => {
   try {
-    const result = addRawMaterial(req.body);
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    const result = addRawMaterial(req.body, auth.storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2060,8 +2301,10 @@ app.post('/api/inventory/raw-materials', (req, res) => {
 
 app.post('/api/inventory/raw-materials/stock', (req, res) => {
   try {
-    const { materialId, adjustment, isAbsolute } = req.body || {};
-    const result = updateRawMaterialStock(materialId, adjustment, isAbsolute);
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    const { materialId, id, adjustment, stock, isAbsolute } = req.body || {};
+    const result = updateRawMaterialStock(materialId || id, adjustment ?? stock, isAbsolute, auth.storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2070,8 +2313,10 @@ app.post('/api/inventory/raw-materials/stock', (req, res) => {
 
 app.post('/api/inventory/raw-materials/price', (req, res) => {
   try {
-    const { materialId, price } = req.body || {};
-    const result = updateRawMaterialPrice(materialId, price);
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    const { materialId, id, price, newPrice } = req.body || {};
+    const result = updateRawMaterialPrice(materialId || id, newPrice ?? price, auth.storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2081,7 +2326,9 @@ app.post('/api/inventory/raw-materials/price', (req, res) => {
 // Sub-recipes (Nested batching & morning commissary)
 app.get('/api/inventory/sub-recipes', (req, res) => {
   try {
-    res.json({ success: true, sub_recipes: getSubRecipes() });
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    res.json({ success: true, sub_recipes: getSubRecipes(auth.storeCode) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -2089,27 +2336,33 @@ app.get('/api/inventory/sub-recipes', (req, res) => {
 
 app.post('/api/inventory/batch-produce', (req, res) => {
   try {
-    const { subRecipeId, quantity } = req.body || {};
-    const result = produceMorningBatch(subRecipeId, quantity);
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    const { subRecipeId, id, quantity, produceQuantity } = req.body || {};
+    const result = produceMorningBatch(subRecipeId || id, produceQuantity ?? quantity, auth.storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Dish recipes mapping
+// Dish recipes mapping (Allowed for manage_inventory or manage_menu including elevated Cashier)
 app.get('/api/inventory/recipes', (req, res) => {
   try {
-    res.json({ success: true, recipes: getDishRecipes() });
+    const auth = guardRoute(req, res, { allowedPermissions: ['manage_inventory', 'manage_menu'] });
+    if (!auth) return;
+    res.json({ success: true, recipes: getDishRecipes(auth.storeCode) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
 // Configure / Save dish recipe
-app.post('/api/inventory/recipes', (req, res) => {
+app.post(['/api/inventory/recipes', '/api/inventory/save-recipe'], (req, res) => {
   try {
-    const result = saveDishRecipe(req.body);
+    const auth = guardRoute(req, res, { allowedPermissions: ['manage_inventory', 'manage_menu'] });
+    if (!auth) return;
+    const result = saveDishRecipe(req.body, auth.storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2119,6 +2372,8 @@ app.post('/api/inventory/recipes', (req, res) => {
 // Approx Auto-Fill suggestion
 app.get('/api/inventory/auto-fill', (req, res) => {
   try {
+    const auth = guardRoute(req, res, { allowedPermissions: ['manage_inventory', 'manage_menu'] });
+    if (!auth) return;
     const suggestion = getApproxAutoFill(req.query.dish_name || req.query.name, req.query.category);
     res.json({ success: true, auto_fill: suggestion });
   } catch (err) {
@@ -2129,7 +2384,13 @@ app.get('/api/inventory/auto-fill', (req, res) => {
 // Update item alert threshold
 app.post('/api/inventory/alert-threshold', (req, res) => {
   try {
-    const result = updateAlertThreshold(req.body?.material_id || req.body?.id, req.body?.min_threshold);
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    const result = updateAlertThreshold(
+      req.body?.material_id || req.body?.materialId || req.body?.id,
+      req.body?.min_threshold ?? req.body?.minThreshold ?? req.body?.threshold,
+      auth.storeCode
+    );
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2139,7 +2400,9 @@ app.post('/api/inventory/alert-threshold', (req, res) => {
 // Record shopping expense & restock stock
 app.post('/api/inventory/restock', (req, res) => {
   try {
-    const result = recordRestockExpense(req.body);
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    const result = recordRestockExpense(req.body, auth.storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2149,16 +2412,20 @@ app.post('/api/inventory/restock', (req, res) => {
 // Restock / Mandi purchase expense history
 app.get('/api/inventory/restock-history', (req, res) => {
   try {
-    res.json({ success: true, expenses: getRestockExpenses() });
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    res.json({ success: true, expenses: getRestockExpenses(auth.storeCode) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Live order deduction (nested sub-recipes + exact liquid peg ml + draft beer froth buffer %)
+// Live order deduction (Cashier settle_bills OR manage_inventory, per-tenant idempotent)
 app.post('/api/inventory/pos-deduct', (req, res) => {
   try {
-    const result = deductOrderInventory(req.body?.order || req.body);
+    const auth = guardRoute(req, res, { allowedPermissions: ['settle_bills', 'manage_inventory'] });
+    if (!auth) return;
+    const result = deductOrderInventory(req.body?.order || req.body, auth.storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2168,7 +2435,9 @@ app.post('/api/inventory/pos-deduct', (req, res) => {
 // Live food costing & real-time gross margin calculation
 app.get('/api/inventory/costing', (req, res) => {
   try {
-    const costing = calculateDishCosting();
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    const costing = calculateDishCosting(auth.storeCode);
     res.json({ success: true, costing });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2178,7 +2447,9 @@ app.get('/api/inventory/costing', (req, res) => {
 // Central kitchen inter-outlet transfers
 app.get('/api/inventory/transfers', (req, res) => {
   try {
-    res.json({ success: true, transfers: getTransfers() });
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    res.json({ success: true, transfers: getTransfers(auth.storeCode) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -2186,7 +2457,9 @@ app.get('/api/inventory/transfers', (req, res) => {
 
 app.post('/api/inventory/transfers', (req, res) => {
   try {
-    const result = createTransfer(req.body || {});
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    const result = createTransfer(req.body || {}, auth.storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2195,7 +2468,9 @@ app.post('/api/inventory/transfers', (req, res) => {
 
 app.post('/api/inventory/transfers/:id/receive', (req, res) => {
   try {
-    const result = receiveTransfer(req.params.id);
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    const result = receiveTransfer(req.params.id, auth.storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2205,7 +2480,9 @@ app.post('/api/inventory/transfers/:id/receive', (req, res) => {
 // Purchase Order (PO) management
 app.get('/api/inventory/purchase-orders', (req, res) => {
   try {
-    res.json({ success: true, purchase_orders: getPurchaseOrders() });
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    res.json({ success: true, purchase_orders: getPurchaseOrders(auth.storeCode) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -2213,7 +2490,9 @@ app.get('/api/inventory/purchase-orders', (req, res) => {
 
 app.post('/api/inventory/purchase-orders', (req, res) => {
   try {
-    const result = createPurchaseOrder(req.body || {});
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    const result = createPurchaseOrder(req.body || {}, auth.storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2222,7 +2501,9 @@ app.post('/api/inventory/purchase-orders', (req, res) => {
 
 app.post(['/api/inventory/purchase-orders/:id/status', '/api/inventory/purchase-orders/:id'], (req, res) => {
   try {
-    const result = updatePurchaseOrderStatus(req.params.id, req.body?.status);
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    const result = updatePurchaseOrderStatus(req.params.id, req.body?.status, auth.storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2232,7 +2513,9 @@ app.post(['/api/inventory/purchase-orders/:id/status', '/api/inventory/purchase-
 // Predictive inventory forecasting & wastage
 app.get('/api/inventory/forecast', (req, res) => {
   try {
-    res.json({ success: true, forecast: getPredictiveForecast() });
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    res.json({ success: true, forecast: getPredictiveForecast(auth.storeCode) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -2240,7 +2523,9 @@ app.get('/api/inventory/forecast', (req, res) => {
 
 app.get('/api/inventory/wastage', (req, res) => {
   try {
-    res.json({ success: true, ...getWastageHistory() });
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    res.json({ success: true, ...getWastageHistory(auth.storeCode) });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -2248,7 +2533,9 @@ app.get('/api/inventory/wastage', (req, res) => {
 
 app.post('/api/inventory/wastage', (req, res) => {
   try {
-    const result = logWastage(req.body || {});
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    const result = logWastage(req.body || {}, auth.storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2258,7 +2545,10 @@ app.post('/api/inventory/wastage', (req, res) => {
 // Speed & Efficiency (<15 min stock audit)
 app.post('/api/inventory/audit', (req, res) => {
   try {
-    const result = performStockAudit(req.body?.entries || []);
+    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!auth) return;
+    const entries = Array.isArray(req.body?.entries) ? req.body.entries : (Array.isArray(req.body) ? req.body : []);
+    const result = performStockAudit(entries, auth.storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -2302,6 +2592,7 @@ app.post('/api/admin/maintenance/purge', async (req, res) => {
 });
 
 // Statement generation cache / metadata map (Requirement R3)
+const MAX_REPORT_TOKENS = 500;
 const reportTokens = new Map();
 
 function pruneExpiredReportTokens() {
@@ -2312,6 +2603,15 @@ function pruneExpiredReportTokens() {
       if (info?.filePath && fs.existsSync(info.filePath)) {
         try { fs.unlinkSync(info.filePath); } catch (_) {}
       }
+    }
+  }
+  while (reportTokens.size >= MAX_REPORT_TOKENS) {
+    const oldestKey = reportTokens.keys().next().value;
+    if (!oldestKey) break;
+    const oldInfo = reportTokens.get(oldestKey);
+    reportTokens.delete(oldestKey);
+    if (oldInfo?.filePath && fs.existsSync(oldInfo.filePath)) {
+      try { fs.unlinkSync(oldInfo.filePath); } catch (_) {}
     }
   }
 }
@@ -2325,16 +2625,19 @@ function escapeCsvCell(val) {
 // Offloaded Analytical Reports Generation Endpoint (Requirement R3)
 app.post('/api/reports/generate-statement', async (req, res) => {
   try {
-    const code = sanitizeTenantStoreCode(req);
-    if (!code) {
-      return res.status(400).json({ success: false, error: 'A valid storeCode is required.' });
-    }
-
-    const auth = requireStrictTenantRbac(req, res, {
-      targetStoreCode: code,
+    const requestedCode = sanitizeTenantStoreCode(req) || undefined;
+    const auth = guardRoute(req, res, {
+      targetStoreCode: requestedCode,
       requiredPermission: 'view_reports'
     });
     if (!auth) return;
+
+    const code = (auth.isSuperAdmin || auth.isAdminSecret)
+      ? (requestedCode || (auth.storeCode && auth.storeCode !== 'PLATFORM' ? auth.storeCode : ''))
+      : auth.storeCode;
+    if (!code) {
+      return res.status(400).json({ success: false, error: 'A valid storeCode is required.' });
+    }
 
     pruneExpiredReportTokens();
 

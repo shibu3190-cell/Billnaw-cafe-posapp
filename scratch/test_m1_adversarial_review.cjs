@@ -230,6 +230,9 @@ async function runAdversarialSuite() {
   await itAsync('ADV-NET-01: Rejects missing host, invalid port, and empty/non-byte payloads with HTTP 400', async () => {
     process.env.NODE_ENV = 'test';
     const { app } = await import('../server.js');
+    const { createSignedAuthToken } = await import('../server/auth-service.js');
+    const tok = createSignedAuthToken({ storeCode: 'SHOP_ADV_REV', email: 'rev@billnawcafe.com', role: 'Cashier' });
+    const revHeaders = { 'Content-Type': 'application/json', authorization: `Bearer ${tok}` };
     const expressServer = app.listen(0);
     const port = expressServer.address().port;
     const url = `http://127.0.0.1:${port}/api/print/network`;
@@ -238,7 +241,7 @@ async function runAdversarialSuite() {
       // Missing host
       const r1 = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: revHeaders,
         body: JSON.stringify({ port: 9100, data: [1, 2] })
       });
       assert.strictEqual(r1.status, 400);
@@ -246,7 +249,7 @@ async function runAdversarialSuite() {
       // Port out of bounds (99999)
       const r2 = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: revHeaders,
         body: JSON.stringify({ host: '127.0.0.1', port: 99999, data: [1, 2] })
       });
       assert.strictEqual(r2.status, 400);
@@ -254,7 +257,7 @@ async function runAdversarialSuite() {
       // Empty payload array
       const r3 = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: revHeaders,
         body: JSON.stringify({ host: '127.0.0.1', port: 9100, data: [] })
       });
       assert.strictEqual(r3.status, 400);
@@ -262,7 +265,7 @@ async function runAdversarialSuite() {
       // Null payload
       const r4 = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: revHeaders,
         body: JSON.stringify({ host: '127.0.0.1', port: 9100, data: null })
       });
       assert.strictEqual(r4.status, 400);
@@ -270,7 +273,7 @@ async function runAdversarialSuite() {
       // Non-existent target IP connection error -> returns HTTP 500 without crashing server
       const r5 = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: revHeaders,
         body: JSON.stringify({ host: '127.0.0.1', port: 65432, data: [27, 64] })
       });
       assert.strictEqual(r5.status, 500);

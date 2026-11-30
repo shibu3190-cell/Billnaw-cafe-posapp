@@ -4,13 +4,21 @@ const assert = require('assert');
 async function runAiTests() {
   console.log('Testing Netlify serverless AI endpoints suite...');
   const { handler } = await import('../netlify/functions/api.js');
+  const { createSignedAuthToken } = await import('../server/auth-service.js');
+  const ownerToken = createSignedAuthToken({ storeCode: 'BONGBHOJ_TERMINAL', email: 'ai@billnawcafe.com', role: 'Owner' });
+  const authHeaders = { authorization: `Bearer ${ownerToken}` };
+
+  // Unauthenticated AI status & quota must return 401
+  const unauthStatus = await handler({ httpMethod: 'GET', path: '/api/gemini/status' }, {});
+  assert.strictEqual(unauthStatus.statusCode, 401, 'Unauthenticated GET /api/gemini/status must return 401');
 
   // 1. GET /api/gemini/status
   console.log('\n1. Testing GET /api/gemini/status...');
   const statusRes = await handler({
     httpMethod: 'GET',
     path: '/api/gemini/status',
-    queryStringParameters: { clientId: 'BONGBHOJ-TERMINAL' }
+    headers: authHeaders,
+    queryStringParameters: { clientId: 'BONGBHOJ_TERMINAL' }
   }, {});
   assert.strictEqual(statusRes.statusCode, 200, 'Gemini status must return 200');
   const statusData = JSON.parse(statusRes.body);
@@ -22,7 +30,8 @@ async function runAiTests() {
   const quotaRes = await handler({
     httpMethod: 'GET',
     path: '/api/ai/quota',
-    queryStringParameters: { clientId: 'BONGBHOJ-TERMINAL' }
+    headers: authHeaders,
+    queryStringParameters: { clientId: 'BONGBHOJ_TERMINAL' }
   }, {});
   assert.strictEqual(quotaRes.statusCode, 200);
   const quotaData = JSON.parse(quotaRes.body);
@@ -34,6 +43,7 @@ async function runAiTests() {
   const campRes = await handler({
     httpMethod: 'POST',
     path: '/api/generate-campaign',
+    headers: authHeaders,
     body: JSON.stringify({
       theme: 'weekend',
       storeName: 'Billnaw Cafe',
@@ -51,6 +61,7 @@ async function runAiTests() {
   const imgRes = await handler({
     httpMethod: 'POST',
     path: '/api/generate-image',
+    headers: authHeaders,
     body: JSON.stringify({
       itemName: 'Espresso',
       category: 'Hot Beverages',
@@ -67,6 +78,7 @@ async function runAiTests() {
   const foodImgRes = await handler({
     httpMethod: 'POST',
     path: '/api/food-images/generate',
+    headers: authHeaders,
     body: JSON.stringify({
       dishName: 'Paneer Tikka',
       cuisine: 'Indian Starters',
@@ -83,6 +95,7 @@ async function runAiTests() {
   const autoRes = await handler({
     httpMethod: 'GET',
     path: '/api/inventory/auto-fill',
+    headers: authHeaders,
     queryStringParameters: { dish_name: 'Paneer Butter Masala', category: 'Main Course' }
   }, {});
   assert.strictEqual(autoRes.statusCode, 200);
@@ -95,6 +108,7 @@ async function runAiTests() {
   const extractRes = await handler({
     httpMethod: 'POST',
     path: '/api/extract-menu',
+    headers: authHeaders,
     body: JSON.stringify({
       extractedText: 'Masala Dosa - 90\nIdli Sambar - 60\nFilter Coffee - 40'
     })

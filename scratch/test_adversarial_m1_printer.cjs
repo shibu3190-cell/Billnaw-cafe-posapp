@@ -474,12 +474,23 @@ async function runAdversarialM1Suite() {
 
   process.env.NODE_ENV = 'test';
   const { app } = await import('../server.js');
+  const { createSignedAuthToken } = await import('../server/auth-service.js');
+  const advPrinterTok = createSignedAuthToken({ storeCode: 'SHOP_ADV_PRINT', email: 'advp@billnawcafe.com', role: 'Cashier' });
+  const advAuthHeaders = { 'Content-Type': 'application/json', authorization: `Bearer ${advPrinterTok}` };
 
   const expressServer = app.listen(0);
   const expressPort = expressServer.address().port;
   const baseUrl = `http://127.0.0.1:${expressPort}/api/print/network`;
 
   try {
+    // Verify unauthenticated request fails with 401
+    const unauthRes = await fetch(baseUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: '127.0.0.1', port: 9100, data: [27, 64] })
+    });
+    assert.strictEqual(unauthRes.status, 401, 'Unauthenticated /api/print/network must return 401');
+
     // Attack 3.1: Malformed and missing requests
     const malformedPayloads = [
       { name: 'Missing body completely', body: null, expectedStatus: 400 },
@@ -498,7 +509,7 @@ async function runAdversarialM1Suite() {
     for (const testCase of malformedPayloads) {
       const res = await fetch(baseUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: advAuthHeaders,
         body: testCase.body ? JSON.stringify(testCase.body) : undefined
       });
       assert.strictEqual(res.status, testCase.expectedStatus, `Expected HTTP ${testCase.expectedStatus} for: ${testCase.name}`);
@@ -521,7 +532,7 @@ async function runAdversarialM1Suite() {
 
     const res = await fetch(baseUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: advAuthHeaders,
       body: JSON.stringify({
         host: '127.0.0.1',
         port: closedPort,
@@ -538,29 +549,25 @@ async function runAdversarialM1Suite() {
     recordFail('ADV-NET-02: Connection to closed port returns HTTP 500 without crashing Express', err);
   }
 
-  // Attack 3.3: Connection to blackhole / unreachable IP timeout (5000ms -> HTTP 504)
+  // Attack 3.3: Non-RFC1918 public IP SSRF rejection (192.0.2.1 blocked immediately with HTTP 400)
   try {
-    console.log('     [ADV-NET-03] Testing 5000ms TCP socket timeout against non-routable IP (TEST-NET-1: 192.0.2.1)...');
-    const start = Date.now();
+    console.log('     [ADV-NET-03] Testing SSRF rejection against public/TEST-NET-1 IP (192.0.2.1)...');
     const res = await fetch(baseUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: advAuthHeaders,
       body: JSON.stringify({
-        host: '192.0.2.1', // RFC 5737 TEST-NET-1: packets dropped silently
+        host: '192.0.2.1',
         port: 9100,
         data: [0x1B, 0x40]
       })
     });
-    const elapsed = Date.now() - start;
 
-    assert.strictEqual(res.status, 504, `Unreachable host should time out with HTTP 504 (got ${res.status})`);
+    assert.strictEqual(res.status, 400, `Public/non-LAN IP 192.0.2.1 must be blocked by SSRF guard with HTTP 400 (got ${res.status})`);
     const json = await res.json();
     assert.strictEqual(json.success, false);
-    assert.ok(json.error.includes('timed out'), 'Error message should explicitly cite timeout');
-    assert.ok(elapsed >= 4800, `Timeout must respect 5000ms threshold (took ${elapsed}ms)`);
-    recordPass(`ADV-NET-03: Unreachable IP correctly triggers 5000ms timeout and HTTP 504 (${elapsed}ms)`);
+    recordPass('ADV-NET-03: Non-RFC1918 public IP (192.0.2.1) rejected immediately by SSRF guard (HTTP 400)');
   } catch (err) {
-    recordFail('ADV-NET-03: Unreachable IP correctly triggers 5000ms timeout and HTTP 504', err);
+    recordFail('ADV-NET-03: Non-RFC1918 public IP (192.0.2.1) SSRF rejection', err);
   }
 
   // Attack 3.4: Concurrent print flood (10 simultaneous TCP relay requests)
@@ -581,7 +588,7 @@ async function runAdversarialM1Suite() {
       requestPromises.push(
         fetch(baseUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: advAuthHeaders,
           body: JSON.stringify({
             host: '127.0.0.1',
             port: printerPort,

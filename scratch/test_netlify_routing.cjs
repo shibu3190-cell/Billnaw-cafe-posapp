@@ -2,6 +2,13 @@ const { handler } = require('../netlify/functions/api.js');
 const assert = require('assert');
 
 async function runTests() {
+  const { createSignedAuthToken } = await import('../server/auth-service.js');
+  const routingToken = createSignedAuthToken({
+    storeCode: 'SHOP_ROUTING_TEST',
+    email: 'routing@billnawcafe.com',
+    role: 'Owner'
+  });
+
   console.log('Testing handler path resolution with fixed Netlify rewrite handling...');
 
   // Test 1: Netlify rewrite with rawUrl
@@ -49,25 +56,45 @@ async function runTests() {
   assert.strictEqual(res4.statusCode, 200);
   assert.strictEqual(data4.version, '3.0.0');
 
-  // Test 5: /api/gemini/status with x-nf-original-url
-  const res5 = await handler({
+  // Test 5: /api/gemini/status with x-nf-original-url (unauth -> 401; authenticated -> 200)
+  const res5Unauth = await handler({
     httpMethod: 'GET',
     path: '/.netlify/functions/api',
     rawUrl: 'https://test-site.netlify.app/api/gemini/status',
     headers: { 'x-nf-original-url': '/api/gemini/status' }
+  }, {});
+  assert.strictEqual(res5Unauth.statusCode, 401);
+
+  const res5 = await handler({
+    httpMethod: 'GET',
+    path: '/.netlify/functions/api',
+    rawUrl: 'https://test-site.netlify.app/api/gemini/status',
+    headers: {
+      'x-nf-original-url': '/api/gemini/status',
+      authorization: `Bearer ${routingToken}`
+    }
   }, {});
   console.log('Test 5 (gemini status):', res5.statusCode, res5.body);
   const data5 = JSON.parse(res5.body);
   assert.strictEqual(res5.statusCode, 200);
   assert.strictEqual(data5.operational, true);
 
-  // Test 6: /api/auth/validate-device POST with rewrite
-  const res6 = await handler({
+  // Test 6: /api/auth/validate-device POST with rewrite (enforces valid email & hardware deviceId)
+  const res6Bad = await handler({
     httpMethod: 'POST',
     path: '/.netlify/functions/api',
     rawUrl: 'https://test-site.netlify.app/api/auth/validate-device',
     headers: { 'x-nf-original-url': '/api/auth/validate-device' },
     body: JSON.stringify({ deviceId: 'dev_test' })
+  }, {});
+  assert.strictEqual(res6Bad.statusCode, 400);
+
+  const res6 = await handler({
+    httpMethod: 'POST',
+    path: '/.netlify/functions/api',
+    rawUrl: 'https://test-site.netlify.app/api/auth/validate-device',
+    headers: { 'x-nf-original-url': '/api/auth/validate-device' },
+    body: JSON.stringify({ email: 'routing@billnawcafe.com', deviceId: 'DEV_NETLIFY_ROUTING_123456' })
   }, {});
   console.log('Test 6 (validate-device POST):', res6.statusCode, res6.body);
   const data6 = JSON.parse(res6.body);

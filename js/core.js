@@ -72,9 +72,61 @@ document.addEventListener('click', function(e) {
     window._billnawFetchInterceptorInstalled = true;
 
     const originalFetch = window.fetch;
+    function isDemoAuthActive() {
+        return (typeof window !== 'undefined' && window.IS_DEMO_MODE === true) ||
+            (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'demo');
+    }
+    function wipeClientAuthTokens(includeShopToken = false) {
+        if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
+        if (typeof clearSignedStaffTokens === 'function') {
+            clearSignedStaffTokens('all');
+        }
+        try {
+            localStorage.removeItem('billnaw_staff_token');
+            sessionStorage.removeItem('billnaw_staff_token');
+            sessionStorage.removeItem('billnaw_elevated_staff_token');
+            sessionStorage.removeItem('billnaw_admin_pin_auth_until');
+            if (includeShopToken) {
+                localStorage.removeItem('billnaw_auth_token');
+                localStorage.removeItem('billnaw_auth_mode');
+                sessionStorage.removeItem('billnaw_auth_token');
+            }
+        } catch (e) {}
+    }
+    function triggerDebouncedStaffLock() {
+        const nowMs = Date.now();
+        const lastLockAt = (typeof window !== 'undefined' && window._lastStaffLockAt) ? Number(window._lastStaffLockAt) : 0;
+        if ((nowMs - lastLockAt) >= 2000 && typeof lockTerminal === 'function') {
+            if (typeof window !== 'undefined') window._lastStaffLockAt = nowMs;
+            lockTerminal(true);
+        }
+    }
+    function triggerDebouncedShopAuthModal() {
+        const nowMs = Date.now();
+        const lastPromptAt = (typeof window !== 'undefined' && window._lastShopAuthPromptAt) ? Number(window._lastShopAuthPromptAt) : 0;
+        if ((nowMs - lastPromptAt) >= 3000 && typeof openShopAuthModal === 'function') {
+            if (typeof window !== 'undefined') window._lastShopAuthPromptAt = nowMs;
+            openShopAuthModal(true);
+        }
+    }
+    function isSameOriginApiUrl(url) {
+        if (typeof url !== 'string' || (!url.includes('/api/') && !url.includes('/.netlify/functions/api/'))) {
+            return false;
+        }
+        if (url.startsWith('/') && !url.startsWith('//')) return true;
+        if (typeof window !== 'undefined' && window.location && window.location.origin && /^https?:/i.test(window.location.origin)) {
+            try {
+                return new URL(url, window.location.origin).origin === window.location.origin;
+            } catch (e) {
+                return false;
+            }
+        }
+        return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//i.test(url);
+    }
+
     window.fetch = async function billnawFetch(input, init = {}) {
         let url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-        const isApiRequest = typeof url === 'string' && (url.includes('/api/') || url.includes('/.netlify/functions/api/'));
+        const isApiRequest = isSameOriginApiUrl(url);
 
         if (isApiRequest) {
             const token = localStorage.getItem('billnaw_auth_token') || sessionStorage.getItem('billnaw_auth_token');
@@ -169,38 +221,22 @@ document.addEventListener('click', function(e) {
                 }
 
                 // Distinguish staff PIN token expiry (lock PIN pad only) from shop JWT expiry (shop re-login)
+                // Debounce bursts and ignore non-sync / demo / optional endpoint 401s so UI never enters a logout loop
                 if (response.status === 401) {
                     const isStaffTokenRejected = response.headers && response.headers.get('x-staff-token-invalid') === '1';
                     const urlStr = typeof input === 'string' ? input : (input?.url || '');
-                    if (isStaffTokenRejected) {
-                        if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
-                        if (typeof clearSignedStaffTokens === 'function') {
-                            clearSignedStaffTokens('all');
-                        } else {
-                            try {
-                                localStorage.removeItem('billnaw_staff_token');
-                                sessionStorage.removeItem('billnaw_staff_token');
-                                sessionStorage.removeItem('billnaw_elevated_staff_token');
-                            } catch (e) {}
-                        }
-                        try { sessionStorage.removeItem('billnaw_admin_pin_auth_until'); } catch (e) {}
-                        if (typeof lockTerminal === 'function') {
-                            lockTerminal(true);
-                        }
-                    } else if (urlStr.includes('/sync/store-data') || urlStr.includes('/api/sync/')) {
-                        if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
-                        if (typeof clearSignedStaffTokens === 'function') clearSignedStaffTokens('all');
-                        try {
-                            localStorage.removeItem('billnaw_auth_token');
-                            localStorage.removeItem('billnaw_auth_mode');
-                            localStorage.removeItem('billnaw_staff_token');
-                            sessionStorage.removeItem('billnaw_auth_token');
-                            sessionStorage.removeItem('billnaw_staff_token');
-                            sessionStorage.removeItem('billnaw_elevated_staff_token');
-                            sessionStorage.removeItem('billnaw_admin_pin_auth_until');
-                        } catch (e) {}
-                        if (typeof openShopAuthModal === 'function') {
-                            openShopAuthModal(true);
+                    const isDemoMode = isDemoAuthActive();
+                    const isCoreSyncRoute = urlStr.includes('/sync/store-data') || urlStr.includes('/api/sync/');
+                    const reqMethod = (init && init.method) || (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET');
+                    const isMutationMethod = String(reqMethod || 'GET').trim().toUpperCase() !== 'GET';
+
+                    if (!isDemoMode && (isCoreSyncRoute || isMutationMethod)) {
+                        if (isStaffTokenRejected) {
+                            wipeClientAuthTokens(false);
+                            triggerDebouncedStaffLock();
+                        } else if (token && isCoreSyncRoute) {
+                            wipeClientAuthTokens(true);
+                            triggerDebouncedShopAuthModal();
                         }
                     }
                 }
@@ -5497,6 +5533,8 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                     }
                     qMapErr[qKey] = mergedErrPayload;
                     writeOfflineSyncQueueMap(qMapErr);
+                    const isDemoSync = (typeof window !== 'undefined' && window.IS_DEMO_MODE === true) ||
+                        (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'demo');
                     if (isStaffTokenRejected) {
                         // Staff PIN session expired/invalid: keep shop signed in, lock PIN pad only
                         setCloudSyncStatus('offline', 'Staff PIN Required (Saved Locally)');
@@ -5511,11 +5549,14 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                             } catch (e) {}
                         }
                         try { sessionStorage.removeItem('billnaw_admin_pin_auth_until'); } catch (e) {}
-                        if (typeof lockTerminal === 'function') {
+                        const lastLockAt = (typeof window !== 'undefined' && window._lastStaffLockAt) ? Number(window._lastStaffLockAt) : 0;
+                        if (!isDemoSync && (Date.now() - lastLockAt) >= 2000 && typeof lockTerminal === 'function') {
+                            if (typeof window !== 'undefined') window._lastStaffLockAt = Date.now();
                             lockTerminal(true);
                         }
-                    } else {
+                    } else if (!isDemoSync) {
                         setCloudSyncStatus('offline', 'Auth Required (Saved Locally)');
+                        if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
                         if (typeof clearSignedStaffTokens === 'function') clearSignedStaffTokens('all');
                         try {
                             localStorage.removeItem('billnaw_auth_token');
@@ -5526,7 +5567,9 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                             sessionStorage.removeItem('billnaw_elevated_staff_token');
                             sessionStorage.removeItem('billnaw_admin_pin_auth_until');
                         } catch (e) {}
-                        if (typeof openShopAuthModal === 'function') {
+                        const lastPromptAt = (typeof window !== 'undefined' && window._lastShopAuthPromptAt) ? Number(window._lastShopAuthPromptAt) : 0;
+                        if ((Date.now() - lastPromptAt) >= 3000 && typeof openShopAuthModal === 'function') {
+                            if (typeof window !== 'undefined') window._lastShopAuthPromptAt = Date.now();
                             openShopAuthModal(true);
                         }
                     }

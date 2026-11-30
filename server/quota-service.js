@@ -57,7 +57,7 @@ function saveQuotaStoreToDisk() {
     for (const [k, v] of localClientMemoryStore.entries()) {
       if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
       // Exclude synthetic test prefixes from persistent disk store
-      if (k.startsWith('TEST') || k.startsWith('ADV_') || k.startsWith('AUDITOR') || k.startsWith('BURST') || k.startsWith('EXHAUST') || k.startsWith('PROBE')) {
+      if (k.startsWith('TEST') || k.startsWith('ADV_') || k.startsWith('AUDITOR') || k.startsWith('BURST') || k.startsWith('EXHAUST') || k.startsWith('PROBE') || k.startsWith('SHOP_GUARD') || k.startsWith('SHOP_TENANT') || k.startsWith('SHOP_AUTH')) {
         continue;
       }
       data[k] = v;
@@ -242,7 +242,10 @@ export async function updateClientProfileData(clientId, fieldsToUpdate) {
     idStr.includes('BYOK') ||
     idStr.includes('PROBE') ||
     idStr.includes('FAIL_RELEASE') ||
-    idStr.includes('MULTI_SHOP')
+    idStr.includes('MULTI_SHOP') ||
+    idStr.includes('SHOP_GUARD') ||
+    idStr.includes('SHOP_TENANT') ||
+    idStr.includes('SHOP_AUTH')
   ) {
     return true;
   }

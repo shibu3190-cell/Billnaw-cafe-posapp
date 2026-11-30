@@ -900,10 +900,18 @@ let _lastAiQuotaShopId = '';
 async function refreshAiMenuQuotaPill() {
     const force = arguments[0] === true;
     try {
+        const isDemoMode = (typeof window !== 'undefined' && window.IS_DEMO_MODE === true) ||
+            (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'demo');
+        if (isDemoMode) return;
+        if (typeof canCurrentStaffManageMenu === 'function' && !canCurrentStaffManageMenu()) return;
+
         const activeShopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || 
                              (typeof shopProfile !== 'undefined' && shopProfile.storeCode) || 
                              (typeof localStorage !== 'undefined' ? (localStorage.getItem('billnaw_store_code') || localStorage.getItem('storeCode')) : null) || 
-                             'SHOP-BILLNAW-01';
+                             '';
+        const authToken = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_auth_token') : null) ||
+                          (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_auth_token') : null);
+        if (!activeShopId || !authToken) return;
         const now = Date.now();
         if (!force && activeShopId === _lastAiQuotaShopId && (now - _lastAiQuotaFetchAt) < 60000) {
             return;
@@ -1515,7 +1523,12 @@ async function generateAIImage() {
                     dietary,
                     aspectRatio: '1:1',
                     variation: currentVarIndex,
-                    clientId: typeof myClientID !== 'undefined' ? myClientID : 'admin_pos'
+                    clientId: (typeof myClientID !== 'undefined' && myClientID && myClientID !== 'admin_pos')
+                        ? myClientID
+                        : ((typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : '') ||
+                           (typeof shopProfile !== 'undefined' && shopProfile.storeCode) ||
+                           (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_store_code') : '') ||
+                           '')
                 })
             });
 

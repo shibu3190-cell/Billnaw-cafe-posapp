@@ -101,6 +101,9 @@ console.log('\n--- 4. Netlify Functions API Handler Verification ---');
 
 async function testNetlifyApi() {
     const { handler } = await import('../netlify/functions/api.js');
+    const { createSignedAuthToken } = await import('../server/auth-service.js');
+    const ownerToken = createSignedAuthToken({ storeCode: 'SHOP_FIX_TEST', email: 'fix@billnawcafe.com', role: 'Owner' });
+    const authHeaders = { authorization: `Bearer ${ownerToken}` };
 
     // Test A: Admin Forgot PIN Reset route returns adminPinHash
     const mockResetEvent = {
@@ -129,10 +132,15 @@ async function testNetlifyApi() {
     const sendOtpRes = await handler(sendOtpEvent);
     assert(sendOtpRes.statusCode === 200 || sendOtpRes.statusCode === 500, 'send-otp dispatched');
 
-    // Test B: GET /api/inventory/transfers
+    // Unauthenticated inventory check -> 401
+    const unauthTrf = await handler({ httpMethod: 'GET', path: '/api/inventory/transfers' });
+    assert.strictEqual(unauthTrf.statusCode, 401, 'Unauthenticated GET /inventory/transfers must return 401');
+
+    // Test B: GET /api/inventory/transfers (Authenticated Owner)
     const getTransfersEvent = {
         httpMethod: 'GET',
-        path: '/api/inventory/transfers'
+        path: '/api/inventory/transfers',
+        headers: authHeaders
     };
     const getTrfRes = await handler(getTransfersEvent);
     assert.strictEqual(getTrfRes.statusCode, 200, 'GET /inventory/transfers must return 200');
@@ -145,6 +153,7 @@ async function testNetlifyApi() {
     const createTrfEvent = {
         httpMethod: 'POST',
         path: '/api/inventory/transfers',
+        headers: authHeaders,
         body: JSON.stringify({
             from_outlet: 'Main Central Kitchen',
             to_outlet: 'Counter 2 Cafe',
@@ -161,7 +170,8 @@ async function testNetlifyApi() {
     // Test D: POST /api/inventory/transfers/:id/receive
     const receiveTrfEvent = {
         httpMethod: 'POST',
-        path: `/api/inventory/transfers/${createdTrf.transfer.id}/receive`
+        path: `/api/inventory/transfers/${createdTrf.transfer.id}/receive`,
+        headers: authHeaders
     };
     const recvRes = await handler(receiveTrfEvent);
     assert.strictEqual(recvRes.statusCode, 200, 'POST /inventory/transfers/:id/receive must return 200');
@@ -171,13 +181,13 @@ async function testNetlifyApi() {
     console.log('  ✅ PASS: Netlify handler POST /api/inventory/transfers/:id/receive marks transfer as Received');
 
     // Test E: GET /api/inventory/purchase-orders & costing
-    const getPoEvent = { httpMethod: 'GET', path: '/api/inventory/purchase-orders' };
+    const getPoEvent = { httpMethod: 'GET', path: '/api/inventory/purchase-orders', headers: authHeaders };
     const poRes = await handler(getPoEvent);
     assert.strictEqual(poRes.statusCode, 200);
     assert(Array.isArray(JSON.parse(poRes.body).purchase_orders));
     console.log('  ✅ PASS: Netlify handler GET /api/inventory/purchase-orders returns 200');
 
-    const getCostingEvent = { httpMethod: 'GET', path: '/api/inventory/costing' };
+    const getCostingEvent = { httpMethod: 'GET', path: '/api/inventory/costing', headers: authHeaders };
     const costingRes = await handler(getCostingEvent);
     assert.strictEqual(costingRes.statusCode, 200);
     assert(JSON.parse(costingRes.body).costing);

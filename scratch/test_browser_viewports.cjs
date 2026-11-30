@@ -86,12 +86,15 @@ async function ensureServerRunning() {
     throw new Error('Server failed to start and respond on /api/health within 12 seconds.');
 }
 
-// Ensure minimal seed data exists for inventory and CRM
+// Ensure minimal seed data exists for inventory and CRM (minting short-lived Owner token for API calls)
 async function ensureSeedData() {
     try {
+        const { createSignedAuthToken } = await import('../server/auth-service.js');
+        const tok = createSignedAuthToken({ storeCode: 'SHOP_VIEWPORT_QA', email: 'qa@billnawcafe.com', role: 'Owner' });
+        const headers = { 'Content-Type': 'application/json', authorization: `Bearer ${tok}` };
         await fetch(`${SERVER_URL}/api/inventory/raw-materials`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers,
             body: JSON.stringify({
                 id: 'MAT-001',
                 name: 'Espresso Roast Beans',
@@ -105,7 +108,7 @@ async function ensureSeedData() {
         });
         await fetch(`${SERVER_URL}/api/inventory/raw-materials`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers,
             body: JSON.stringify({
                 id: 'MAT-002',
                 name: 'Full Cream Milk',

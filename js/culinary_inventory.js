@@ -8,6 +8,25 @@
 (function() {
     'use strict';
 
+    function _escJs(val) {
+        return String(val ?? '')
+            .replace(/\\/g, '\\\\')
+            .replace(/&/g, '\\x26')
+            .replace(/'/g, '\\x27')
+            .replace(/"/g, '\\x22')
+            .replace(/</g, '\\x3C')
+            .replace(/>/g, '\\x3E')
+            .replace(/[\r\n\u2028\u2029]/g, '');
+    }
+
+    function _safeImgUrl(url) {
+        const s = String(url ?? '').trim();
+        if (!s) return 'assets/default-food.png';
+        if (/^https?:\/\//i.test(s) || /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(s)) return s;
+        if (/^(assets|uploads)\/[A-Za-z0-9_./-]+$/i.test(s) && !s.includes('..')) return s;
+        return 'assets/default-food.png';
+    }
+
     // State repositories
     let rawMaterials = [];
     let subRecipes = [];
@@ -38,8 +57,47 @@
     const DEFAULT_LOCAL_RECIPES = [];
     const DEFAULT_LOCAL_SUB_RECIPES = [];
 
+    function canManageInventoryRemote() {
+        try {
+            if (typeof window !== 'undefined' && window.IS_DEMO_MODE === true) return false;
+            const authMode = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_auth_mode') : '') || '';
+            if (authMode === 'demo') return false;
+            const tok = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_auth_token') : null) ||
+                        (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_auth_token') : null);
+            if (!tok) return false;
+            const activeStaffRaw = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_active_staff') : null) ||
+                                   (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_active_staff') : null);
+            if (activeStaffRaw) {
+                const st = JSON.parse(activeStaffRaw);
+                const roleLower = String(st?.role || '').trim().toLowerCase();
+                if (roleLower && !['owner', 'admin', 'manager', 'superadmin'].includes(roleLower)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function hydrateLocalInventoryFallback() {
+        rawMaterials = JSON.parse(localStorage.getItem('billnaw_culinary_materials') || '[]');
+        subRecipes = JSON.parse(localStorage.getItem('billnaw_culinary_subs') || '[]');
+        try {
+            const cachedRecipes = JSON.parse(localStorage.getItem('billnaw_culinary_recipes') || 'null');
+            if (Array.isArray(cachedRecipes)) recipes = cachedRecipes;
+        } catch (_) {}
+        switchInventoryHubTab(activeHubTab || 'raw_stock');
+        renderActiveSubTab();
+        if (typeof renderInventoryTelemetryUI === 'function') renderInventoryTelemetryUI();
+    }
+
     // Load initial state from backend or local fallback (with 8s low-network timeout)
     async function loadAllInventoryData() {
+        if (!canManageInventoryRemote()) {
+            try { hydrateLocalInventoryFallback(); } catch (_) {}
+            return;
+        }
         const _invFetchJson = async (url) => {
             const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
             const tid = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 8000) : null;
@@ -451,7 +509,7 @@
                                         </div>
                                         <div style="display: flex; justify-content: space-between; align-items: center; font-size: 10px; color: var(--text-muted);">
                                             <span>${pct}% Remaining</span>
-                                            <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openRestockModal('${s.id}')" style="padding: 2px 8px; font-size: 10px; border-radius: 10px;">+ Restock</button>
+                                            <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openRestockModal('${_escJs(s.id)}')" style="padding: 2px 8px; font-size: 10px; border-radius: 10px;">+ Restock</button>
                                         </div>
                                     </div>
                                 `;
@@ -555,14 +613,14 @@
                                                 </td>
                                                 <td style="text-align: right;">
                                                     <div style="display: inline-flex; gap: 6px; align-items: center;">
-                                                        <button type="button" class="btn btn-primary" onclick="window.culinaryInventory.openRestockModal('${item.id}')" style="font-size: 11px; padding: 5px 10px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;">
+                                                        <button type="button" class="btn btn-primary" onclick="window.culinaryInventory.openRestockModal('${_escJs(item.id)}')" style="font-size: 11px; padding: 5px 10px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;">
                                                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                                                             <span>Restock</span>
                                                         </button>
-                                                        <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.promptPriceEdit('${item.id}')" style="font-size: 11px; padding: 5px 9px; border-radius: 12px;" title="Edit Purchase Rate">
+                                                        <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.promptPriceEdit('${_escJs(item.id)}')" style="font-size: 11px; padding: 5px 9px; border-radius: 12px;" title="Edit Purchase Rate">
                                                             <span>Rate</span>
                                                         </button>
-                                                        <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openItemAlertModal('${item.id}')" style="font-size: 11px; padding: 5px 9px; border-radius: 12px;" title="Set Safety Threshold">
+                                                        <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openItemAlertModal('${_escJs(item.id)}')" style="font-size: 11px; padding: 5px 9px; border-radius: 12px;" title="Set Safety Threshold">
                                                             <span>Min</span>
                                                         </button>
                                                     </div>
@@ -593,8 +651,8 @@
                                 const unitLabel = item.consumption_unit || item.purchase_unit || 'units';
 
                                 return `
-                                    <div class="inv-stock-card ${cardClass}${expandedClass}" id="invItem-${item.id}" data-item-id="${item.id}">
-                                        <div class="inv-row-master" onclick="window.culinaryInventory.toggleItemRow('${item.id}', event)" role="button" tabindex="0">
+                                    <div class="inv-stock-card ${cardClass}${expandedClass}" id="invItem-${escapeHtml(item.id)}" data-item-id="${escapeHtml(item.id)}">
+                                        <div class="inv-row-master" onclick="window.culinaryInventory.toggleItemRow('${_escJs(item.id)}', event)" role="button" tabindex="0">
                                             <div class="inv-master-left">
                                                 <h4 class="inv-card-name">${escapeHtml(item.name)}</h4>
                                             </div>
@@ -610,7 +668,7 @@
                                             </div>
                                         </div>
 
-                                        <div class="inv-row-drawer" id="invDrawer-${item.id}">
+                                        <div class="inv-row-drawer" id="invDrawer-${escapeHtml(item.id)}">
                                             <div class="inv-drawer-inner">
                                                 <div class="inv-card-meta">
                                                     <span>${escapeHtml(item.category || 'General')}</span>
@@ -628,9 +686,9 @@
                                                     </div>
                                                 </div>
                                                 <div class="inv-card-actions" style="display: flex; gap: 8px;">
-                                                    <button type="button" class="btn btn-primary" onclick="event.stopPropagation(); window.culinaryInventory.openRestockModal('${item.id}')" style="font-size: 11px; padding: 6px 12px; border-radius: 10px;">+ Restock</button>
-                                                    <button type="button" class="btn btn-outline" onclick="event.stopPropagation(); window.culinaryInventory.promptPriceEdit('${item.id}')" style="font-size: 11px; padding: 6px 10px; border-radius: 10px;">Rate</button>
-                                                    <button type="button" class="btn btn-outline" onclick="event.stopPropagation(); window.culinaryInventory.openItemAlertModal('${item.id}')" style="font-size: 11px; padding: 6px 10px; border-radius: 10px;">Min</button>
+                                                    <button type="button" class="btn btn-primary" onclick="event.stopPropagation(); window.culinaryInventory.openRestockModal('${_escJs(item.id)}')" style="font-size: 11px; padding: 6px 12px; border-radius: 10px;">+ Restock</button>
+                                                    <button type="button" class="btn btn-outline" onclick="event.stopPropagation(); window.culinaryInventory.promptPriceEdit('${_escJs(item.id)}')" style="font-size: 11px; padding: 6px 10px; border-radius: 10px;">Rate</button>
+                                                    <button type="button" class="btn btn-outline" onclick="event.stopPropagation(); window.culinaryInventory.openItemAlertModal('${_escJs(item.id)}')" style="font-size: 11px; padding: 6px 10px; border-radius: 10px;">Min</button>
                                                 </div>
                                             </div>
                                         </div>
@@ -694,7 +752,7 @@
                                             ${isDone ? `
                                                 <span style="font-size: 10px; font-weight: 700; color: #166534; background: #DCFCE7; padding: 2px 6px; border-radius: 6px;">Done</span>
                                             ` : `
-                                                <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.produceMorningBatch('${sub.id}', 1.0)" style="font-size: 10px; padding: 3px 8px; border-radius: 8px; font-weight: 700;">
+                                                <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.produceMorningBatch('${_escJs(sub.id)}', 1.0)" style="font-size: 10px; padding: 3px 8px; border-radius: 8px; font-weight: 700;">
                                                     Prep
                                                 </button>
                                             `}
@@ -876,14 +934,14 @@
                                         Unit Prep Cost: <strong style="color: #143832; font-size: 13px;">₹ ${liveUnitCost} / ${escapeHtml(sub.yield_unit)}</strong>
                                     </div>
                                     <div style="display: inline-flex; gap: 6px;">
-                                        <button type="button" class="inv-batch-btn" ${hasShortage ? 'disabled' : ''} onclick="window.culinaryInventory.produceMorningBatch('${sub.id}', 1.0)">
+                                        <button type="button" class="inv-batch-btn" ${hasShortage ? 'disabled' : ''} onclick="window.culinaryInventory.produceMorningBatch('${_escJs(sub.id)}', 1.0)">
                                             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 2c2 4 4 6 4 9a4 4 0 0 1-8 0c0-3 2-5 4-9z"/><path d="M4 14h16v3a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z"/></svg>
                                             <span>Produce 1x (${sub.yield_quantity} ${escapeHtml(sub.yield_unit)})</span>
                                         </button>
-                                        <button type="button" class="btn btn-outline" ${hasShortage ? 'disabled' : ''} onclick="window.culinaryInventory.produceMorningBatch('${sub.id}', 2.0)" style="font-size: 11px; padding: 6px 10px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;">
+                                        <button type="button" class="btn btn-outline" ${hasShortage ? 'disabled' : ''} onclick="window.culinaryInventory.produceMorningBatch('${_escJs(sub.id)}', 2.0)" style="font-size: 11px; padding: 6px 10px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;">
                                             <span>2x Batch</span>
                                         </button>
-                                        <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.promptProduceBatch('${sub.id}', ${sub.yield_quantity})" style="font-size: 11px; padding: 6px 9px; border-radius: 12px;">
+                                        <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.promptProduceBatch('${_escJs(sub.id)}', ${Number(sub.yield_quantity) || 0})" style="font-size: 11px; padding: 6px 9px; border-radius: 12px;">
                                             <span>Custom</span>
                                         </button>
                                     </div>
@@ -1320,7 +1378,7 @@
                             }
 
                             return `
-                                <div class="rtr-dish-card" onclick="window.culinaryInventory.openDishRecipeModal('${dish.id}')">
+                                <div class="rtr-dish-card" onclick="window.culinaryInventory.openDishRecipeModal('${_escJs(dish.id)}')">
                                     <div style="flex: 1; min-width: 240px;">
                                         <div style="display: flex; align-items: center; gap: 8px;">
                                             <span style="font-size: 15px; font-weight: 800; color: var(--text-dark);">${escapeHtml(dish.name)}</span>
@@ -2020,8 +2078,8 @@
                                 </div>
 
                                 <div style="display: flex; justify-content: space-between; align-items: center; padding-top: 8px; border-top: 1px dashed #E5E7EB; font-size: 11px;">
-                                    <span style="color: var(--text-muted);">Cost: ₹ ${s.cost_per_unit} / ${s.purchase_unit}</span>
-                                    <button class="btn btn-outline" style="padding: 4px 10px; font-size: 11px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;" onclick="window.culinaryInventory.promptRestock('${s.id}')">
+                                    <span style="color: var(--text-muted);">Cost: ₹ ${s.cost_per_unit} / ${escapeHtml(s.purchase_unit)}</span>
+                                    <button class="btn btn-outline" style="padding: 4px 10px; font-size: 11px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;" onclick="window.culinaryInventory.promptRestock('${_escJs(s.id)}')">
                                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
                                         <span>Restock Keg/Bottle</span>
                                     </button>
@@ -2079,10 +2137,10 @@
                                 </div>
 
                                 <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px; font-size: 11px; padding-top: 8px; border-top: 1px solid #F3F4F6;">
-                                    <span style="color: var(--text-muted);">Rate: <strong>₹ ${item.cost_per_unit} / ${item.purchase_unit}</strong></span>
+                                    <span style="color: var(--text-muted);">Rate: <strong>₹ ${item.cost_per_unit} / ${escapeHtml(item.purchase_unit)}</strong></span>
                                     <div style="display: flex; gap: 6px;">
-                                        <button class="btn btn-outline" style="padding: 3px 8px; font-size: 11px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;" onclick="window.culinaryInventory.promptRestock('${item.id}')"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg><span>Add</span></button>
-                                        <button class="btn btn-outline" style="padding: 3px 8px; font-size: 11px; border-radius: 12px;" onclick="window.culinaryInventory.promptPriceEdit('${item.id}')">₹ Rate</button>
+                                        <button class="btn btn-outline" style="padding: 3px 8px; font-size: 11px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;" onclick="window.culinaryInventory.promptRestock('${_escJs(item.id)}')"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg><span>Add</span></button>
+                                        <button class="btn btn-outline" style="padding: 3px 8px; font-size: 11px; border-radius: 12px;" onclick="window.culinaryInventory.promptPriceEdit('${_escJs(item.id)}')">₹ Rate</button>
                                     </div>
                                 </div>
                             </div>
@@ -2147,9 +2205,9 @@
 
                                 <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 12px; padding-top: 10px; border-top: 1px solid #F3F4F6;">
                                     <div style="font-size: 11px; color: var(--text-muted);">
-                                        Unit Prep Cost: <strong style="color: #143832;">₹ ${sub.unit_production_cost || '130.00'} / ${sub.yield_unit}</strong>
+                                        Unit Prep Cost: <strong style="color: #143832;">₹ ${sub.unit_production_cost || '130.00'} / ${escapeHtml(sub.yield_unit)}</strong>
                                     </div>
-                                    <button class="btn btn-primary" style="padding: 7px 16px; font-size: 12px; border-radius: 16px; display: inline-flex; align-items: center; gap: 6px;" onclick="window.culinaryInventory.promptProduceBatch('${sub.id}', ${sub.yield_quantity})">
+                                    <button class="btn btn-primary" style="padding: 7px 16px; font-size: 12px; border-radius: 16px; display: inline-flex; align-items: center; gap: 6px;" onclick="window.culinaryInventory.promptProduceBatch('${_escJs(sub.id)}', ${Number(sub.yield_quantity) || 0})">
                                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 13.87A4 4 0 0 1 7.41 6a5.11 5.11 0 0 1 1.05-1.54 5 5 0 0 1 7.08 0A5.11 5.11 0 0 1 16.59 6 4 4 0 0 1 18 13.87V21H6Z"/><line x1="6" y1="17" x2="18" y2="17"/></svg>
                                         <span>Produce Batch</span>
                                     </button>
@@ -2179,7 +2237,7 @@
                         Map your menu items to raw ingredients to calculate live food cost, margin %, and automate stock deductions per order.
                     </p>
                     ${firstMenuDish ? `
-                    <button type="button" class="btn btn-primary" onclick="window.culinaryInventory.openRecipeDetailModal('${escapeHtml(String(firstMenuDish.id))}')" style="padding: 10px 18px; border-radius: 12px; font-weight: 700;">
+                    <button type="button" class="btn btn-primary" onclick="window.culinaryInventory.openRecipeDetailModal('${_escJs(firstMenuDish.id)}')" style="padding: 10px 18px; border-radius: 12px; font-weight: 700;">
                         <span>Map First Dish Recipe</span>
                     </button>` : `
                     <button type="button" class="btn btn-outline" onclick="switchTab('menu')" style="padding: 9px 16px; border-radius: 12px; font-weight: 700;">
@@ -2355,7 +2413,7 @@
                                             <td style="font-weight: 800; font-size: 13.5px; color: #0F172A;">${c.gross_margin_pct.toFixed(1)}%</td>
                                             <td>${badgeHtml}</td>
                                             <td style="text-align: right;">
-                                                <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openDishRecipeModal('${c.recipe_id}')" style="font-size: 11px; padding: 4px 10px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;">
+                                                <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openDishRecipeModal('${_escJs(c.recipe_id)}')" style="font-size: 11px; padding: 4px 10px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;">
                                                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
                                                     <span>Configure</span>
                                                 </button>
@@ -2381,14 +2439,18 @@
                     </div>
 
                     <div class="inv-costing-grid">
-                        ${costingData.map(c => `
+                        ${costingData.map(c => {
+                            const fallbackSrc = _safeImgUrl(typeof generateFallbackImage === 'function' ? generateFallbackImage(c.dish_name, c.category) : 'assets/default-food.png');
+                            const imgSrc = c.image ? _safeImgUrl(c.image) : fallbackSrc;
+                            return `
                             <div class="inv-recipe-card">
                                 <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 10px; gap: 10px;">
                                     <div style="display: flex; gap: 10px; align-items: center;">
-                                        <img src="${c.image || (typeof generateFallbackImage === 'function' ? generateFallbackImage(c.dish_name, c.category) : 'assets/default-food.png')}"
+                                        <img src="${escapeHtml(imgSrc)}"
                                              alt="${escapeHtml(c.dish_name)}"
                                              loading="lazy"
-                                             onerror="this.onerror=null; this.src=(typeof generateFallbackImage === 'function' ? generateFallbackImage('${escapeHtml(c.dish_name)}', '${escapeHtml(c.category)}') : 'assets/default-food.png');"
+                                             data-fallback-src="${escapeHtml(fallbackSrc)}"
+                                             onerror="this.onerror=null; this.src=this.dataset.fallbackSrc||'assets/default-food.png';"
                                              style="width: 44px; height: 44px; border-radius: 10px; object-fit: cover; flex-shrink: 0; box-shadow: 0 1px 3px rgba(0,0,0,0.1);">
                                         <div>
                                             <div style="font-size: 15px; font-weight: 800; color: var(--text-dark);">${escapeHtml(c.dish_name)}</div>
@@ -2418,12 +2480,13 @@
                                     <div>
                                         Food Cost: <strong style="color: #DC2626;">₹ ${c.food_cost.toFixed(2)}</strong>
                                     </div>
-                                    <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openDishRecipeModal('${c.recipe_id}')" style="padding: 3px 9px; font-size: 11px; border-radius: 10px;">
+                                    <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openDishRecipeModal('${_escJs(c.recipe_id)}')" style="padding: 3px 9px; font-size: 11px; border-radius: 10px;">
                                         Configure Portions
                                     </button>
                                 </div>
                             </div>
-                        `).join('')}
+                        `;
+                        }).join('')}
                     </div>
                 </div>
             </div>
@@ -2478,17 +2541,17 @@
                         ]).map(t => `
                             <div style="display: flex; justify-content: space-between; align-items: center; padding: 12px; background: #FAF7F4; border-radius: 10px; border: 1px solid #E6DCCD; flex-wrap: wrap; gap: 8px;">
                                 <div>
-                                    <div style="font-size: 13px; font-weight: 800; color: #143832;">${t.id} • ${escapeHtml(t.from_outlet)} ➔ ${escapeHtml(t.to_outlet)}</div>
+                                    <div style="font-size: 13px; font-weight: 800; color: #143832;">${escapeHtml(t.id)} • ${escapeHtml(t.from_outlet)} ➔ ${escapeHtml(t.to_outlet)}</div>
                                     <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">
-                                        Items: ${t.items.map(i => `${i.quantity} ${i.unit} ${i.name}`).join(', ')}
+                                        Items: ${t.items.map(i => `${Number(i.quantity) || 0} ${escapeHtml(i.unit)} ${escapeHtml(i.name)}`).join(', ')}
                                     </div>
                                 </div>
                                 <div style="display: flex; align-items: center; gap: 10px;">
                                     <span style="font-size: 11px; font-weight: 700; color: ${t.status === 'Received' ? '#047857' : '#D97706'}; background: ${t.status === 'Received' ? '#D1FAE5' : '#FEF3C7'}; padding: 3px 8px; border-radius: 10px;">
-                                        ${t.status}
+                                        ${escapeHtml(t.status)}
                                     </span>
                                     ${t.status !== 'Received' ? `
-                                        <button class="btn btn-outline" style="padding: 4px 10px; font-size: 11px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;" onclick="window.culinaryInventory.receiveTransfer('${t.id}')">
+                                        <button class="btn btn-outline" style="padding: 4px 10px; font-size: 11px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;" onclick="window.culinaryInventory.receiveTransfer('${_escJs(t.id)}')">
                                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
                                             <span>Mark Received</span>
                                         </button>
@@ -3261,16 +3324,16 @@
                     <td style="padding: 8px 10px;">
                         <select class="rec-ing-select form-input" onchange="window.culinaryInventory.recalcRecipeDetailMargin()" style="width: 100%; font-size: 11.5px; padding: 4px 6px;">
                             <optgroup label="Semi-Finished Bases">
-                                ${subRecipes.map(s => `<option value="${s.id}" ${s.id === c.id ? 'selected' : ''}>${escapeHtml(s.name)} (₹ ${s.unit_production_cost}/${s.yield_unit})</option>`).join('')}
+                                ${subRecipes.map(s => `<option value="${escapeHtml(s.id)}" ${s.id === c.id ? 'selected' : ''}>${escapeHtml(s.name)} (₹ ${s.unit_production_cost}/${escapeHtml(s.yield_unit)})</option>`).join('')}
                             </optgroup>
                             <optgroup label="Raw Materials">
-                                ${rawMaterials.map(m => `<option value="${m.id}" ${m.id === c.id ? 'selected' : ''}>${escapeHtml(m.name)} (₹ ${m.cost_per_unit}/${m.purchase_unit})</option>`).join('')}
+                                ${rawMaterials.map(m => `<option value="${escapeHtml(m.id)}" ${m.id === c.id ? 'selected' : ''}>${escapeHtml(m.name)} (₹ ${m.cost_per_unit}/${escapeHtml(m.purchase_unit)})</option>`).join('')}
                             </optgroup>
                         </select>
                     </td>
                     <td style="padding: 8px 10px;">
                         <input type="number" class="rec-ing-qty form-input" value="${qty}" step="0.005" min="0" oninput="window.culinaryInventory.recalcRecipeDetailMargin()" style="width: 70px; font-size: 12px; font-weight: 700; padding: 4px 6px;">
-                        <span style="font-size: 10px; color: var(--text-muted);">${c.unit || 'units'}</span>
+                        <span style="font-size: 10px; color: var(--text-muted);">${escapeHtml(c.unit || 'units')}</span>
                     </td>
                     <td style="padding: 8px 10px; font-size: 11px; color: var(--text-muted);" class="rec-ing-rate">
                         ₹ ${unitCost.toFixed(2)}
@@ -3297,16 +3360,16 @@
             <td style="padding: 8px 10px;">
                 <select class="rec-ing-select form-input" onchange="window.culinaryInventory.recalcRecipeDetailMargin()" style="width: 100%; font-size: 11.5px; padding: 4px 6px;">
                     <optgroup label="Semi-Finished Bases">
-                        ${subRecipes.map(s => `<option value="${s.id}">${escapeHtml(s.name)} (₹ ${s.unit_production_cost}/${s.yield_unit})</option>`).join('')}
+                        ${subRecipes.map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (₹ ${s.unit_production_cost}/${escapeHtml(s.yield_unit)})</option>`).join('')}
                     </optgroup>
                     <optgroup label="Raw Materials">
-                        ${rawMaterials.map(m => `<option value="${m.id}">${escapeHtml(m.name)} (₹ ${m.cost_per_unit}/${m.purchase_unit})</option>`).join('')}
+                        ${rawMaterials.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)} (₹ ${m.cost_per_unit}/${escapeHtml(m.purchase_unit)})</option>`).join('')}
                     </optgroup>
                 </select>
             </td>
             <td style="padding: 8px 10px;">
                 <input type="number" class="rec-ing-qty form-input" value="0.1" step="0.005" min="0" oninput="window.culinaryInventory.recalcRecipeDetailMargin()" style="width: 70px; font-size: 12px; font-weight: 700; padding: 4px 6px;">
-                <span style="font-size: 10px; color: var(--text-muted);">${defaultMat.purchase_unit || 'units'}</span>
+                <span style="font-size: 10px; color: var(--text-muted);">${escapeHtml(defaultMat.purchase_unit || 'units')}</span>
             </td>
             <td style="padding: 8px 10px; font-size: 11px; color: var(--text-muted);" class="rec-ing-rate">
                 ₹ ${(defaultMat.cost_per_unit || 0).toFixed(2)}

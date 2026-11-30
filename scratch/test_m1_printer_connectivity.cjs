@@ -319,9 +319,12 @@ async function runM1Suite() {
     assert.deepStrictEqual(written, testPayload);
   });
 
-  await itAsync('NET-02: server.js POST /api/print/network validates payload and relays raw bytes to TCP socket', async () => {
+  await itAsync('NET-02: server.js POST /api/print/network enforces auth, validates payload and relays raw bytes to TCP socket', async () => {
     process.env.NODE_ENV = 'test';
     const { app } = await import('../server.js');
+    const { createSignedAuthToken } = await import('../server/auth-service.js');
+    const printerToken = createSignedAuthToken({ storeCode: 'SHOP_PRINTER_TEST', email: 'print@billnawcafe.com', role: 'Cashier' });
+    const authHeaders = { 'Content-Type': 'application/json', authorization: `Bearer ${printerToken}` };
 
     // 1. Spin up mock TCP printer
     const tcpReceived = [];
@@ -336,10 +339,18 @@ async function runM1Suite() {
     const expressPort = expressServer.address().port;
 
     try {
+      // Unauthenticated request -> 401
+      const res401 = await fetch(`http://127.0.0.1:${expressPort}/api/print/network`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host: '127.0.0.1', port: printerPort, data: [27, 64] })
+      });
+      assert.strictEqual(res401.status, 401);
+
       // Test A: Missing host
       const resBad = await fetch(`http://127.0.0.1:${expressPort}/api/print/network`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders,
         body: JSON.stringify({ port: printerPort, data: [27, 64] })
       });
       assert.strictEqual(resBad.status, 400);
@@ -348,7 +359,7 @@ async function runM1Suite() {
       const rawPayload = [0x1B, 0x40, 0x54, 0x45, 0x53, 0x54, 0x0A]; // ESC @ TEST\n
       const resOk = await fetch(`http://127.0.0.1:${expressPort}/api/print/network`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders,
         body: JSON.stringify({
           host: '127.0.0.1',
           port: printerPort,

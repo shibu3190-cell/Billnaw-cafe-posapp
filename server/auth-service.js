@@ -695,24 +695,20 @@ export function hashPassword(password, salt) {
 }
 
 /**
- * Generates deterministic or slug-based storeCode.
- * If shopName starts with SHOP-, it is preserved directly.
+ * Generates deterministic email-bound storeCode scoped by SHA-256 hash suffix
+ * so user-supplied shopName (even starting with SHOP-) can never collide with or
+ * hijack another tenant's existing storeCode.
  */
 export function generateStoreCode(shopName, email) {
   const normEmail = normalizeEmail(email);
+  const hashSuffix = crypto.createHash('sha256').update(normEmail).digest('hex').slice(0, 12).toUpperCase();
   if (shopName && typeof shopName === 'string') {
-    const trimmed = shopName.trim().toUpperCase();
-    if (trimmed.startsWith('SHOP-') && trimmed.length >= 6) {
-      return trimmed;
-    }
-    const slug = trimmed.replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    const slug = shopName.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
     if (slug) {
-      const suffix = crypto.createHash('sha256').update(normEmail).digest('hex').slice(0, 4).toUpperCase();
-      return `SHOP-${slug}-${suffix}`;
+      return `SHOP-${slug}-${hashSuffix}`;
     }
   }
-  const hash = crypto.createHash('sha256').update(normEmail).digest('hex').slice(0, 8).toUpperCase();
-  return `SHOP-${hash}`;
+  return `SHOP-${hashSuffix}`;
 }
 
 /**
@@ -773,9 +769,59 @@ export function createCustomAuthToken(payload) {
   return createSignedAuthToken(payload);
 }
 
+// Bounded in-memory JWT revocation blocklist keyed by SHA-256 hash of revoked JWTs
+const MAX_REVOKED_TOKENS = 5000;
+const revokedTokenHashes = new Map();
+
+function hashRawToken(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+
+function pruneRevokedTokens(nowMs = Date.now()) {
+  for (const [h, expMs] of revokedTokenHashes.entries()) {
+    if (!expMs || nowMs > expMs) revokedTokenHashes.delete(h);
+  }
+  while (revokedTokenHashes.size >= MAX_REVOKED_TOKENS) {
+    const oldestKey = revokedTokenHashes.keys().next().value;
+    if (!oldestKey) break;
+    revokedTokenHashes.delete(oldestKey);
+  }
+}
+
+export function markJwtTokenRevoked(rawToken) {
+  if (!rawToken || typeof rawToken !== 'string') return false;
+  let token = rawToken.trim();
+  if (token.toLowerCase().startsWith('bearer ')) token = token.slice(7).trim();
+  if (token.split('.').length !== 3) return false;
+  let expMs = Date.now() + 30 * 86400000;
+  try {
+    const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+    if (payload?.exp && typeof payload.exp === 'number') {
+      expMs = payload.exp * 1000;
+    }
+  } catch (_) {}
+  pruneRevokedTokens();
+  revokedTokenHashes.set(hashRawToken(token), expMs);
+  return true;
+}
+
+export function isJwtTokenRevoked(rawToken) {
+  if (!rawToken || typeof rawToken !== 'string') return false;
+  let token = rawToken.trim();
+  if (token.toLowerCase().startsWith('bearer ')) token = token.slice(7).trim();
+  const h = hashRawToken(token);
+  const expMs = revokedTokenHashes.get(h);
+  if (!expMs) return false;
+  if (Date.now() > expMs) {
+    revokedTokenHashes.delete(h);
+    return false;
+  }
+  return true;
+}
+
 /**
  * Validates an HMAC-SHA256 signed JWT token using constant-time comparison.
- * Checks signature integrity and expiration.
+ * Checks signature integrity, expiration, and server-side revocation.
  */
 export function verifySignedAuthToken(rawToken) {
   if (!rawToken || typeof rawToken !== 'string') {
@@ -813,6 +859,10 @@ export function verifySignedAuthToken(rawToken) {
 
   if (sigBuffer.length !== expectedBuffer.length || !crypto.timingSafeEqual(sigBuffer, expectedBuffer)) {
     return { valid: false, error: 'Token signature invalid or tampered' };
+  }
+
+  if (isJwtTokenRevoked(token)) {
+    return { valid: false, expired: true, revoked: true, error: 'Authentication token has been revoked. Please sign in again.' };
   }
 
   // 3. Decode payload & check expiry
@@ -1913,21 +1963,86 @@ export function verifySession(rawToken) {
   };
 }
 
+function targetEmailBelongsToStore(normEmail, callerStoreCode, sessionStoreCode = '') {
+  if (!callerStoreCode) return true;
+  const normStore = String(callerStoreCode).trim().toUpperCase();
+  if (sessionStoreCode && String(sessionStoreCode).trim().toUpperCase() === normStore) return true;
+  const userRec = userStore.get(normEmail);
+  if (userRec && String(userRec.storeCode || '').trim().toUpperCase() === normStore) return true;
+  const shopRec = shopStore.get(normStore) || shopStore.get(callerStoreCode);
+  if (shopRec) {
+    const ownerEmail = normalizeEmail(shopRec.ownerEmail || shopRec.profile?.ownerEmail || '');
+    if (ownerEmail && ownerEmail === normEmail) return true;
+    if (Array.isArray(shopRec.staff) && shopRec.staff.some(s => s && normalizeEmail(s.email || '') === normEmail)) return true;
+  }
+  return false;
+}
+
 /**
- * Destroys active session token and purges any pending OTP for email.
+ * Destroys active session token, revokes stateless JWT, and purges pending OTP only within caller's tenant.
  */
-export function logoutSession(rawToken, email) {
+export function logoutSession(rawToken, email, options = {}) {
   let token = rawToken;
   let targetEmail = email ? normalizeEmail(email) : '';
+  const callerStoreCode = options?.callerStoreCode ? String(options.callerStoreCode).trim().toUpperCase() : '';
+  const callerEmail = options?.callerEmail ? normalizeEmail(options.callerEmail) : '';
+  const isSuperAdmin = Boolean(options?.isSuperAdmin);
+  let sessionStoreCode = '';
+
   if (token && typeof token === 'string') {
-    if (token.startsWith('Bearer ')) token = token.slice(7).trim();
+    if (token.toLowerCase().startsWith('bearer ')) token = token.slice(7).trim();
     const existing = sessionStore.get(token);
-    if (existing && existing.email && !targetEmail) {
-      targetEmail = normalizeEmail(existing.email);
+    if (existing) {
+      const existingEmail = existing.email ? normalizeEmail(existing.email) : '';
+      const existingStore = String(existing.storeCode || '').trim().toUpperCase();
+      if (!targetEmail && existingEmail) {
+        targetEmail = existingEmail;
+      }
+      if (!existingEmail || existingEmail === targetEmail) {
+        sessionStoreCode = existingStore;
+      }
+      if (!isSuperAdmin && callerStoreCode && existingStore && existingStore !== callerStoreCode) {
+        return {
+          status: 403,
+          data: { success: false, error: 'Forbidden: cannot revoke a session from another store.' }
+        };
+      }
+    } else if (token.split('.').length === 3) {
+      const decoded = verifySignedAuthToken(token);
+      if (decoded?.valid) {
+        const tokEmail = decoded.payload?.email ? normalizeEmail(decoded.payload.email) : '';
+        const tokStore = String(decoded.payload?.storeCode || '').trim().toUpperCase();
+        if (!targetEmail && tokEmail) {
+          targetEmail = tokEmail;
+        }
+        if (tokEmail && tokEmail === targetEmail) {
+          sessionStoreCode = tokStore;
+        }
+        if (!isSuperAdmin && callerStoreCode && tokStore && tokStore !== callerStoreCode) {
+          return {
+            status: 403,
+            data: { success: false, error: 'Forbidden: cannot revoke a session from another store.' }
+          };
+        }
+      }
     }
-    sessionStore.delete(token);
   }
-  if (targetEmail) {
+
+  // Block non-SuperAdmin from targeting another store/user's OTP or session
+  if (!isSuperAdmin && targetEmail && callerStoreCode && targetEmail !== callerEmail) {
+    if (!targetEmailBelongsToStore(targetEmail, callerStoreCode, sessionStoreCode)) {
+      return {
+        status: 403,
+        data: { success: false, error: 'Forbidden: cannot purge sessions or OTP for another store account.' }
+      };
+    }
+  }
+
+  if (token && typeof token === 'string') {
+    sessionStore.delete(token);
+    markJwtTokenRevoked(token);
+  }
+  if (targetEmail && (!callerStoreCode || isSuperAdmin || targetEmail === callerEmail || targetEmailBelongsToStore(targetEmail, callerStoreCode, sessionStoreCode))) {
     otpStore.delete(targetEmail);
   }
   saveAuthStoreToDisk();
@@ -2019,6 +2134,19 @@ export function revokeSession(tokenOrId, targetStoreCode = null) {
       sessionStore.delete(token);
       saveAuthStoreToDisk();
       return { status: 200, data: { success: true, message: 'Session revoked successfully' } };
+    }
+  }
+
+  // Support direct revocation of signed stateless JWTs passed to revokeSession
+  if (clean.split('.').length === 3) {
+    const decoded = verifySignedAuthToken(clean);
+    if (decoded?.valid) {
+      const tokStore = String(decoded.payload?.storeCode || '').trim().toUpperCase();
+      if (normScopeStore && tokStore !== normScopeStore) {
+        return { status: 403, data: { success: false, error: 'Cross-tenant session revocation forbidden' } };
+      }
+      markJwtTokenRevoked(clean);
+      return { status: 200, data: { success: true, message: 'Session token revoked successfully' } };
     }
   }
 
@@ -2130,11 +2258,17 @@ export function resetAdminPinWithOtp(ownerEmail, otp, newPin, storeCode, staffId
     return { status: 400, data: { success: false, error: 'Invalid OTP purpose for PIN reset.' } };
   }
 
-  const code = storeCode ? String(storeCode).trim() : generateStoreCode('Default', normEmail);
-  let shop = shopStore.get(code);
+  const requestedCode = storeCode ? String(storeCode).trim() : generateStoreCode('Default', normEmail);
+  let shop = getShopRecord(requestedCode);
+  const code = shop?.storeCode || requestedCode;
   if (shop) {
     const existingOwnerEmail = normalizeEmail(shop.ownerEmail || shop.profile?.ownerEmail || shop.profile?.email || '');
-    if (existingOwnerEmail && existingOwnerEmail !== normEmail) {
+    const hasShopContent = Boolean(
+      existingOwnerEmail ||
+      (shop.profile && Object.keys(shop.profile).length > 0) ||
+      (Array.isArray(shop.staff) && shop.staff.length > 0)
+    );
+    if ((hasShopContent && !existingOwnerEmail) || (existingOwnerEmail && existingOwnerEmail !== normEmail)) {
       return {
         status: 403,
         data: { success: false, error: 'Forbidden: email does not match store owner.' }
@@ -2517,6 +2651,310 @@ export function runAuthSelfTest() {
 
   console.log('[AUTH ENGINE SELF-TEST] 🛡️ All 14 verification vectors verified successfully.');
 }
+
+// ============================================================================
+// UNIFIED TENANT AUTH, RBAC & REQUEST NORMALIZATION GUARD
+// ============================================================================
+
+const PLACEHOLDER_STORE_CODES = new Set(['admin_pos', 'default', 'undefined', 'null', 'none']);
+const VALID_STORE_CODE_REGEX = /^[A-Za-z0-9_-]{3,64}$/;
+
+export function verifyAdminSecretHeader(secret) {
+  const expected = String(process.env.ADMIN_SECRET || '').trim();
+  const provided = String(secret || '').trim();
+  if (!expected || !provided) return false;
+  const digestA = crypto.createHash('sha256').update(expected).digest();
+  const digestB = crypto.createHash('sha256').update(provided).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+/**
+ * Normalizes Express `req` or Netlify Lambda `event` into a uniform request context.
+ */
+export function normalizeRequestContext(reqOrEvent = {}, explicitBody = null, { allowBodyToken = true, allowQueryToken = true } = {}) {
+  const rawHeaders = (reqOrEvent && typeof reqOrEvent.headers === 'object' && reqOrEvent.headers) || {};
+  const headers = {};
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    if (!k) continue;
+    headers[String(k).toLowerCase()] = typeof v === 'string' ? v.trim() : v;
+  }
+
+  const query = (reqOrEvent && (reqOrEvent.query || reqOrEvent.queryStringParameters)) || {};
+
+  let body = {};
+  if (explicitBody && typeof explicitBody === 'object') {
+    body = explicitBody;
+  } else if (reqOrEvent && reqOrEvent.body && typeof reqOrEvent.body === 'object') {
+    body = reqOrEvent.body;
+  } else if (reqOrEvent && typeof reqOrEvent.body === 'string' && reqOrEvent.body.trim()) {
+    try {
+      body = JSON.parse(reqOrEvent.body);
+    } catch (_) {
+      body = {};
+    }
+  }
+
+  let token = headers['authorization'] || headers['x-auth-token'] || headers['x-session-token'] || '';
+  if (!token && allowBodyToken && body && typeof body === 'object') {
+    token = body.authToken || body.token || '';
+  }
+  if (!token && allowQueryToken && query && typeof query === 'object') {
+    token = query.authToken || query.token || '';
+  }
+
+  return {
+    headers,
+    query: query && typeof query === 'object' ? query : {},
+    body: body && typeof body === 'object' ? body : {},
+    params: (reqOrEvent && reqOrEvent.params && typeof reqOrEvent.params === 'object') ? reqOrEvent.params : {},
+    token: typeof token === 'string' ? token.trim() : '',
+    staffToken: typeof headers['x-staff-token'] === 'string' ? headers['x-staff-token'].trim() : '',
+    adminSecret: typeof headers['x-admin-secret'] === 'string' ? headers['x-admin-secret'].trim() : ''
+  };
+}
+
+/**
+ * Resolves and strictly validates target storeCode across headers/body/query/params.
+ * Filters out legacy placeholders ('admin_pos', 'default') when real tenant IDs are present,
+ * and blocks cross-tenant targeting for non-SuperAdmin tokens.
+ */
+export function resolveEffectiveStoreCode(ctx, {
+  targetStoreCode = null,
+  authStoreCode = null,
+  isSuperAdmin = false,
+  requireExplicitTargetStore = false
+} = {}) {
+  const candidateEntries = [
+    { source: 'explicit', value: targetStoreCode },
+    { source: 'body', value: ctx?.body?.storeCode },
+    { source: 'body', value: ctx?.body?.shopId },
+    { source: 'body', value: ctx?.body?.clientId },
+    { source: 'query', value: ctx?.query?.storeCode },
+    { source: 'query', value: ctx?.query?.shopId },
+    { source: 'query', value: ctx?.query?.clientId },
+    { source: 'header', value: ctx?.headers?.['x-shop-id'] },
+    { source: 'header', value: ctx?.headers?.['x-store-code'] },
+    { source: 'header', value: ctx?.headers?.['x-client-id'] }
+  ];
+
+  const validTargets = [];
+  for (const entry of candidateEntries) {
+    if (entry.value === null || entry.value === undefined) continue;
+    const rawStr = String(entry.value).trim();
+    if (!rawStr) continue;
+    if (PLACEHOLDER_STORE_CODES.has(rawStr.toLowerCase())) continue;
+
+    if (!VALID_STORE_CODE_REGEX.test(rawStr)) {
+      return {
+        valid: false,
+        status: 400,
+        error: 'Invalid storeCode format. Must be 3-64 alphanumeric, underscore, or hyphen characters.'
+      };
+    }
+    validTargets.push(rawStr.toUpperCase());
+  }
+
+  if (requireExplicitTargetStore && validTargets.length === 0) {
+    return {
+      valid: false,
+      status: 400,
+      error: 'Valid target storeCode is required.'
+    };
+  }
+
+  const normAuthStore = authStoreCode ? String(authStoreCode).trim().toUpperCase() : '';
+  if (!isSuperAdmin && normAuthStore) {
+    for (const target of validTargets) {
+      if (target !== normAuthStore) {
+        return {
+          valid: false,
+          status: 403,
+          error: `Cross-tenant access forbidden: credential for store [${normAuthStore}] cannot target store [${target}].`
+        };
+      }
+    }
+    return { valid: true, storeCode: normAuthStore, explicitTargets: validTargets };
+  }
+
+  const chosen = validTargets[0] || normAuthStore;
+  return { valid: true, storeCode: chosen, explicitTargets: validTargets };
+}
+
+/**
+ * Authoritative shared Express + Netlify Tenant Authentication & RBAC Guard.
+ */
+export function enforceTenantRbac(reqOrEvent, {
+  parsedBody = null,
+  targetStoreCode = null,
+  requiredPermission = null,
+  allowedPermissions = null,
+  requireStoreCode = true,
+  requireExplicitTargetStore = false,
+  allowGracefulMigration = false,
+  allowBodyToken = true,
+  allowQueryToken = true
+} = {}) {
+  const ctx = normalizeRequestContext(reqOrEvent, parsedBody, { allowBodyToken, allowQueryToken });
+
+  // 1. Platform SuperAdmin override via x-admin-secret (constant-time compared)
+  if (verifyAdminSecretHeader(ctx.adminSecret)) {
+    const storeRes = resolveEffectiveStoreCode(ctx, {
+      targetStoreCode,
+      isSuperAdmin: true,
+      requireExplicitTargetStore
+    });
+    if (!storeRes.valid) {
+      return { authorized: false, status: storeRes.status, error: storeRes.error, staffTokenInvalid: false };
+    }
+    return {
+      authorized: true,
+      status: 200,
+      storeCode: storeRes.storeCode || 'PLATFORM',
+      role: 'SuperAdmin',
+      primaryRole: 'SuperAdmin',
+      isSuperAdmin: true,
+      elevatedMenu: true,
+      viaAdminSecret: true,
+      user: { role: 'SuperAdmin', storeCode: storeRes.storeCode || 'PLATFORM' },
+      staff: null,
+      refreshedToken: null
+    };
+  }
+
+  // 2. Primary shop JWT / active session verification (unauthenticated -> 401)
+  const authResult = verifyTenantAuthorization({
+    token: ctx.token,
+    targetStoreCode: null,
+    allowGracefulMigration
+  });
+
+  if (!authResult.authorized) {
+    return {
+      authorized: false,
+      status: authResult.status || 401,
+      error: authResult.error || 'Authentication required.',
+      staffTokenInvalid: false
+    };
+  }
+
+  const primaryRole = normalizeBackendRole(authResult.user?.role || 'Cashier');
+  const isSuperAdmin = primaryRole === 'SuperAdmin';
+  const rawAuthStore = authResult.storeCode || authResult.user?.storeCode || '';
+  const authStore = String(rawAuthStore).trim().toUpperCase();
+
+  // Fail-closed: non-SuperAdmin credentials MUST be bound to a concrete valid storeCode
+  if (!isSuperAdmin && requireStoreCode && (!authStore || !VALID_STORE_CODE_REGEX.test(authStore) || PLACEHOLDER_STORE_CODES.has(authStore.toLowerCase()))) {
+    return {
+      authorized: false,
+      status: 403,
+      error: 'Authenticated credential lacks a valid tenant storeCode.',
+      staffTokenInvalid: false
+    };
+  }
+
+  // 3. Enforce single-tenant store isolation across explicit params/headers/body/query
+  const storeRes = resolveEffectiveStoreCode(ctx, {
+    targetStoreCode,
+    authStoreCode: authStore,
+    isSuperAdmin,
+    requireExplicitTargetStore
+  });
+  if (!storeRes.valid) {
+    return {
+      authorized: false,
+      status: storeRes.status,
+      error: storeRes.error,
+      staffTokenInvalid: false
+    };
+  }
+
+  const effectiveStoreCode = storeRes.storeCode || (isSuperAdmin ? 'PLATFORM' : authStore);
+
+  // 4. Verify optional secondary signed staff session token (x-staff-token) & clamp role
+  let effectiveRole = primaryRole;
+  let staffPayload = null;
+  let elevatedMenu = isSuperAdmin;
+  const permList = Array.isArray(allowedPermissions) && allowedPermissions.length > 0
+    ? allowedPermissions.filter(Boolean)
+    : (requiredPermission ? [requiredPermission] : []);
+
+  if (ctx.staffToken && !isSuperAdmin) {
+    const staffCheck = verifyStaffSessionToken(ctx.staffToken, effectiveStoreCode);
+    if (!staffCheck.valid) {
+      return {
+        authorized: false,
+        status: 401,
+        staffTokenInvalid: true,
+        error: staffCheck.error || 'Staff session token is invalid or expired.'
+      };
+    }
+    const signedRole = normalizeBackendRole(staffCheck.role || 'Cashier');
+    const signedRank = ROLE_HIERARCHY_RANK[signedRole] || 0;
+    const primaryRank = ROLE_HIERARCHY_RANK[primaryRole] || 0;
+    if (signedRank > primaryRank) {
+      return {
+        authorized: false,
+        status: 403,
+        error: `Access denied: Signed staff role [${signedRole}] cannot exceed shop token role [${primaryRole}].`,
+        staffTokenInvalid: false
+      };
+    }
+    staffPayload = staffCheck.payload || null;
+    effectiveRole = signedRole;
+    elevatedMenu = staffPayload?.elevatedMenu === true;
+  } else if (!isSuperAdmin && permList.length > 0 && process.env.REQUIRE_SIGNED_STAFF_TOKEN === 'true') {
+    return {
+      authorized: false,
+      status: 401,
+      staffTokenInvalid: true,
+      error: 'Signed staff session token required. Please re-enter your staff PIN.'
+    };
+  } else if (!isSuperAdmin && ctx.headers?.['x-staff-role']) {
+    // Graceful mid-shift downward clamp only (never escalate above primaryRole)
+    const headerRole = normalizeBackendRole(ctx.headers['x-staff-role']);
+    const headerRank = ROLE_HIERARCHY_RANK[headerRole] || 0;
+    const primaryRank = ROLE_HIERARCHY_RANK[primaryRole] || 0;
+    if (headerRank > 0 && headerRank < primaryRank) {
+      effectiveRole = headerRole;
+    }
+  }
+
+  // 5. Evaluate permission allowlist / requirement
+  if (permList.length > 0 && !isSuperAdmin) {
+    const hasAccess = permList.some((perm) => (
+      hasRolePermission(effectiveRole, perm) ||
+      (perm === 'manage_menu' && elevatedMenu)
+    ));
+    if (!hasAccess) {
+      return {
+        authorized: false,
+        status: 403,
+        error: `Role '${effectiveRole}' lacks required permission (${permList.join(' or ')}).`,
+        staffTokenInvalid: false
+      };
+    }
+  }
+
+  return {
+    authorized: true,
+    status: 200,
+    storeCode: effectiveStoreCode,
+    role: effectiveRole,
+    primaryRole,
+    isSuperAdmin,
+    elevatedMenu,
+    viaAdminSecret: false,
+    user: authResult.user,
+    staff: staffPayload,
+    refreshedToken: authResult.refreshedToken || null
+  };
+}
+
+export {
+  validateNetworkPrinterTarget,
+  resolveAndValidateNetworkPrinterTarget,
+  validateGoogleSheetsWebhookUrl
+} from './network-guard.js';
 
 // Execute self-test on load to guarantee module integrity
 runAuthSelfTest();

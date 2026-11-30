@@ -314,6 +314,9 @@ async function runAdversarialHardwareSuite() {
   try {
     process.env.NODE_ENV = 'test';
     const { app } = await import('../server.js');
+    const { createSignedAuthToken } = await import('../server/auth-service.js');
+    const hwTok = createSignedAuthToken({ storeCode: 'SHOP_HW_RES', email: 'hw@billnawcafe.com', role: 'Cashier' });
+    const hwHeaders = { 'Content-Type': 'application/json', authorization: `Bearer ${hwTok}` };
 
     const receivedPackets = [];
     const tcpServer = net.createServer((sock) => {
@@ -331,7 +334,7 @@ async function runAdversarialHardwareSuite() {
         promises.push(
           fetch(`http://127.0.0.1:${expressPort}/api/print/network`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: hwHeaders,
             body: JSON.stringify({
               host: '127.0.0.1',
               port: tcpPort,
@@ -360,12 +363,14 @@ async function runAdversarialHardwareSuite() {
   try {
     process.env.NODE_ENV = 'test';
     const { app } = await import('../server.js');
+    const { createSignedAuthToken } = await import('../server/auth-service.js');
+    const hwTok5 = createSignedAuthToken({ storeCode: 'SHOP_HW_RES', email: 'hw@billnawcafe.com', role: 'Cashier' });
     const expressServer = app.listen(0);
     const expressPort = expressServer.address().port;
     try {
       const res = await fetch(`http://127.0.0.1:${expressPort}/api/print/network`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', authorization: `Bearer ${hwTok5}` },
         body: JSON.stringify({
           host: '127.0.0.1',
           port: 59992,
