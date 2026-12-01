@@ -1129,6 +1129,7 @@ function toggleStockUnlimited() {
     activeAdjustingItem.updatedAt = Date.now();
     persistMenu();
     renderMenuUI();
+    if (typeof renderMenuCatalogUI === 'function') renderMenuCatalogUI();
     closeQuickAdjustStockModal();
     showToast(`${itemName} stock set to Unlimited.`, 'success');
 }
@@ -1162,6 +1163,7 @@ function saveQuickStockAdjustment() {
 
     persistMenu();
     renderMenuUI();
+    if (typeof renderMenuCatalogUI === 'function') renderMenuCatalogUI();
     closeQuickAdjustStockModal();
     showToast(`Updated ${itemName} stock to ${finalQty}.`, 'success');
 }
@@ -1936,6 +1938,7 @@ function addMenuItem(bypassRoleCheck = false) {
                     gstRate,
                     trackStock,
                     stockQty,
+                    stock: stockQty,
                     cuisine,
                     servingStyle,
                     dietary,
@@ -1958,6 +1961,7 @@ function addMenuItem(bypassRoleCheck = false) {
                     gstRate,
                     trackStock,
                     stockQty,
+                    stock: stockQty,
                     cuisine,
                     servingStyle,
                     dietary,
@@ -1982,6 +1986,7 @@ function addMenuItem(bypassRoleCheck = false) {
                     gstRate,
                     trackStock,
                     stockQty,
+                    stock: stockQty,
                     cuisine,
                     servingStyle,
                     dietary,
@@ -2005,6 +2010,7 @@ function addMenuItem(bypassRoleCheck = false) {
                     gstRate,
                     trackStock,
                     stockQty,
+                    stock: stockQty,
                     cuisine,
                     servingStyle,
                     dietary,

@@ -934,6 +934,10 @@ window.modifyQty = modifyQty;
 
 function clearTable() {
     if(confirm("Clear this entire order?")) {
+        if (_tablePersistDebounceTimer) {
+            clearTimeout(_tablePersistDebounceTimer);
+            _tablePersistDebounceTimer = null;
+        }
         const nowTs = Date.now();
         const currentTName = typeof getTableName === 'function' ? getTableName(activeTable) : `Table ${activeTable}`;
         tablesInfo[activeTable] = { items: [], status: 'empty', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, clearedAt: nowTs, updatedAt: nowTs };
@@ -2944,6 +2948,10 @@ async function confirmCheckout() {
         }
         if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
         if (typeof deductInventoryForOrder === 'function') deductInventoryForOrder(newOrder);
+        if (_tablePersistDebounceTimer) {
+            clearTimeout(_tablePersistDebounceTimer);
+            _tablePersistDebounceTimer = null;
+        }
         const settledAtTs = Date.now();
         tablesInfo[activeTable] = { items: [], status: 'empty', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, clearedAt: settledAtTs, updatedAt: settledAtTs }; 
         persistTables();

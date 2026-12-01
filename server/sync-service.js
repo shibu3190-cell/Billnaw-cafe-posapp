@@ -525,6 +525,9 @@ export function mergeTableEntry(existingTable, incomingTable) {
     if (existingItems.length > 0 && existingTs !== null && (isUntimestampedBootSlot || (incomingTs !== null && incomingTs < existingTs))) {
       return { ...existingTable };
     }
+    if (existingItems.length === 0 && (isUntimestampedBootSlot || (incomingTs !== null && existingTs !== null && incomingTs <= existingTs))) {
+      return { ...existingTable };
+    }
     return {
       ...incomingTable,
       id: incomingTable.id ?? existingTable.id,
@@ -896,6 +899,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
   }
 
   let mergedTables = null;
+  let existingTablesBeforeMerge = null;
   let usePerTableDotMask = false;
   let perTableMaskKeys = [];
   if (hasTablesPayload) {
@@ -919,6 +923,9 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
       const existingTablesRaw = (cachedStore?._quotaFallbackActive && cachedStore.tables)
         ? cachedStore.tables
         : (existingRootFields?.tables ? firestoreValueToJson(existingRootFields.tables) : (cachedStore?.tables || {}));
+      existingTablesBeforeMerge = (existingTablesRaw && typeof existingTablesRaw === 'object' && !Array.isArray(existingTablesRaw))
+        ? existingTablesRaw
+        : {};
       mergedTables = {};
       if (existingTablesRaw && typeof existingTablesRaw === 'object' && !Array.isArray(existingTablesRaw)) {
         for (const [eKey, eVal] of Object.entries(existingTablesRaw)) {
@@ -1485,23 +1492,69 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
   }
 
   // 3. Sync Tables Subcollection (/{collection}/{storeCode}/tables/{tableId})
+  // Preserve valid client LWW updatedAt/clearedAt/savedTime (never stamp server UTC onto untimestamped boot slots,
+  // clamp far-future client clocks), and skip re-patching semantically unchanged tables on bulk uploads.
   if (hasTablesPayload) {
-    for (const [tId, tData] of Object.entries(payload.tables)) {
-      if (!isSafeTableId(tId)) continue;
-      if (tData !== undefined && tData !== null && !Array.isArray(tData)) {
-        const mergedTData = (mergedTables && Object.prototype.hasOwnProperty.call(mergedTables, tId)) ? mergedTables[tId] : tData;
-        const tableDocUrl = `${base}/${collection}/${encodeURIComponent(code)}/tables/${encodeURIComponent(tId)}`;
-        const itemPayload = (typeof mergedTData === 'object' && !Array.isArray(mergedTData))
-          ? { id: String(tId), ...mergedTData, updatedAt: timestamp }
-          : { id: String(tId), status: mergedTData, updatedAt: timestamp };
-        postRootTasks.push(
-          fetchWithTimeout(tableDocUrl, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ fields: jsonToFirestoreFields(itemPayload) })
-          }).catch(() => null)
-        );
+    const _tableSemanticKey = (tbl) => {
+      if (!tbl || typeof tbl !== 'object' || Array.isArray(tbl)) return String(tbl ?? '');
+      const items = Array.isArray(tbl.items) ? tbl.items.map(it => ({
+        id: it?.id ?? null,
+        name: it?.name ?? '',
+        qty: Number(it?.qty ?? it?.quantity ?? 0),
+        price: Number(it?.price ?? 0),
+        qtyKotPrinted: Number(it?.qtyKotPrinted ?? 0)
+      })) : [];
+      return JSON.stringify({
+        status: tbl.status || '',
+        items,
+        updatedAt: tbl.updatedAt ?? null,
+        clearedAt: tbl.clearedAt ?? null,
+        savedTime: tbl.savedTime ?? null,
+        readyForBillingTime: tbl.readyForBillingTime ?? null,
+        readyForBillingBy: tbl.readyForBillingBy ?? null,
+        addonAddedAt: tbl.addonAddedAt ?? null,
+        notes: tbl.notes || '',
+        discount: tbl.discount || null
+      });
+    };
+    const incomingTableEntries = Object.entries(payload.tables).filter(
+      ([tId, tData]) => isSafeTableId(tId) && tData !== undefined && tData !== null && !Array.isArray(tData)
+    );
+    const isBulkTableUpload = incomingTableEntries.length > 5 && existingTablesBeforeMerge !== null;
+    const maxAllowedFutureMs = Date.now() + 86400000;
+    for (const [tId, tData] of incomingTableEntries) {
+      const mergedTData = (mergedTables && Object.prototype.hasOwnProperty.call(mergedTables, tId)) ? mergedTables[tId] : tData;
+      if (isBulkTableUpload && Object.prototype.hasOwnProperty.call(existingTablesBeforeMerge, tId)) {
+        try {
+          if (_tableSemanticKey(existingTablesBeforeMerge[tId]) === _tableSemanticKey(mergedTData)) {
+            continue;
+          }
+        } catch (_) {}
       }
+      const tableDocUrl = `${base}/${collection}/${encodeURIComponent(code)}/tables/${encodeURIComponent(tId)}`;
+      let itemPayload;
+      if (typeof mergedTData === 'object' && !Array.isArray(mergedTData)) {
+        const rawTableTs = mergedTData.updatedAt ?? mergedTData.clearedAt ?? mergedTData.savedTime;
+        const parsedTableTs = parseComparableTimestamp(rawTableTs);
+        const safeUpdatedAt = (parsedTableTs !== null && parsedTableTs <= maxAllowedFutureMs)
+          ? rawTableTs
+          : (parsedTableTs !== null ? timestamp : undefined);
+        itemPayload = { id: String(tId), ...mergedTData, _syncedAt: timestamp };
+        if (safeUpdatedAt !== undefined) {
+          itemPayload.updatedAt = safeUpdatedAt;
+        } else {
+          delete itemPayload.updatedAt;
+        }
+      } else {
+        itemPayload = { id: String(tId), status: mergedTData, _syncedAt: timestamp };
+      }
+      postRootTasks.push(
+        fetchWithTimeout(tableDocUrl, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fields: jsonToFirestoreFields(itemPayload) })
+        }).catch(() => null)
+      );
     }
   }
 

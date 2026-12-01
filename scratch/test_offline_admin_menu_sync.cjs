@@ -54,7 +54,11 @@ test("SYNC-03: flushOfflineSyncQueue updates menu_meta/version and broadcasts ME
 });
 
 test("SYNC-04: persistCategories monotonically bumps menuVersion and notifies menu_meta and mesh", () => {
-    assert.ok(coreCode.includes("const currentVer = Number(localStorage.getItem('billnaw_menu_version')"), "Must read currentVer in persistCategories");
+    assert.ok(
+        coreCode.includes("const currentVer = Number(localStorage.getItem('billnaw_menu_version')") ||
+        coreCode.includes("const currentVer = Math.max(\n        Number(localStorage.getItem('billnaw_menu_version')"),
+        "Must read currentVer in persistCategories"
+    );
     assert.ok(coreCode.includes("const newVersion = currentVer + 1;"), "Must increment version in persistCategories");
     assert.ok(coreCode.includes("type: 'CATEGORIES_UPDATED'"), "Must post CATEGORIES_UPDATED to posMeshChannel");
     assert.ok(coreCode.includes("itemCount: (Array.isArray(window.menuItems)"), "Must pass itemCount to menu_meta in persistCategories");

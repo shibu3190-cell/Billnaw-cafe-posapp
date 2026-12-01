@@ -2068,6 +2068,11 @@ app.post('/api/sync/store-data', async (req, res) => {
     const hasOperationalPayload = (
       tables !== undefined ||
       kots !== undefined ||
+      menu !== undefined ||
+      categories !== undefined ||
+      menuVersion !== undefined ||
+      deletedMenuIds !== undefined ||
+      deletedMenuNames !== undefined ||
       history !== undefined ||
       customers !== undefined ||
       expenses !== undefined ||

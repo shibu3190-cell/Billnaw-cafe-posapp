@@ -854,6 +854,7 @@ function lockTerminal(notify = true) {
     clearSignedStaffTokens();
     try {
         sessionStorage.removeItem('billnaw_admin_pin_auth_until');
+        sessionStorage.removeItem('billnaw_active_staff');
         localStorage.removeItem('billnaw_active_staff');
         localStorage.setItem('billnaw_terminal_locked', 'true');
     } catch (e) {}
@@ -1028,6 +1029,7 @@ function lockTerminalByRemote(lockedSession) {
     clearSignedStaffTokens();
     try {
         sessionStorage.removeItem('billnaw_admin_pin_auth_until');
+        sessionStorage.removeItem('billnaw_active_staff');
         localStorage.removeItem('billnaw_current_session_id');
         localStorage.removeItem('billnaw_active_staff');
         localStorage.removeItem('billnaw_last_staff_id');
@@ -2074,6 +2076,8 @@ async function loginAsAdmin() {
             localStorage.setItem('billnaw_current_session_id', sessionId);
             localStorage.setItem('billnaw_active_staff', JSON.stringify(adminStaff));
             localStorage.setItem('billnaw_last_staff_id', String(adminStaff.id));
+            localStorage.setItem('billnaw_pin_verified_at', Date.now().toString());
+            localStorage.removeItem('billnaw_terminal_locked');
         } catch (e) {}
 
         const nowIso = new Date().toISOString();
@@ -2112,11 +2116,26 @@ async function loginAsAdmin() {
             startSessionHeartbeat(sessionRecord);
         }
 
-        document.getElementById('loginOverlay').style.display = 'none'; 
-        if(document.getElementById('adminPinInput')) document.getElementById('adminPinInput').value = ''; 
+        const loginOv = document.getElementById('loginOverlay');
+        if (loginOv) loginOv.style.display = 'none';
+        if(document.getElementById('adminPinInput')) document.getElementById('adminPinInput').value = '';
+        if (typeof cacheStaffAccessProfile === 'function') {
+            try { cacheStaffAccessProfile(adminStaff); } catch (_) {}
+        }
+        try { localStorage.setItem('billnaw_station_profile', 'ADMIN'); } catch (_) {}
+        if (typeof applyStationProfileRestrictions === 'function') {
+            try { applyStationProfileRestrictions(); } catch (_) {}
+        }
         enforcePermissions(); 
         if (typeof updateStaffTopbarDisplay === 'function') updateStaffTopbarDisplay(adminStaff.name, 'Admin');
-        requestSignedStaffToken(adminStaff, inputVal).catch(() => {});
+        if (typeof attachFirestoreListener === 'function') {
+            try { attachFirestoreListener(); } catch (_) {}
+        }
+        Promise.resolve(requestSignedStaffToken(adminStaff, inputVal)).then(() => {
+            if (typeof flushOfflineSyncQueue === 'function') {
+                flushOfflineSyncQueue(true).catch(() => {});
+            }
+        }).catch(() => {});
         showToast("Admin Access Granted"); 
     } else { 
         showToast("Incorrect PIN!"); 
@@ -2183,6 +2202,7 @@ async function logoutStaff() {
         localStorage.removeItem('billnaw_active_staff');
         localStorage.removeItem('billnaw_staff_access_cache');
         localStorage.removeItem('billnaw_last_staff_id');
+        sessionStorage.removeItem('billnaw_active_staff');
         sessionStorage.removeItem('billnaw_admin_pin_auth_until');
     } catch (e) {}
 

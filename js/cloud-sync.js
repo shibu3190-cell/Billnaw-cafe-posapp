@@ -108,11 +108,13 @@ function showStaffProfileSelector(shopName = '', options = {}) {
     // Reset any stale inline PIN prompt so user picks a profile cleanly
     _cancelStaffPinEntry();
 
-    // Hide the "Skip" link whenever terminal is locked / requires fresh PIN verification (prevents post-login / post-upgrade PIN bypass)
+    // Hide the "Skip" link whenever terminal is locked or 24h PIN shift expired (prevents post-login / post-upgrade / expired-shift PIN bypass)
     const skipBtn = overlay.querySelector('button[onclick*="hideStaffProfileSelector"]');
+    const pinVerifiedRaw = (typeof localStorage !== 'undefined') ? localStorage.getItem('billnaw_pin_verified_at') : null;
+    const isShiftPinValid = Boolean(pinVerifiedRaw && (Date.now() - Number(pinVerifiedRaw)) < (24 * 60 * 60 * 1000));
     const mustVerifyPin = (typeof localStorage !== 'undefined') && (
         localStorage.getItem('billnaw_terminal_locked') === 'true' ||
-        !localStorage.getItem('billnaw_pin_verified_at')
+        !isShiftPinValid
     );
     if (skipBtn) {
         skipBtn.style.display = mustVerifyPin ? 'none' : '';
@@ -128,9 +130,11 @@ function showStaffProfileSelector(shopName = '', options = {}) {
 }
 
 function hideStaffProfileSelector(force = false) {
+    const pinVerifiedRaw = (typeof localStorage !== 'undefined') ? localStorage.getItem('billnaw_pin_verified_at') : null;
+    const isShiftPinValid = Boolean(pinVerifiedRaw && (Date.now() - Number(pinVerifiedRaw)) < (24 * 60 * 60 * 1000));
     const mustVerifyPin = !force && (typeof localStorage !== 'undefined') && (
         localStorage.getItem('billnaw_terminal_locked') === 'true' ||
-        !localStorage.getItem('billnaw_pin_verified_at')
+        !isShiftPinValid
     );
     if (mustVerifyPin) {
         if (typeof showToast === 'function') {
@@ -324,7 +328,11 @@ async function confirmStaffProfilePin() {
             }
             activateStaffProfileSession(targetStaff);
             if (typeof requestSignedStaffToken === 'function') {
-                requestSignedStaffToken(targetStaff, enteredPin).catch(() => {});
+                Promise.resolve(requestSignedStaffToken(targetStaff, enteredPin)).then(() => {
+                    if (typeof flushOfflineSyncQueue === 'function') {
+                        flushOfflineSyncQueue(true).catch(() => {});
+                    }
+                }).catch(() => {});
             }
         } else {
             if (typeof showToast === 'function') showToast("Incorrect PIN / OTP. Please try again.", "error");
@@ -444,6 +452,9 @@ function activateStaffProfileSession(staff, options = {}) {
     }
     if (typeof enforcePermissions === 'function') {
         enforcePermissions();
+    }
+    if (typeof attachFirestoreListener === 'function') {
+        try { attachFirestoreListener(); } catch (_) {}
     }
 
     if (typeof showToast === 'function') {

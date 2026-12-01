@@ -2754,6 +2754,9 @@ function applySubscriptionStatus(subscription) {
                 localStorage.removeItem('billnaw_current_session_id');
                 localStorage.setItem('billnaw_terminal_locked', 'true');
             }
+            if (typeof sessionStorage !== 'undefined') {
+                sessionStorage.removeItem('billnaw_active_staff');
+            }
         } catch (e) {}
         isTerminalLocked = true;
         window.isTerminalLocked = true;
@@ -5238,13 +5241,20 @@ async function _readOfflineSyncQueueMapWithIdbFallback() {
     const localMap = readOfflineSyncQueueMap();
     if (localMap && Object.keys(localMap).length > 0) return localMap;
     if (typeof idb !== 'undefined' && idb && typeof idb.get === 'function') {
+        let idbTimer = null;
         try {
-            const idbQueue = await idb.get('billnaw_offline_sync_queue_backup');
+            const idbQueue = await Promise.race([
+                idb.get('billnaw_offline_sync_queue_backup'),
+                new Promise((resolve) => { idbTimer = setTimeout(() => resolve(null), 1500); })
+            ]);
             if (idbQueue && typeof idbQueue === 'object' && Object.keys(idbQueue).length > 0) {
                 _inMemoryOfflineQueueMap = { ...idbQueue };
                 return { ...idbQueue };
             }
-        } catch (_) {}
+        } catch (_) {
+        } finally {
+            if (idbTimer) clearTimeout(idbTimer);
+        }
     }
     return {};
 }
@@ -5393,9 +5403,21 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
             }
             const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
             const isPinElevated = pinAuthUntil > Date.now();
-            const activeStaffObj = (typeof window !== 'undefined' && 'currentStaff' in window)
+            let activeStaffObj = (typeof window !== 'undefined' && 'currentStaff' in window)
                 ? window.currentStaff
                 : (typeof currentStaff !== 'undefined' ? currentStaff : null);
+            if (!activeStaffObj || !activeStaffObj.role) {
+                try {
+                    const storedActiveRaw = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_active_staff')) ||
+                        (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_active_staff')) || '';
+                    if (storedActiveRaw) {
+                        const parsedActive = JSON.parse(storedActiveRaw);
+                        if (parsedActive && parsedActive.role) {
+                            activeStaffObj = parsedActive;
+                        }
+                    }
+                } catch (_) {}
+            }
             const hasActiveStaff = Boolean(activeStaffObj && activeStaffObj.role);
             const storedStaffRaw = (typeof localStorage !== 'undefined') ? localStorage.getItem('billnaw_store_staff') : '';
             let hasStoredStaff = false;
@@ -5706,8 +5728,8 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
         return await doSync(activeStoreCode);
     } else {
         if (backendSyncTimers[activeStoreCode]) clearTimeout(backendSyncTimers[activeStoreCode]);
-        // Coalesce rapid non-critical taps longer (1200ms) when real-time Firestore SDK is active to eliminate double-write storms
-        const debounceMs = (typeof window !== 'undefined' && window.firestoreDB) ? 1200 : 350;
+        // Coalesce rapid non-critical taps: 250ms when Backend REST is the primary live writer, 1200ms only during dual SDK writes
+        const debounceMs = (typeof _shouldDirectWriteFirestoreSdk === 'function' && _shouldDirectWriteFirestoreSdk()) ? 1200 : 250;
         backendSyncTimers[activeStoreCode] = setTimeout(() => doSync(activeStoreCode), debounceMs);
         return true;
     }
@@ -6136,12 +6158,29 @@ function persistTables() {
     if (changedKeys.length === 0 && hadPrevCache) {
         return;
     }
-    const deltaPayload = changedKeys.length > 0 ? changedTables : tablesInfo;
+    let deltaPayload = changedKeys.length > 0 ? changedTables : tablesInfo;
+    // On first write before _lastPersistedTableState is seeded, avoid spraying untouched untimestamped empty boot slots
+    if (!hadPrevCache && deltaPayload && typeof deltaPayload === 'object' && Object.keys(deltaPayload).length > 5) {
+        const meaningfulDelta = {};
+        for (const [tId, tbl] of Object.entries(deltaPayload)) {
+            if (!tbl || typeof tbl !== 'object') continue;
+            const hasItems = Array.isArray(tbl.items) && tbl.items.length > 0;
+            const hasTimestamp = Boolean(tbl.updatedAt || tbl.clearedAt || tbl.savedTime);
+            const isNonEmptyStatus = Boolean(tbl.status && tbl.status !== 'empty' && tbl.status !== 'vacant');
+            if (hasItems || hasTimestamp || isNonEmptyStatus) {
+                meaningfulDelta[tId] = tbl;
+            }
+        }
+        if (Object.keys(meaningfulDelta).length > 0) {
+            deltaPayload = meaningfulDelta;
+        }
+    }
     const syncIso = new Date().toISOString();
     _lastSelfWriteUpdatedAt = syncIso;
 
     // 1. Lightweight per-table subcollection docs (only when Backend REST sync is unavailable or dual-write explicitly enabled)
-    if (_shouldDirectWriteFirestoreSdk()) {
+    const directSdkActive = _shouldDirectWriteFirestoreSdk();
+    if (directSdkActive) {
         _syncTablesSubcollectionDocs(deltaPayload);
         const storeDocRef = getStoreDocRef();
         if (storeDocRef) {
@@ -6153,9 +6192,9 @@ function persistTables() {
         }
     }
 
-    // 2. Backend REST delta sync (NEVER re-upload shopProfile/logo on table taps; coalesce rapid item taps)
+    // 2. Backend REST delta sync (immediate when REST is the primary live writer or on table clear/status change)
     if (typeof dispatchBackendStoreSync === 'function') {
-        const sendImmediate = hasClearedOrStatusChange || !(typeof window !== 'undefined' && window.firestoreDB);
+        const sendImmediate = hasClearedOrStatusChange || !directSdkActive;
         dispatchBackendStoreSync({ tables: deltaPayload }, sendImmediate);
     }
 
@@ -6299,8 +6338,13 @@ function persistMenu() {
     const deletedIds = (typeof getDeletedMenuItemIds === 'function') ? getDeletedMenuItemIds() : [];
     const deletedNames = (typeof getDeletedMenuItemNames === 'function') ? getDeletedMenuItemNames() : [];
 
-    // Monotonic Menu Version Bump for Zero-Lag Cross-Device Invalidation
-    const currentVer = Number(localStorage.getItem('billnaw_menu_version') || (shopProfile && shopProfile.menuVersion) || 1);
+    // Monotonic Menu Version Bump for Zero-Lag Cross-Device Invalidation (epoch-safe across devices)
+    const currentVer = Math.max(
+        Number(localStorage.getItem('billnaw_menu_version') || 0) || 0,
+        Number((shopProfile && shopProfile.menuVersion) || 0) || 0,
+        Number((typeof window !== 'undefined' && window.currentMenuVersion) || 0) || 0,
+        1
+    );
     const newVersion = currentVer + 1;
     localStorage.setItem('billnaw_menu_version', String(newVersion));
     if (shopProfile) shopProfile.menuVersion = newVersion;
@@ -6363,7 +6407,12 @@ window.persistMenu = persistMenu;
 
 function persistCategories() { 
     idb.set('cafe_categories', menuCategories); 
-    const currentVer = Number(localStorage.getItem('billnaw_menu_version') || (shopProfile && shopProfile.menuVersion) || 1);
+    const currentVer = Math.max(
+        Number(localStorage.getItem('billnaw_menu_version') || 0) || 0,
+        Number((shopProfile && shopProfile.menuVersion) || 0) || 0,
+        Number((typeof window !== 'undefined' && window.currentMenuVersion) || 0) || 0,
+        1
+    );
     const newVersion = currentVer + 1;
     localStorage.setItem('billnaw_menu_version', String(newVersion));
     if (shopProfile) shopProfile.menuVersion = newVersion;
@@ -9298,6 +9347,16 @@ async function initDatabase() {
             tablesInfo[i] = { items: [], status: 'empty', savedTime: null, lastReminder: null };
         }
     }
+    if (tablesInfo && typeof tablesInfo === 'object' && typeof _computeTableSyncHash === 'function') {
+        for (const [tId, tbl] of Object.entries(tablesInfo)) {
+            if (!tbl || typeof tbl !== 'object') continue;
+            _lastPersistedTableState[tId] = {
+                hasItems: Array.isArray(tbl.items) && tbl.items.length > 0,
+                status: tbl.status || '',
+                hash: _computeTableSyncHash(tbl)
+            };
+        }
+    }
     const storedCustomers = await idb.get('cafe_customers');
     if (storedCustomers && Array.isArray(storedCustomers)) {
         customersList = storedCustomers;
@@ -9489,8 +9548,12 @@ function initStaffSystem() {
         const savedStaffRaw = localStorage.getItem('billnaw_active_staff');
         if (savedStaffRaw) {
             const savedStaff = JSON.parse(savedStaffRaw);
-            const found = staffList.find(s => s.id === savedStaff.id);
-            if (found && found.status !== 'Inactive') {
+            const hasSavedId = savedStaff && savedStaff.id !== undefined && savedStaff.id !== null && String(savedStaff.id).trim() !== '';
+            const found = hasSavedId
+                ? staffList.find(s => s && s.id !== undefined && s.id !== null && String(s.id) === String(savedStaff.id))
+                : null;
+            const inactiveStatuses = new Set(['inactive', 'suspended', 'disabled', 'revoked']);
+            if (found && !inactiveStatuses.has(String(found.status || '').trim().toLowerCase())) {
                 currentStaff = found;
                 selectedLoginStaffId = found.id;
             }

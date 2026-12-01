@@ -336,13 +336,16 @@ async function test(name, fn) {
   // -------------------------------------------------------------------------
   // P1-6: Production Rollout & Edge-Case Hardening (?v=3008, 429 stock, IDB multi-write, deleted-item guard)
   // -------------------------------------------------------------------------
-  await test('P1-6a: PWA cache version bumped to ?v=3008 / v4.2.0 and synced across index.html, service-worker.js, and public/sw.js', () => {
+  await test('P1-6a: PWA cache version bumped (>= ?v=3008 / >= v4.2.0) and synced across index.html, service-worker.js, and public/sw.js', () => {
     const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
     const swJs = fs.readFileSync(path.join(ROOT, 'service-worker.js'), 'utf8');
     const pubSwJs = fs.readFileSync(path.join(ROOT, 'public/sw.js'), 'utf8');
-    assert.ok(indexHtml.includes('js/core.js?v=3008') && indexHtml.includes('js/pos.js?v=3008'), 'index.html must reference ?v=3008');
+    const assetVerMatch = swJs.match(/ASSET_VER\s*=\s*'(\d+)'/);
+    assert.ok(assetVerMatch && Number(assetVerMatch[1]) >= 3008, 'service-worker.js ASSET_VER must be >= 3008');
+    const ver = assetVerMatch[1];
+    assert.ok(indexHtml.includes(`js/core.js?v=${ver}`) && indexHtml.includes(`js/pos.js?v=${ver}`), `index.html must reference ?v=${ver}`);
     assert.ok(!indexHtml.includes('?v=3007'), 'Stale ?v=3007 references must be removed from index.html');
-    assert.ok(swJs.includes("CACHE_VERSION = 'billnaw-pos-shell-v4.2.0'") && swJs.includes("ASSET_VER = '3008'"), 'service-worker.js must be bumped to v4.2.0 / 3008');
+    assert.ok(/CACHE_VERSION = 'billnaw-pos-shell-v4\.[2-9]\.\d+'/.test(swJs), 'service-worker.js CACHE_VERSION must be >= v4.2.0');
     assert.strictEqual(swJs, pubSwJs, 'public/sw.js must be byte-identical to service-worker.js');
   });
 
