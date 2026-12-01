@@ -750,6 +750,10 @@ function addToCart(itemId, event) {
     const itemsPool = (typeof menuItems !== 'undefined' && Array.isArray(menuItems) && menuItems.length > 0) ? menuItems : (window.menuItems || []);
     const menuItem = itemsPool.find(m => String(m.id) === String(itemId)); 
     if(!menuItem || !tInfo) return;
+    if (menuItem.isDeleted === true || menuItem.isAvailable === false || menuItem.is_active === false) {
+        if (typeof showToast === 'function') showToast(`⚠️ ${menuItem.name || 'Item'} is unavailable or removed from menu.`);
+        return;
+    }
     const existing = tInfo.items.find(i => String(i.id) === String(itemId) || (i.name && menuItem.name && i.name === menuItem.name));
     if (menuItem.trackStock && (existing ? existing.qty + 1 : 1) > menuItem.stockQty) return showToast(`Only ${menuItem.stockQty} left!`);
     if (existing) {
@@ -792,6 +796,11 @@ function modifyQty(itemId, delta, event) {
     const itemsPool = (typeof menuItems !== 'undefined' && Array.isArray(menuItems) && menuItems.length > 0) ? menuItems : (window.menuItems || []);
     const menuItem = itemsPool.find(m => String(m.id) === String(itemId));
     if (item) {
+        const isRemotelyDeleted = !menuItem && itemsPool.length > 0;
+        if (delta > 0 && (isRemotelyDeleted || (menuItem && (menuItem.isDeleted === true || menuItem.isAvailable === false || menuItem.is_active === false)))) {
+            if (typeof showToast === 'function') showToast(`⚠️ ${(menuItem && menuItem.name) || item.name || 'Item'} is unavailable or removed from menu.`);
+            return;
+        }
         if (delta > 0 && menuItem && menuItem.trackStock && (item.qty + delta) > menuItem.stockQty) return showToast(`Only ${menuItem.stockQty} left!`);
         item.qty += delta; 
         if (typeof item.qtyKotPrinted === 'number' && item.qtyKotPrinted > item.qty) {

@@ -1727,6 +1727,9 @@
             if (typeof window.resetCloudSyncSinceCache === 'function') {
                 window.resetCloudSyncSinceCache();
             }
+            if (typeof window.resetOfflineQueueMemoryCaches === 'function') {
+                window.resetOfflineQueueMemoryCaches();
+            }
             if (typeof sessionStorage !== 'undefined') {
                 sessionStorage.clear();
             }

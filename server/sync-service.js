@@ -1242,6 +1242,67 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
     ? (sortedHistory || fieldsToPatch.history || cachedStore?.history || [])
     : (cachedStore?.history || []);
 
+  const _overlayStockLevelsOnMenu = (menuArr, levelsObj, fallbackUpdatedAtMs = 0) => {
+    if (!Array.isArray(menuArr) || !levelsObj) return menuArr;
+    return menuArr.map(m => {
+      const k = m && m.id !== undefined ? String(m.id) : '';
+      if (k && Object.prototype.hasOwnProperty.call(levelsObj, k)) {
+        const entry = levelsObj[k];
+        const qtyVal = (entry && typeof entry === 'object') ? Number(entry.qty) : Number(entry);
+        const entryTs = (entry && typeof entry === 'object' && Number.isFinite(Number(entry.updatedAt)))
+          ? Number(entry.updatedAt)
+          : fallbackUpdatedAtMs;
+        const itemTs = Number(m.updatedAt || 0) || 0;
+        if (Number.isFinite(qtyVal) && qtyVal >= 0 && (!entryTs || !itemTs || entryTs >= itemTs)) {
+          return { ...m, stockQty: qtyVal, stock: qtyVal };
+        }
+      }
+      return m;
+    });
+  };
+
+  // Pre-sanitize stockUpdates (and propagate admin persistMenu() trackStock restocks)
+  // BEFORE HTTP 429 fallback and updatedState construction so stock counts survive both quota fallback & intervening table taps.
+  const nowStockMs = Date.now();
+  const cleanStockLevels = Object.create(null);
+  const stockMaskPaths = [];
+  let acceptedStockKeys = 0;
+  const FORBIDDEN_STOCK_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']);
+  const _recordCleanStock = (rawId, rawQty) => {
+    if (acceptedStockKeys >= 100) return;
+    const safeId = String(rawId || '').trim();
+    if (!safeId || FORBIDDEN_STOCK_KEYS.has(safeId) || !/^[A-Za-z0-9_.:-]{1,64}$/.test(safeId)) return;
+    if (typeof rawQty !== 'number' && (typeof rawQty !== 'string' || rawQty.trim() === '')) return;
+    const numQty = Number(rawQty);
+    if (Number.isFinite(numQty) && numQty >= 0) {
+      if (!Object.prototype.hasOwnProperty.call(cleanStockLevels, safeId)) {
+        stockMaskPaths.push(`levels.${_formatFirestoreFieldSegment(safeId)}`);
+        acceptedStockKeys++;
+      }
+      cleanStockLevels[safeId] = numQty;
+    }
+  };
+  if (Array.isArray(payload.menu) && Array.isArray(fieldsToPatch.menu)) {
+    for (const m of fieldsToPatch.menu) {
+      if (m && m.trackStock === true && m.id !== undefined) {
+        const qty = (m.stockQty !== undefined) ? m.stockQty : m.stock;
+        _recordCleanStock(m.id, qty);
+      }
+    }
+  }
+  if (payload.stockUpdates && typeof payload.stockUpdates === 'object' && !Array.isArray(payload.stockUpdates)) {
+    for (const [itemId, qty] of Object.entries(payload.stockUpdates)) {
+      _recordCleanStock(itemId, qty);
+    }
+  }
+  const carriedStockLevels = (cachedStore && cachedStore._stockLevels && typeof cachedStore._stockLevels === 'object')
+    ? { ...cachedStore._stockLevels }
+    : {};
+  for (const [k, qty] of Object.entries(cleanStockLevels)) {
+    carriedStockLevels[k] = { qty, updatedAt: nowStockMs };
+  }
+  const hasAnyStockLevels = Object.keys(carriedStockLevels).length > 0;
+
   if (rootPatchError) {
     if (rootPatchStatus === 429) {
       // Firestore free-tier daily write quota exhausted: persist authoritative LWW state in server cache, disk & Netlify Blobs
@@ -1256,9 +1317,14 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
       const effectiveStaff = (fieldsToPatch.staff !== undefined)
         ? fieldsToPatch.staff
         : cachedStore?.staff;
+      const fallbackMenuBase = (fieldsToPatch.menu !== undefined) ? fieldsToPatch.menu : cachedStore?.menu;
       const updatedState = {
         ...(cachedStore || {}),
         ...fieldsToPatch,
+        ...(fallbackMenuBase !== undefined
+          ? { menu: hasAnyStockLevels ? _overlayStockLevelsOnMenu(fallbackMenuBase, carriedStockLevels, nowStockMs) : fallbackMenuBase }
+          : {}),
+        ...(hasAnyStockLevels ? { _stockLevels: carriedStockLevels } : {}),
         staff: effectiveStaff,
         history: fullMergedHistory,
         tables: mergedTablesState,
@@ -1321,76 +1387,11 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
         ? cachedStore.staff
         : (hydratedRootSnapshot.staff !== undefined ? hydratedRootSnapshot.staff : undefined));
 
-  const _overlayStockLevelsOnMenu = (menuArr, levelsObj, fallbackUpdatedAtMs = 0) => {
-    if (!Array.isArray(menuArr) || !levelsObj) return menuArr;
-    return menuArr.map(m => {
-      const k = m && m.id !== undefined ? String(m.id) : '';
-      if (k && Object.prototype.hasOwnProperty.call(levelsObj, k)) {
-        const entry = levelsObj[k];
-        const qtyVal = (entry && typeof entry === 'object') ? Number(entry.qty) : Number(entry);
-        const entryTs = (entry && typeof entry === 'object' && Number.isFinite(Number(entry.updatedAt)))
-          ? Number(entry.updatedAt)
-          : fallbackUpdatedAtMs;
-        const itemTs = Number(m.updatedAt || 0) || 0;
-        if (Number.isFinite(qtyVal) && qtyVal >= 0 && (!entryTs || !itemTs || entryTs >= itemTs)) {
-          return { ...m, stockQty: qtyVal, stock: qtyVal };
-        }
-      }
-      return m;
-    });
-  };
-
-  // Pre-sanitize stockUpdates (and propagate admin persistMenu() trackStock restocks)
-  // BEFORE constructing updatedState so warm cache, intervening table taps, and /inventory_stock/levels stay 100% consistent.
-  const nowStockMs = Date.now();
-  const cleanStockLevels = Object.create(null);
-  const stockMaskPaths = [];
-  let acceptedStockKeys = 0;
-  const FORBIDDEN_STOCK_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']);
-  const _recordCleanStock = (rawId, rawQty) => {
-    if (acceptedStockKeys >= 100) return;
-    const safeId = String(rawId || '').trim();
-    if (!safeId || FORBIDDEN_STOCK_KEYS.has(safeId) || !/^[A-Za-z0-9_.:-]{1,64}$/.test(safeId)) return;
-    if (typeof rawQty !== 'number' && (typeof rawQty !== 'string' || rawQty.trim() === '')) return;
-    const numQty = Number(rawQty);
-    if (Number.isFinite(numQty) && numQty >= 0) {
-      if (!Object.prototype.hasOwnProperty.call(cleanStockLevels, safeId)) {
-        stockMaskPaths.push(`levels.${_formatFirestoreFieldSegment(safeId)}`);
-        acceptedStockKeys++;
-      }
-      cleanStockLevels[safeId] = numQty;
-    }
-  };
-  if (payload.stockUpdates && typeof payload.stockUpdates === 'object' && !Array.isArray(payload.stockUpdates)) {
-    for (const [itemId, qty] of Object.entries(payload.stockUpdates)) {
-      _recordCleanStock(itemId, qty);
-    }
-  }
-  // Propagate admin restocks from persistMenu() into /inventory_stock/levels so cold reads never revert restocks
-  if (Array.isArray(fieldsToPatch.menu)) {
-    for (const m of fieldsToPatch.menu) {
-      if (m && m.trackStock === true && m.id !== undefined) {
-        const qty = (m.stockQty !== undefined) ? m.stockQty : m.stock;
-        _recordCleanStock(m.id, qty);
-      }
-    }
-  }
-
-  // Merge carried-forward _stockLevels from warm cache so intervening non-menu syncs (e.g. table taps)
-  // never wipe prior stockUpdates overlays with stale root-doc menu stock counts!
-  const carriedStockLevels = (cachedStore && cachedStore._stockLevels && typeof cachedStore._stockLevels === 'object')
-    ? { ...cachedStore._stockLevels }
-    : {};
-  for (const [k, qty] of Object.entries(cleanStockLevels)) {
-    carriedStockLevels[k] = { qty, updatedAt: nowStockMs };
-  }
-
   const fullCachedBase = (cachedStore && cachedStore._hasFullSnapshot === true) ? cachedStore : {};
   const partialCachedFallback = (cachedStore && !cachedStore._hasFullSnapshot) ? cachedStore : {};
   const mergedMenuForState = (fieldsToPatch.menu !== undefined)
     ? fieldsToPatch.menu
     : (hydratedRootSnapshot.menu !== undefined ? hydratedRootSnapshot.menu : (fullCachedBase.menu || partialCachedFallback.menu));
-  const hasAnyStockLevels = Object.keys(carriedStockLevels).length > 0;
   const updatedState = {
     ...partialCachedFallback,
     ...fullCachedBase,

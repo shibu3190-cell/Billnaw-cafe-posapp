@@ -228,13 +228,13 @@ async function test(name, fn) {
 
   await test('P0-3d: writeOfflineSyncQueueMap & _trackUnsyncedOfflineOrder recover from QuotaExceededError (evict logo + idb backup)', () => {
     const qIdx = coreCode.indexOf('function writeOfflineSyncQueueMap');
-    const qBlock = coreCode.slice(qIdx, qIdx + 1400);
+    const qBlock = coreCode.slice(qIdx, qIdx + 2000);
     assert.ok(
       qBlock.includes('billnaw_shop_logo') && qBlock.includes('idb.set'),
       'writeOfflineSyncQueueMap must evict non-critical logo cache and mirror to idb on QuotaExceededError'
     );
     const uIdx = coreCode.indexOf('function _trackUnsyncedOfflineOrder');
-    const uBlock = coreCode.slice(uIdx, uIdx + 1400);
+    const uBlock = coreCode.slice(uIdx, uIdx + 2000);
     assert.ok(
       uBlock.includes('billnaw_shop_logo') && uBlock.includes('idb.set'),
       '_trackUnsyncedOfflineOrder must evict non-critical logo cache and mirror to idb on QuotaExceededError'

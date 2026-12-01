@@ -5206,7 +5206,19 @@ if (typeof module !== 'undefined' && module.exports) {
 let backendSyncTimers = {};
 let pendingBackendSyncByStore = {};
 
+let _inMemoryOfflineQueueMap = null;
+let _inMemoryUnsyncedOrders = null;
+
+function resetOfflineQueueMemoryCaches() {
+    _inMemoryOfflineQueueMap = null;
+    _inMemoryUnsyncedOrders = null;
+}
+window.resetOfflineQueueMemoryCaches = resetOfflineQueueMemoryCaches;
+
 function readOfflineSyncQueueMap() {
+    if (_inMemoryOfflineQueueMap !== null) {
+        return { ..._inMemoryOfflineQueueMap };
+    }
     try {
         const raw = localStorage.getItem('billnaw_offline_sync_queue');
         if (!raw) return {};
@@ -5222,29 +5234,51 @@ function readOfflineSyncQueueMap() {
     }
 }
 
+async function _readOfflineSyncQueueMapWithIdbFallback() {
+    const localMap = readOfflineSyncQueueMap();
+    if (localMap && Object.keys(localMap).length > 0) return localMap;
+    if (typeof idb !== 'undefined' && idb && typeof idb.get === 'function') {
+        try {
+            const idbQueue = await idb.get('billnaw_offline_sync_queue_backup');
+            if (idbQueue && typeof idbQueue === 'object' && Object.keys(idbQueue).length > 0) {
+                _inMemoryOfflineQueueMap = { ...idbQueue };
+                return { ...idbQueue };
+            }
+        } catch (_) {}
+    }
+    return {};
+}
+
 function writeOfflineSyncQueueMap(map) {
     try {
         if (!map || typeof map !== 'object' || Object.keys(map).length === 0) {
+            _inMemoryOfflineQueueMap = null;
             localStorage.removeItem('billnaw_offline_sync_queue');
             if (typeof idb !== 'undefined' && idb && typeof idb.set === 'function') {
                 try { idb.set('billnaw_offline_sync_queue_backup', {}); } catch (_) {}
             }
         } else {
             const serialized = JSON.stringify(map);
+            let storedInLs = false;
             try {
                 localStorage.setItem('billnaw_offline_sync_queue', serialized);
+                storedInLs = true;
             } catch (quotaErr) {
                 // Evict non-critical logo cache and retry so offline bills/tables are never silently lost
                 try { localStorage.removeItem('billnaw_shop_logo'); } catch (_) {}
                 try {
                     localStorage.setItem('billnaw_offline_sync_queue', serialized);
+                    storedInLs = true;
                 } catch (retryErr) {
+                    // Remove stale older queue in localStorage so it can never mask newer memory/IDB state
+                    try { localStorage.removeItem('billnaw_offline_sync_queue'); } catch (_) {}
                     console.error('[OFFLINE QUEUE] localStorage quota exceeded; mirroring to IndexedDB:', retryErr?.message || retryErr);
                     if (typeof showToast === 'function') {
                         showToast('⚠️ Device storage almost full — offline queue backed up to IndexedDB.', 'warning');
                     }
                 }
             }
+            _inMemoryOfflineQueueMap = storedInLs ? null : { ...map };
             if (typeof idb !== 'undefined' && idb && typeof idb.set === 'function') {
                 try { idb.set('billnaw_offline_sync_queue_backup', map); } catch (_) {}
             }
@@ -5322,15 +5356,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                                   (shopProfile && (shopProfile.storeCode || shopProfile.id)) ||
                                   null;
         if (!currentActiveCode || String(currentActiveCode).trim().toUpperCase() !== String(targetStoreCode).trim().toUpperCase()) {
-            let qMap = readOfflineSyncQueueMap();
-        if ((!qMap || Object.keys(qMap).length === 0) && typeof idb !== 'undefined' && idb && typeof idb.get === 'function') {
-            try {
-                const idbQueue = await idb.get('billnaw_offline_sync_queue_backup');
-                if (idbQueue && typeof idbQueue === 'object' && Object.keys(idbQueue).length > 0) {
-                    qMap = idbQueue;
-                }
-            } catch (_) {}
-        }
+            const qMap = await _readOfflineSyncQueueMapWithIdbFallback();
             if (Object.keys(payloadToSend).length > 0) {
                 qMap[targetStoreCode] = _mergePendingPayloads(qMap[targetStoreCode], payloadToSend, targetStoreCode);
                 writeOfflineSyncQueueMap(qMap);
@@ -5339,7 +5365,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
             return false;
         }
 
-        const qMapBefore = readOfflineSyncQueueMap();
+        const qMapBefore = await _readOfflineSyncQueueMapWithIdbFallback();
         const existingQueueKey = Object.keys(qMapBefore).find(k =>
             String(qMapBefore[k]?.storeCode || k).trim().toUpperCase() === String(targetStoreCode).trim().toUpperCase()
         );
@@ -5648,7 +5674,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
         } catch (err) {
             if (timeoutId) clearTimeout(timeoutId);
             console.warn('[BACKEND SYNC] Network defer / offline:', err.message);
-            const qMapErr = readOfflineSyncQueueMap();
+            const qMapErr = await _readOfflineSyncQueueMapWithIdbFallback();
             const qKey = existingQueueKey || targetStoreCode;
             let mergedErrPayload = _mergePendingPayloads(qMapErr[qKey], finalPayload, targetStoreCode);
             if (preservedRestrictedFields) {
@@ -5774,8 +5800,11 @@ window._getOrderSortTimestamp = _getOrderSortTimestamp;
 async function _flushUnsyncedOfflineOrders(activeStoreCode) {
     if (!activeStoreCode || typeof localStorage === 'undefined' || typeof dispatchBackendStoreSync !== 'function') return true;
     try {
-        const rawUnsynced = localStorage.getItem('billnaw_unsynced_orders');
-        let list = rawUnsynced ? JSON.parse(rawUnsynced) : [];
+        let list = Array.isArray(_inMemoryUnsyncedOrders) ? [..._inMemoryUnsyncedOrders] : [];
+        if (list.length === 0) {
+            const rawUnsynced = localStorage.getItem('billnaw_unsynced_orders');
+            list = rawUnsynced ? JSON.parse(rawUnsynced) : [];
+        }
         if ((!Array.isArray(list) || list.length === 0) && typeof idb !== 'undefined' && idb && typeof idb.get === 'function') {
             try {
                 const idbBackup = await idb.get('billnaw_unsynced_orders_backup');
@@ -6627,22 +6656,28 @@ function _trackUnsyncedOfflineOrder(order) {
     if (!order || isOrderVoided(order) || typeof localStorage === 'undefined') return;
     try {
         const sc = (typeof getActiveStoreIdentifier === 'function') ? (getActiveStoreIdentifier() || '') : '';
-        const raw = localStorage.getItem('billnaw_unsynced_orders');
-        const list = raw ? JSON.parse(raw) : [];
+        const list = Array.isArray(_inMemoryUnsyncedOrders)
+            ? [..._inMemoryUnsyncedOrders]
+            : (() => { const raw = localStorage.getItem('billnaw_unsynced_orders'); return raw ? JSON.parse(raw) : []; })();
         const deduped = (Array.isArray(list) ? list : []).filter(o => o && String(o.id) !== String(order.id));
         deduped.unshift({ ...order, _storeCode: sc });
         const bounded = deduped.slice(0, 200);
         const serialized = JSON.stringify(bounded);
+        let storedInLs = false;
         try {
             localStorage.setItem('billnaw_unsynced_orders', serialized);
+            storedInLs = true;
         } catch (quotaErr) {
             try { localStorage.removeItem('billnaw_shop_logo'); } catch (_) {}
             try {
                 localStorage.setItem('billnaw_unsynced_orders', serialized);
+                storedInLs = true;
             } catch (retryErr) {
+                try { localStorage.removeItem('billnaw_unsynced_orders'); } catch (_) {}
                 console.error('[OFFLINE LEDGER] localStorage quota exceeded; mirroring unsynced orders to IndexedDB:', retryErr?.message || retryErr);
             }
         }
+        _inMemoryUnsyncedOrders = storedInLs ? null : bounded;
         if (typeof idb !== 'undefined' && idb && typeof idb.set === 'function') {
             try { idb.set('billnaw_unsynced_orders_backup', bounded); } catch (_) {}
         }
@@ -6653,6 +6688,10 @@ function _markOrdersSyncedFromLocalLedger(ordersBatch) {
     if (!Array.isArray(ordersBatch) || ordersBatch.length === 0 || typeof localStorage === 'undefined') return;
     try {
         const syncedIds = new Set(ordersBatch.map(o => o && String(o.id)));
+        if (Array.isArray(_inMemoryUnsyncedOrders)) {
+            const nextMem = _inMemoryUnsyncedOrders.filter(o => o && !syncedIds.has(String(o.id)));
+            _inMemoryUnsyncedOrders = nextMem.length > 0 ? nextMem : null;
+        }
         const raw = localStorage.getItem('billnaw_unsynced_orders');
         let remaining = [];
         if (raw) {
@@ -7545,6 +7584,7 @@ function _hasPendingOfflineQueueForBgSync() {
     try {
         const q = (typeof readOfflineSyncQueueMap === 'function') ? readOfflineSyncQueueMap() : null;
         if (q && Object.keys(q).length > 0) return true;
+        if (Array.isArray(_inMemoryUnsyncedOrders) && _inMemoryUnsyncedOrders.length > 0) return true;
         if (typeof localStorage !== 'undefined') {
             const rawUnsynced = localStorage.getItem('billnaw_unsynced_orders');
             if (rawUnsynced) {
@@ -7843,6 +7883,9 @@ function clearAllTenantLocalData() {
         }
         if (typeof resetCloudSyncSinceCache === 'function') {
             try { resetCloudSyncSinceCache(); } catch (e) {}
+        }
+        if (typeof resetOfflineQueueMemoryCaches === 'function') {
+            try { resetOfflineQueueMemoryCaches(); } catch (e) {}
         }
         if (typeof window !== 'undefined' && typeof window.stopSessionHeartbeat === 'function') {
             try { window.stopSessionHeartbeat(); } catch (e) {}

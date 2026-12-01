@@ -47,7 +47,7 @@ const settingsJs = read('js/settings.js');
 
 // 1. Service Worker & Caching
 test('PERF-SW-01: service-worker.js bumped to v4.1.0+, batched precache, and synced with public/sw.js', () => {
-  assert.ok(swJs.includes("CACHE_VERSION = 'billnaw-pos-shell-v4.1.0'"), 'Missing v4.1.0 cache version');
+  assert.ok(/CACHE_VERSION\s*=\s*'billnaw-pos-shell-v4\.[1-9]\d*\.\d+'/.test(swJs), 'Missing v4.1.0+ cache version');
   assert.ok(swJs.includes('precacheInBatches'), 'Missing batched precaching helper');
   assert.strictEqual(swJs, pubSwJs, 'public/sw.js must stay synced with service-worker.js');
 });

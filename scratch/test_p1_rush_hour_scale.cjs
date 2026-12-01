@@ -333,6 +333,61 @@ async function test(name, fn) {
     assert.strictEqual(typeof hdrs, 'object');
   });
 
+  // -------------------------------------------------------------------------
+  // P1-6: Production Rollout & Edge-Case Hardening (?v=3008, 429 stock, IDB multi-write, deleted-item guard)
+  // -------------------------------------------------------------------------
+  await test('P1-6a: PWA cache version bumped to ?v=3008 / v4.2.0 and synced across index.html, service-worker.js, and public/sw.js', () => {
+    const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+    const swJs = fs.readFileSync(path.join(ROOT, 'service-worker.js'), 'utf8');
+    const pubSwJs = fs.readFileSync(path.join(ROOT, 'public/sw.js'), 'utf8');
+    assert.ok(indexHtml.includes('js/core.js?v=3008') && indexHtml.includes('js/pos.js?v=3008'), 'index.html must reference ?v=3008');
+    assert.ok(!indexHtml.includes('?v=3007'), 'Stale ?v=3007 references must be removed from index.html');
+    assert.ok(swJs.includes("CACHE_VERSION = 'billnaw-pos-shell-v4.2.0'") && swJs.includes("ASSET_VER = '3008'"), 'service-worker.js must be bumped to v4.2.0 / 3008');
+    assert.strictEqual(swJs, pubSwJs, 'public/sw.js must be byte-identical to service-worker.js');
+  });
+
+  await test('P1-6b: 429 quota fallback preserves stockUpdates on cached menu and _stockLevels', async () => {
+    const syncMod = await import('file://' + path.join(ROOT, 'server/sync-service.js').replace(/\\/g, '/'));
+    const origFetch = global.fetch;
+    try {
+      global.fetch = async (url, opts = {}) => {
+        const u = String(url);
+        if (opts.method === 'PATCH' && u.includes('/shops/SHOP-P1-429?')) {
+          return { ok: false, status: 429, text: async () => 'Quota exceeded' };
+        }
+        return { ok: true, status: 200, json: async () => ({ fields: {} }) };
+      };
+      await syncMod.syncStoreToFirestoreREST('SHOP-P1-429', {
+        menu: [{ id: 'm1', name: 'Tea', trackStock: true, stockQty: 30, stock: 30 }],
+        menuVersion: 1
+      });
+      const fallbackRes = await syncMod.syncStoreToFirestoreREST('SHOP-P1-429', {
+        stockUpdates: { m1: 25 }
+      });
+      assert.strictEqual(fallbackRes.success, true);
+      assert.strictEqual(fallbackRes.quotaFallback, true);
+      const cachedRead = await syncMod.getStoreFromFirestoreREST('SHOP-P1-429');
+      assert.strictEqual(cachedRead.menu[0].stockQty, 25, '429 quota fallback must retain updated stockQty 25');
+    } finally {
+      global.fetch = origFetch;
+    }
+  });
+
+  await test('P1-6c: addToCart() & modifyQty(delta > 0) block deleted/unavailable menu items while allowing decrement', () => {
+    const addIdx = posCode.indexOf('function addToCart(');
+    const addBlock = posCode.slice(addIdx, addIdx + 900);
+    assert.ok(addBlock.includes('menuItem.isDeleted === true || menuItem.isAvailable === false'), 'addToCart must block deleted/unavailable items');
+    const modIdx = posCode.indexOf('function modifyQty(');
+    const modBlock = posCode.slice(modIdx, modIdx + 1100);
+    assert.ok(modBlock.includes('isRemotelyDeleted') && modBlock.includes('menuItem.isDeleted === true || menuItem.isAvailable === false'), 'modifyQty(delta > 0) must block both locally and remotely deleted items while still permitting removal (delta < 0)');
+  });
+
+  await test('P1-6d: dispatchBackendStoreSync hydrates qMapBefore & qMapErr via _readOfflineSyncQueueMapWithIdbFallback()', () => {
+    assert.ok(coreCode.includes('async function _readOfflineSyncQueueMapWithIdbFallback'), '_readOfflineSyncQueueMapWithIdbFallback must exist');
+    assert.ok(coreCode.includes('const qMapBefore = await _readOfflineSyncQueueMapWithIdbFallback()'), 'qMapBefore must hydrate from IDB/memory fallback');
+    assert.ok(coreCode.includes('const qMapErr = await _readOfflineSyncQueueMapWithIdbFallback()'), 'qMapErr must hydrate from IDB/memory fallback');
+  });
+
   console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);
   process.exit(failed > 0 ? 1 : 0);
 })();
