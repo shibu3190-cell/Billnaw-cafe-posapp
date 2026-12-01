@@ -99,6 +99,7 @@ import {
   resetStoreCloudData,
   setAuthUserRecord,
   enforceTenantRbac,
+  computeSlidingTokenRefreshes,
   validateGoogleSheetsWebhookUrl
 } from '../../server/auth-service.js';
 import { runDailyDataRetentionRoutine } from '../../database/server-functions/retention-lifecycle.js';
@@ -192,7 +193,7 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, x-shop-id, x-shop-email, x-store-code, x-auth-token, x-staff-token, x-staff-role, x-staff-id, x-session-token, x-gemini-api-key, x-api-key, x-admin-secret',
-  'Access-Control-Expose-Headers': 'x-refreshed-token, x-staff-token-invalid, Authorization, Content-Type'
+  'Access-Control-Expose-Headers': 'x-refreshed-token, x-refreshed-staff-token, x-staff-token-invalid, Authorization, Content-Type'
 };
 
 function jsonResponse(statusCode, data, extraHeaders = {}) {
@@ -223,7 +224,9 @@ function guardNetlifyRoute(event, body, options = {}) {
       }, extra)
     };
   }
-  const extraHeaders = auth.refreshedToken ? { 'x-refreshed-token': auth.refreshedToken } : {};
+  const extraHeaders = {};
+  if (auth.refreshedToken) extraHeaders['x-refreshed-token'] = auth.refreshedToken;
+  if (auth.refreshedStaffToken) extraHeaders['x-refreshed-staff-token'] = auth.refreshedStaffToken;
   return {
     ok: true,
     auth: {
@@ -1180,9 +1183,12 @@ export async function handler(event, context) {
     if (!auth.authorized) {
       return jsonResponse(auth.status || 401, { success: false, error: auth.error });
     }
-    const extraHeaders = auth.refreshedToken ? { 'x-refreshed-token': auth.refreshedToken } : {};
+    const sliding = computeSlidingTokenRefreshes(event, auth, storeCode);
+    const extraHeaders = {};
+    if (sliding.refreshedToken || auth.refreshedToken) extraHeaders['x-refreshed-token'] = sliding.refreshedToken || auth.refreshedToken;
+    if (sliding.refreshedStaffToken || auth.refreshedStaffToken) extraHeaders['x-refreshed-staff-token'] = sliding.refreshedStaffToken || auth.refreshedStaffToken;
 
-    const { ownerEmail, profile, staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport } = body || {};
+    const { ownerEmail, profile, staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates } = body || {};
 
     if (staff !== undefined || replaceStaff !== undefined || deletedStaffId !== undefined || deletedStaffIds !== undefined) {
       const staffRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'manage_staff' });
@@ -1226,6 +1232,12 @@ export async function handler(event, context) {
         return rbacDeniedResponse(khataRbac);
       }
     }
+    if (stockUpdates !== undefined) {
+      const stockRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'settle_bills' });
+      if (!stockRbac.allowed) {
+        return rbacDeniedResponse(stockRbac);
+      }
+    }
 
     const settingsRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'change_settings' });
     const hasOperationalPayload = (
@@ -1235,7 +1247,8 @@ export async function handler(event, context) {
       customers !== undefined ||
       expenses !== undefined ||
       khata !== undefined ||
-      dailyReport !== undefined
+      dailyReport !== undefined ||
+      stockUpdates !== undefined
     );
     if (!settingsRbac.allowed && !hasOperationalPayload && (ownerEmail !== undefined || profile !== undefined)) {
       return rbacDeniedResponse(settingsRbac);
@@ -1260,7 +1273,7 @@ export async function handler(event, context) {
         ownerEmail: normalizedEmail || undefined,
         profile: safeProfile,
         allowVoidAndEdit,
-        staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport
+        staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates
       });
       return jsonResponse(result.success ? 200 : (result.status >= 400 ? result.status : 500), result, extraHeaders);
     } catch (err) {
@@ -1283,7 +1296,9 @@ export async function handler(event, context) {
     if (!rbac.allowed) {
       return rbacDeniedResponse(rbac);
     }
-    const extraHeaders = auth.refreshedToken ? { 'x-refreshed-token': auth.refreshedToken } : {};
+    const extraHeaders = {};
+  if (auth.refreshedToken) extraHeaders['x-refreshed-token'] = auth.refreshedToken;
+  if (auth.refreshedStaffToken) extraHeaders['x-refreshed-staff-token'] = auth.refreshedStaffToken;
 
     const { staff, replaceStaff, deletedStaffId, deletedStaffIds } = body || {};
     try {
@@ -1309,7 +1324,9 @@ export async function handler(event, context) {
     if (!rbac.allowed) {
       return rbacDeniedResponse(rbac);
     }
-    const extraHeaders = auth.refreshedToken ? { 'x-refreshed-token': auth.refreshedToken } : {};
+    const extraHeaders = {};
+  if (auth.refreshedToken) extraHeaders['x-refreshed-token'] = auth.refreshedToken;
+  if (auth.refreshedStaffToken) extraHeaders['x-refreshed-staff-token'] = auth.refreshedStaffToken;
 
     const { staffId, staff } = body || {};
     try {
@@ -2791,7 +2808,9 @@ export async function handler(event, context) {
       staffId,
       elevateMenu: Boolean(elevateMenu)
     });
-    const extraHeaders = auth.refreshedToken ? { 'x-refreshed-token': auth.refreshedToken } : {};
+    const extraHeaders = {};
+  if (auth.refreshedToken) extraHeaders['x-refreshed-token'] = auth.refreshedToken;
+  if (auth.refreshedStaffToken) extraHeaders['x-refreshed-staff-token'] = auth.refreshedStaffToken;
     if (!issued.ok) {
       return jsonResponse(issued.status || 401, { success: false, error: issued.error }, extraHeaders);
     }
@@ -3189,7 +3208,8 @@ export async function handler(event, context) {
   if (event.httpMethod === 'POST' && cleanPath === '/auth/logout') {
     const gate = guardNetlifyRoute(event, body, {
       requireStoreCode: false,
-      requiredPermission: null
+      requiredPermission: null,
+      skipTokenRefresh: true
     });
     if (!gate.ok) return gate.response;
 

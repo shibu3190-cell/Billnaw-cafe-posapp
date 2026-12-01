@@ -162,6 +162,7 @@ document.addEventListener('click', function(e) {
             }
 
             // Attach active staff role & signed staff session token headers for granular RBAC
+            let usedElevatedStaffLane = false;
             try {
                 const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
                 const isPinElevated = pinAuthUntil > Date.now();
@@ -192,6 +193,7 @@ document.addEventListener('click', function(e) {
                         if (isPinElevated && isMenuRestrictedRole) {
                             if (elevatedStaffToken) {
                                 headers.set('x-staff-token', elevatedStaffToken);
+                                usedElevatedStaffLane = true;
                             }
                         } else if (baseStaffToken) {
                             headers.set('x-staff-token', baseStaffToken);
@@ -201,6 +203,7 @@ document.addEventListener('click', function(e) {
                     if (!headers.has('x-staff-role')) headers.set('x-staff-role', 'Cashier');
                     if (elevatedStaffToken && !headers.has('x-staff-token')) {
                         headers.set('x-staff-token', elevatedStaffToken);
+                        usedElevatedStaffLane = true;
                     }
                 } else if (baseStaffToken && !headers.has('x-staff-token')) {
                     headers.set('x-staff-token', baseStaffToken);
@@ -212,11 +215,26 @@ document.addEventListener('click', function(e) {
             try {
                 let response = await originalFetch(input, modifiedInit);
 
-                // Automatically capture rolling refreshed token from server
+                // Automatically capture rolling refreshed shop & staff tokens from server
+                // Guard against post-logout/lock race and NEVER overwrite base staff token from elevatedMenu lane!
                 const refreshedToken = response.headers ? response.headers.get('x-refreshed-token') : null;
                 if (refreshedToken && refreshedToken.length > 20) {
                     try {
-                        localStorage.setItem('billnaw_auth_token', refreshedToken);
+                        if (localStorage.getItem('billnaw_auth_token')) {
+                            localStorage.setItem('billnaw_auth_token', refreshedToken);
+                        }
+                    } catch (e) {}
+                }
+                const refreshedStaffToken = response.headers ? response.headers.get('x-refreshed-staff-token') : null;
+                if (refreshedStaffToken && refreshedStaffToken.length > 20 && !usedElevatedStaffLane) {
+                    try {
+                        if (localStorage.getItem('billnaw_staff_token')) {
+                            localStorage.setItem('billnaw_staff_token', refreshedStaffToken);
+                            if (typeof sessionStorage !== 'undefined') {
+                                sessionStorage.setItem('billnaw_staff_token', refreshedStaffToken);
+                            }
+                            localStorage.setItem('billnaw_pin_verified_at', String(Date.now()));
+                        }
                     } catch (e) {}
                 }
 
@@ -5261,9 +5279,12 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
         const prev = (baseObj && typeof baseObj === 'object') ? baseObj : {};
         const next = (incomingObj && typeof incomingObj === 'object') ? incomingObj : {};
         const merged = { ...prev, ...next, storeCode: targetCode };
-        // Deep-merge partial table deltas so coalescing Table 2 never drops Table 1's queued edits
+        // Deep-merge partial table & stock deltas so coalescing never drops earlier queued edits
         if (prev.tables && typeof prev.tables === 'object' && next.tables && typeof next.tables === 'object') {
             merged.tables = { ...prev.tables, ...next.tables };
+        }
+        if (prev.stockUpdates && typeof prev.stockUpdates === 'object' && next.stockUpdates && typeof next.stockUpdates === 'object') {
+            merged.stockUpdates = { ...prev.stockUpdates, ...next.stockUpdates };
         }
         return merged;
     };
@@ -5388,7 +5409,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                     delete finalPayload[key];
                 }
             };
-            const hasOperationalFields = finalPayload.tables !== undefined || finalPayload.menu !== undefined || finalPayload.categories !== undefined || finalPayload.history !== undefined || finalPayload.kots !== undefined || finalPayload.customers !== undefined || finalPayload.expenses !== undefined || finalPayload.dailyReport !== undefined || finalPayload.khata !== undefined;
+            const hasOperationalFields = finalPayload.tables !== undefined || finalPayload.menu !== undefined || finalPayload.categories !== undefined || finalPayload.history !== undefined || finalPayload.kots !== undefined || finalPayload.customers !== undefined || finalPayload.expenses !== undefined || finalPayload.dailyReport !== undefined || finalPayload.stockUpdates !== undefined || finalPayload.khata !== undefined;
             if (!isAdminStaff && hasOperationalFields) {
                 preserveKey('staff');
                 preserveKey('replaceStaff');
@@ -5423,6 +5444,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                 preserveKey('history');
                 preserveKey('khata');
                 preserveKey('dailyReport');
+                preserveKey('stockUpdates');
                 preserveKey('expenses');
                 preserveKey('customers');
             }
@@ -5443,6 +5465,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                 finalPayload.customers !== undefined ||
                 finalPayload.expenses !== undefined ||
                 finalPayload.dailyReport !== undefined ||
+                finalPayload.stockUpdates !== undefined ||
                 finalPayload.khata !== undefined ||
                 finalPayload.staff !== undefined ||
                 finalPayload.replaceStaff !== undefined ||
@@ -6005,6 +6028,21 @@ async function persistAllToFirestore() {
 }
 window.persistAllToFirestore = persistAllToFirestore;
 
+/**
+ * Eliminates Firestore SDK + Backend REST double-writes on high-churn entities.
+ * When dispatchBackendStoreSync is available, authoritative writes go through Backend REST
+ * (which validates RBAC, enforces menuVersion, patches per-table dot masks, and updates subcollections).
+ */
+function _shouldDirectWriteFirestoreSdk() {
+    return Boolean(
+        typeof window !== 'undefined' &&
+        window.firestoreDB &&
+        window.firestoreDoc &&
+        window.firestoreSetDoc &&
+        (typeof dispatchBackendStoreSync !== 'function' || window.BILLNAW_ALLOW_DUAL_SDK_WRITE === true)
+    );
+}
+
 function persistKots() {
     let activeKots = [];
     try {
@@ -6014,7 +6052,7 @@ function persistKots() {
     if (!Array.isArray(activeKots)) activeKots = [];
     const cappedKots = activeKots.slice(0, 50);
 
-    if (typeof window !== 'undefined' && window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc && typeof getStoreDocRef === 'function') {
+    if (_shouldDirectWriteFirestoreSdk() && typeof getStoreDocRef === 'function') {
         try {
             const storeDocRef = getStoreDocRef();
             if (storeDocRef) {
@@ -6073,8 +6111,8 @@ function persistTables() {
     const syncIso = new Date().toISOString();
     _lastSelfWriteUpdatedAt = syncIso;
 
-    // 1. Lightweight per-table subcollection docs (~1KB each) + delta merge on root doc
-    if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
+    // 1. Lightweight per-table subcollection docs (only when Backend REST sync is unavailable or dual-write explicitly enabled)
+    if (_shouldDirectWriteFirestoreSdk()) {
         _syncTablesSubcollectionDocs(deltaPayload);
         const storeDocRef = getStoreDocRef();
         if (storeDocRef) {
@@ -6239,7 +6277,7 @@ function persistMenu() {
     if (shopProfile) shopProfile.menuVersion = newVersion;
     window.currentMenuVersion = newVersion;
 
-    if(window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
+    if (_shouldDirectWriteFirestoreSdk()) {
         const storeDocRef = getStoreDocRef();
         if (storeDocRef) {
             window.firestoreSetDoc(storeDocRef, { 
@@ -6560,9 +6598,20 @@ function persistProfile() {
 }
 window.persistProfile = persistProfile;
 
+function persistMenuStockDelta(stockUpdates) {
+    if (!stockUpdates || typeof stockUpdates !== 'object' || Object.keys(stockUpdates).length === 0) return;
+    if (typeof idb !== 'undefined' && idb && typeof idb.set === 'function') {
+        try { idb.set('cafe_menu', menuItems); } catch (_) {}
+    }
+    if (typeof dispatchBackendStoreSync === 'function') {
+        dispatchBackendStoreSync({ stockUpdates }, false);
+    }
+}
+window.persistMenuStockDelta = persistMenuStockDelta;
+
 function persistCustomersFirebase(newCust = null) {
     idb.set('cafe_customers', customersList);
-    if(window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
+    if (_shouldDirectWriteFirestoreSdk()) {
         const storeDocRef = getStoreDocRef();
         if (storeDocRef) {
             window.firestoreSetDoc(storeDocRef, { customers: customersList, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
@@ -6653,7 +6702,7 @@ async function persistHistoryFirebase(newOrder = null) {
     // Retain 100% full historical orders in local client IndexedDB
     idb.set('cafe_history', orderHistory); 
 
-    if(window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
+    if (_shouldDirectWriteFirestoreSdk()) {
         const storeDocRef = getStoreDocRef();
         if (storeDocRef) {
             window.firestoreSetDoc(storeDocRef, { history: cappedHistory, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});

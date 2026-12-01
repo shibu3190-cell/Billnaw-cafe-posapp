@@ -3,28 +3,139 @@
 
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { CONFIG } from './config.js';
 
 const isServerlessEnv = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
 const STORE_CACHE_FILE = path.join(isServerlessEnv ? '/tmp' : path.resolve(process.cwd(), 'data'), 'stores_state_cache.json');
 const serverStoreMemoryCache = new Map();
 export const MAX_ROOT_HISTORY_COUNT = 50;
+export const MAX_ROOT_CUSTOMERS_COUNT = 250;
+export const MAX_ROOT_CUSTOMER_HISTORY = 10;
+export const MAX_ROOT_EXPENSES_COUNT = 100;
+export const MAX_ROOT_KHATA_COUNT = 200;
 export const STORE_CACHE_TTL_MS = 25000; // 25s warm read TTL (invalidated immediately on every write)
 const FIRESTORE_REST_TIMEOUT_MS = 8000;
 
-function fetchWithTimeout(url, options = {}, timeoutMs = FIRESTORE_REST_TIMEOUT_MS) {
-  if (options && options.signal) {
-    return fetch(url, options);
+let _cachedSaAccessToken = null;
+let _cachedSaExpiresAt = 0;
+let _inFlightSaTokenPromise = null;
+
+function _loadFirebaseServiceAccount() {
+  try {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+      const parsed = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+      if (parsed && parsed.client_email && parsed.private_key) {
+        return {
+          client_email: String(parsed.client_email).trim(),
+          private_key: String(parsed.private_key).replace(/\\n/g, '\n')
+        };
+      }
+    }
+  } catch (_) {}
+  const clientEmail = String(process.env.FIREBASE_CLIENT_EMAIL || '').trim();
+  const privateKey = String(process.env.FIREBASE_PRIVATE_KEY || '').replace(/\\n/g, '\n').trim();
+  if (clientEmail && privateKey) {
+    return { client_email: clientEmail, private_key: privateKey };
+  }
+  return null;
+}
+
+function _isFirestoreApiUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    return parsed.protocol === 'https:' && parsed.hostname === 'firestore.googleapis.com';
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Returns { Authorization: 'Bearer <google-oauth2-token>' } for Firestore REST calls
+ * when Firebase Service Account credentials are configured, or {} otherwise.
+ */
+export async function getFirestoreAuthHeaders() {
+  const sa = _loadFirebaseServiceAccount();
+  if (!sa) return {};
+  const now = Date.now();
+  if (_cachedSaAccessToken && _cachedSaExpiresAt > now + 60000) {
+    return { Authorization: `Bearer ${_cachedSaAccessToken}` };
+  }
+  if (_inFlightSaTokenPromise) {
+    return _inFlightSaTokenPromise;
+  }
+  _inFlightSaTokenPromise = (async () => {
+    try {
+      const iat = Math.floor(now / 1000);
+      const exp = iat + 3600;
+      const headerB64 = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+      const claimB64 = Buffer.from(JSON.stringify({
+        iss: sa.client_email,
+        scope: 'https://www.googleapis.com/auth/datastore',
+        aud: 'https://oauth2.googleapis.com/token',
+        iat,
+        exp
+      })).toString('base64url');
+      const unsigned = `${headerB64}.${claimB64}`;
+      const signature = crypto.createSign('RSA-SHA256').update(unsigned).sign(sa.private_key, 'base64url');
+      const assertion = `${unsigned}.${signature}`;
+
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => { try { controller.abort(); } catch (_) {} }, 5000) : null;
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      try {
+        const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: `grant_type=${encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer')}&assertion=${encodeURIComponent(assertion)}`,
+          ...(controller ? { signal: controller.signal } : {})
+        });
+        if (tokenRes && tokenRes.ok) {
+          const data = await tokenRes.json();
+          if (data && data.access_token) {
+            _cachedSaAccessToken = data.access_token;
+            _cachedSaExpiresAt = now + Math.max(300, Number(data.expires_in || 3600) - 300) * 1000;
+            return { Authorization: `Bearer ${_cachedSaAccessToken}` };
+          }
+        } else if (tokenRes) {
+          console.warn(`[FIRESTORE AUTH] Service account token exchange returned HTTP ${tokenRes.status}`);
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    } catch (err) {
+      console.warn('[FIRESTORE AUTH] Service account token exchange failed:', err?.message || err);
+    } finally {
+      _inFlightSaTokenPromise = null;
+    }
+    return {};
+  })();
+  return _inFlightSaTokenPromise;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = FIRESTORE_REST_TIMEOUT_MS) {
+  let mergedOptions = options || {};
+  if (_isFirestoreApiUrl(url)) {
+    const authHeaders = await getFirestoreAuthHeaders();
+    if (authHeaders && authHeaders.Authorization) {
+      mergedOptions = {
+        ...mergedOptions,
+        headers: { ...authHeaders, ...(mergedOptions.headers || {}) }
+      };
+    }
+  }
+  if (mergedOptions && mergedOptions.signal) {
+    return fetch(url, mergedOptions);
   }
   if (typeof AbortController === 'undefined') {
-    return fetch(url, options);
+    return fetch(url, mergedOptions);
   }
   const controller = new AbortController();
   const timer = setTimeout(() => {
     try { controller.abort(); } catch (_) {}
   }, timeoutMs);
   if (typeof timer.unref === 'function') timer.unref();
-  return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
+  return fetch(url, { ...mergedOptions, signal: controller.signal }).finally(() => clearTimeout(timer));
 }
 
 let _customStoreCacheAdapter = null;
@@ -818,7 +929,19 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
         const tData = payload.tables[tId];
         mergedTables[tId] = mergeTableEntry(mergedTables[tId], tData);
       }
-      fieldsToPatch.tables = mergedTables;
+      // P1 Concurrency: For targeted 1-5 table updates on warm containers (when not flushing quota fallback),
+      // patch ONLY the touched table dot-paths so concurrent waiters on different tables never overwrite each other!
+      if (!payload.replaceTables && !cachedStore?._quotaFallbackActive && allKeysDotSafe && incomingTableKeys.length <= 5) {
+        const deltaTablesForPatch = {};
+        for (const tId of incomingTableKeys) {
+          deltaTablesForPatch[tId] = mergedTables[tId];
+        }
+        usePerTableDotMask = true;
+        perTableMaskKeys = incomingTableKeys;
+        fieldsToPatch.tables = deltaTablesForPatch;
+      } else {
+        fieldsToPatch.tables = mergedTables;
+      }
     }
   } else if (payload.tables && typeof payload.tables === 'object' && !Array.isArray(payload.tables) && payload.replaceTables) {
     fieldsToPatch.tables = {};
@@ -997,8 +1120,23 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
       fieldsToPatch.history = sortedHistory.slice(0, MAX_ROOT_HISTORY_COUNT);
     }
   }
-  if (Array.isArray(payload.expenses)) fieldsToPatch.expenses = payload.expenses;
-  if (Array.isArray(payload.customers)) fieldsToPatch.customers = payload.customers;
+  if (Array.isArray(payload.expenses)) {
+    fieldsToPatch.expenses = payload.expenses.slice(0, MAX_ROOT_EXPENSES_COUNT);
+  }
+  if (Array.isArray(payload.customers)) {
+    const sortedCustomers = [...payload.customers].sort((a, b) => {
+      const tA = Number(a?.updatedAt || a?.lastVisit || 0) || 0;
+      const tB = Number(b?.updatedAt || b?.lastVisit || 0) || 0;
+      return tB - tA;
+    });
+    fieldsToPatch.customers = sortedCustomers.slice(0, MAX_ROOT_CUSTOMERS_COUNT).map(c => {
+      if (!c || typeof c !== 'object') return c;
+      if (Array.isArray(c.history) && c.history.length > MAX_ROOT_CUSTOMER_HISTORY) {
+        return { ...c, history: c.history.slice(0, MAX_ROOT_CUSTOMER_HISTORY) };
+      }
+      return c;
+    });
+  }
   if (Array.isArray(payload.khata)) {
     const existingCloudKhata = existingRootFields?.khata ? firestoreValueToJson(existingRootFields.khata) : [];
     const existingCachedKhata = Array.isArray(cachedStore?.khata) ? cachedStore.khata : [];
@@ -1031,7 +1169,14 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
       const key = String(entry.id);
       khataMap.set(key, mergeKhataEntry(khataMap.get(key), entry));
     });
-    fieldsToPatch.khata = Array.from(khataMap.values()).sort((a, b) => getKhataRecency(b) - getKhataRecency(a));
+    fieldsToPatch.khata = Array.from(khataMap.values())
+      .sort((a, b) => {
+        const aUnpaid = !a?.isDeleted && Number(a?.balanceDue || 0) > 0 ? 1 : 0;
+        const bUnpaid = !b?.isDeleted && Number(b?.balanceDue || 0) > 0 ? 1 : 0;
+        if (bUnpaid !== aUnpaid) return bUnpaid - aUnpaid;
+        return getKhataRecency(b) - getKhataRecency(a);
+      })
+      .slice(0, MAX_ROOT_KHATA_COUNT);
   }
   if (Array.isArray(payload.kots)) fieldsToPatch.kots = payload.kots;
   if (payload.subscription) fieldsToPatch.subscription = payload.subscription;
@@ -1052,11 +1197,14 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
   }
 
   // Build field paths for updateMask (using per-table dot paths when cold-container GET failed so other tables are never wiped)
+  const _formatFirestoreFieldSegment = (seg) => (
+    /^[A-Za-z_][A-Za-z0-9_]*$/.test(seg) ? seg : `\`${seg}\``
+  );
   const updateMaskFieldList = [];
   for (const fieldKey of Object.keys(fieldsToPatch)) {
     if (fieldKey === 'tables' && usePerTableDotMask && perTableMaskKeys.length > 0) {
       for (const tKey of perTableMaskKeys) {
-        updateMaskFieldList.push(`tables.${tKey}`);
+        updateMaskFieldList.push(`tables.${_formatFirestoreFieldSegment(tKey)}`);
       }
     } else {
       updateMaskFieldList.push(fieldKey);
@@ -1173,13 +1321,85 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
         ? cachedStore.staff
         : (hydratedRootSnapshot.staff !== undefined ? hydratedRootSnapshot.staff : undefined));
 
+  const _overlayStockLevelsOnMenu = (menuArr, levelsObj, fallbackUpdatedAtMs = 0) => {
+    if (!Array.isArray(menuArr) || !levelsObj) return menuArr;
+    return menuArr.map(m => {
+      const k = m && m.id !== undefined ? String(m.id) : '';
+      if (k && Object.prototype.hasOwnProperty.call(levelsObj, k)) {
+        const entry = levelsObj[k];
+        const qtyVal = (entry && typeof entry === 'object') ? Number(entry.qty) : Number(entry);
+        const entryTs = (entry && typeof entry === 'object' && Number.isFinite(Number(entry.updatedAt)))
+          ? Number(entry.updatedAt)
+          : fallbackUpdatedAtMs;
+        const itemTs = Number(m.updatedAt || 0) || 0;
+        if (Number.isFinite(qtyVal) && qtyVal >= 0 && (!entryTs || !itemTs || entryTs >= itemTs)) {
+          return { ...m, stockQty: qtyVal, stock: qtyVal };
+        }
+      }
+      return m;
+    });
+  };
+
+  // Pre-sanitize stockUpdates (and propagate admin persistMenu() trackStock restocks)
+  // BEFORE constructing updatedState so warm cache, intervening table taps, and /inventory_stock/levels stay 100% consistent.
+  const nowStockMs = Date.now();
+  const cleanStockLevels = Object.create(null);
+  const stockMaskPaths = [];
+  let acceptedStockKeys = 0;
+  const FORBIDDEN_STOCK_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']);
+  const _recordCleanStock = (rawId, rawQty) => {
+    if (acceptedStockKeys >= 100) return;
+    const safeId = String(rawId || '').trim();
+    if (!safeId || FORBIDDEN_STOCK_KEYS.has(safeId) || !/^[A-Za-z0-9_.:-]{1,64}$/.test(safeId)) return;
+    if (typeof rawQty !== 'number' && (typeof rawQty !== 'string' || rawQty.trim() === '')) return;
+    const numQty = Number(rawQty);
+    if (Number.isFinite(numQty) && numQty >= 0) {
+      if (!Object.prototype.hasOwnProperty.call(cleanStockLevels, safeId)) {
+        stockMaskPaths.push(`levels.${_formatFirestoreFieldSegment(safeId)}`);
+        acceptedStockKeys++;
+      }
+      cleanStockLevels[safeId] = numQty;
+    }
+  };
+  if (payload.stockUpdates && typeof payload.stockUpdates === 'object' && !Array.isArray(payload.stockUpdates)) {
+    for (const [itemId, qty] of Object.entries(payload.stockUpdates)) {
+      _recordCleanStock(itemId, qty);
+    }
+  }
+  // Propagate admin restocks from persistMenu() into /inventory_stock/levels so cold reads never revert restocks
+  if (Array.isArray(fieldsToPatch.menu)) {
+    for (const m of fieldsToPatch.menu) {
+      if (m && m.trackStock === true && m.id !== undefined) {
+        const qty = (m.stockQty !== undefined) ? m.stockQty : m.stock;
+        _recordCleanStock(m.id, qty);
+      }
+    }
+  }
+
+  // Merge carried-forward _stockLevels from warm cache so intervening non-menu syncs (e.g. table taps)
+  // never wipe prior stockUpdates overlays with stale root-doc menu stock counts!
+  const carriedStockLevels = (cachedStore && cachedStore._stockLevels && typeof cachedStore._stockLevels === 'object')
+    ? { ...cachedStore._stockLevels }
+    : {};
+  for (const [k, qty] of Object.entries(cleanStockLevels)) {
+    carriedStockLevels[k] = { qty, updatedAt: nowStockMs };
+  }
+
   const fullCachedBase = (cachedStore && cachedStore._hasFullSnapshot === true) ? cachedStore : {};
   const partialCachedFallback = (cachedStore && !cachedStore._hasFullSnapshot) ? cachedStore : {};
+  const mergedMenuForState = (fieldsToPatch.menu !== undefined)
+    ? fieldsToPatch.menu
+    : (hydratedRootSnapshot.menu !== undefined ? hydratedRootSnapshot.menu : (fullCachedBase.menu || partialCachedFallback.menu));
+  const hasAnyStockLevels = Object.keys(carriedStockLevels).length > 0;
   const updatedState = {
     ...partialCachedFallback,
     ...fullCachedBase,
     ...hydratedRootSnapshot,
     ...fieldsToPatch,
+    ...(mergedMenuForState !== undefined
+      ? { menu: hasAnyStockLevels ? _overlayStockLevelsOnMenu(mergedMenuForState, carriedStockLevels, nowStockMs) : mergedMenuForState }
+      : {}),
+    ...(hasAnyStockLevels ? { _stockLevels: carriedStockLevels } : {}),
     staff: effectiveStaff,
     history: fullMergedHistory.length > 0 ? fullMergedHistory : (hydratedRootSnapshot.history || []),
     tables: mergedTablesState,
@@ -1453,6 +1673,30 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
     );
   }
 
+  // 7. Sync Lightweight Menu Stock Levels Subcollection (/{collection}/{storeCode}/inventory_stock/levels)
+  // Decouples checkout stock deduction from persistMenu() so menuVersion & 9-device menu re-fetches are never triggered!
+  if (acceptedStockKeys > 0) {
+    const stockMaskQuery = [...stockMaskPaths, 'storeCode', 'updatedAt']
+      .map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`)
+      .join('&');
+    const stockDocUrl = `${base}/${collection}/${encodeURIComponent(code)}/inventory_stock/levels?${stockMaskQuery}`;
+    postRootTasks.push(
+      fetchWithTimeout(stockDocUrl, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fields: jsonToFirestoreFields({
+            levels: { ...cleanStockLevels },
+            storeCode: code,
+            updatedAt: timestamp
+          })
+        })
+      }).catch((err) => {
+        console.warn('[SYNC REST] inventory_stock patch notice:', err?.message || err);
+      })
+    );
+  }
+
   await Promise.allSettled(postRootTasks);
 
   return {
@@ -1581,6 +1825,34 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
     const profileObj = fields.profile ? firestoreValueToJson(fields.profile) : null;
     const ownerEmail = (fields.ownerEmail ? firestoreValueToJson(fields.ownerEmail) : null) || profileObj?.ownerEmail || profileObj?.email || null;
     const parsedHistory = fields.history ? firestoreValueToJson(fields.history) : [];
+    let parsedMenu = fields.menu ? firestoreValueToJson(fields.menu) : [];
+    // Cost Guard: Only read /inventory_stock/levels when the shop actually has trackStock items
+    // (0 extra Firestore reads for shops that don't use stock tracking).
+    const hasTrackedStockItems = Array.isArray(parsedMenu) && parsedMenu.some(m => m && m.trackStock === true);
+    if (hasTrackedStockItems) {
+      try {
+        const stockRes = await fetchWithTimeout(`${rootUrl}/inventory_stock/levels`).catch(() => null);
+        if (stockRes && stockRes.ok) {
+          const stockDoc = await stockRes.json();
+          const stockLevels = stockDoc?.fields?.levels ? firestoreValueToJson(stockDoc.fields.levels) : null;
+          const stockDocUpdatedAtStr = stockDoc?.fields?.updatedAt ? firestoreValueToJson(stockDoc.fields.updatedAt) : '';
+          const stockDocUpdatedAtMs = stockDocUpdatedAtStr ? (Date.parse(stockDocUpdatedAtStr) || 0) : 0;
+          if (stockLevels && typeof stockLevels === 'object' && !Array.isArray(stockLevels)) {
+            parsedMenu = parsedMenu.map(m => {
+              const k = m && m.id !== undefined ? String(m.id) : '';
+              if (k && Object.prototype.hasOwnProperty.call(stockLevels, k)) {
+                const numQty = Number(stockLevels[k]);
+                const itemUpdatedAtMs = Number(m.updatedAt || 0) || 0;
+                if (Number.isFinite(numQty) && numQty >= 0 && (!stockDocUpdatedAtMs || !itemUpdatedAtMs || stockDocUpdatedAtMs >= itemUpdatedAtMs)) {
+                  return { ...m, stockQty: numQty, stock: numQty };
+                }
+              }
+              return m;
+            });
+          }
+        }
+      } catch (_) {}
+    }
     const baseResult = {
       success: true,
       storeCode: code,
@@ -1591,7 +1863,7 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
       showQr: profileObj?.showQr !== undefined ? profileObj.showQr : (profileObj ? true : null),
       staff: fields.staff ? firestoreValueToJson(fields.staff) : [],
       deletedStaffIds: fields.deletedStaffIds ? firestoreValueToJson(fields.deletedStaffIds) : [],
-      menu: fields.menu ? firestoreValueToJson(fields.menu) : [],
+      menu: parsedMenu,
       deletedMenuIds: fields.deletedMenuIds ? firestoreValueToJson(fields.deletedMenuIds) : [],
       deletedMenuNames: fields.deletedMenuNames ? firestoreValueToJson(fields.deletedMenuNames) : [],
       menuVersion: fields.menuVersion ? firestoreValueToJson(fields.menuVersion) : 0,

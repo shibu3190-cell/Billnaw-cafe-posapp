@@ -63,6 +63,7 @@ import {
   issueStaffSessionTokenForStore,
   checkRateLimit,
   enforceTenantRbac,
+  computeSlidingTokenRefreshes,
   resolveAndValidateNetworkPrinterTarget,
   validateGoogleSheetsWebhookUrl
 } from './server/auth-service.js';
@@ -243,6 +244,9 @@ function guardRoute(req, res, options = {}) {
   }
   if (auth.refreshedToken) {
     res.setHeader('x-refreshed-token', auth.refreshedToken);
+  }
+  if (auth.refreshedStaffToken) {
+    res.setHeader('x-refreshed-staff-token', auth.refreshedStaffToken);
   }
   return {
     ...auth,
@@ -1718,7 +1722,8 @@ app.post('/api/auth/logout', (req, res) => {
   try {
     const auth = guardRoute(req, res, {
       requireStoreCode: false,
-      requiredPermission: null
+      requiredPermission: null,
+      skipTokenRefresh: true
     });
     if (!auth) return;
 
@@ -1905,8 +1910,16 @@ function checkTenantAuth(req, res, targetStoreCode, allowGracefulMigration = fal
   }
 
   const auth = verifyTenantAuthorization({ token, targetStoreCode, allowGracefulMigration: false });
+  if (auth.authorized) {
+    const sliding = computeSlidingTokenRefreshes(req, auth, targetStoreCode);
+    if (sliding.refreshedToken) auth.refreshedToken = sliding.refreshedToken;
+    if (sliding.refreshedStaffToken) auth.refreshedStaffToken = sliding.refreshedStaffToken;
+  }
   if (auth.refreshedToken) {
     res.setHeader('x-refreshed-token', auth.refreshedToken);
+  }
+  if (auth.refreshedStaffToken) {
+    res.setHeader('x-refreshed-staff-token', auth.refreshedStaffToken);
   }
   return auth;
 }
@@ -2000,7 +2013,7 @@ app.post('/api/sync/store-data', async (req, res) => {
     if (!auth.authorized) {
       return res.status(auth.status || 401).json({ success: false, error: auth.error });
     }
-    const { ownerEmail, profile, staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport } = req.body || {};
+    const { ownerEmail, profile, staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates } = req.body || {};
 
     if (staff !== undefined || replaceStaff !== undefined || deletedStaffId !== undefined || deletedStaffIds !== undefined) {
       const staffRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'manage_staff' });
@@ -2044,6 +2057,12 @@ app.post('/api/sync/store-data', async (req, res) => {
         return sendRbacDenied(res, khataRbac);
       }
     }
+    if (stockUpdates !== undefined) {
+      const stockRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'settle_bills' });
+      if (!stockRbac.allowed) {
+        return sendRbacDenied(res, stockRbac);
+      }
+    }
 
     const settingsRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'change_settings' });
     const hasOperationalPayload = (
@@ -2053,7 +2072,8 @@ app.post('/api/sync/store-data', async (req, res) => {
       customers !== undefined ||
       expenses !== undefined ||
       khata !== undefined ||
-      dailyReport !== undefined
+      dailyReport !== undefined ||
+      stockUpdates !== undefined
     );
     if (!settingsRbac.allowed && !hasOperationalPayload && (ownerEmail !== undefined || profile !== undefined)) {
       return sendRbacDenied(res, settingsRbac);
@@ -2078,7 +2098,7 @@ app.post('/api/sync/store-data', async (req, res) => {
       ownerEmail: normalizedEmail || undefined,
       profile: safeProfile,
       allowVoidAndEdit,
-      staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport
+      staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates
     });
     res.status(result.success ? 200 : (result.status >= 400 ? result.status : 500)).json(result);
   } catch (err) {

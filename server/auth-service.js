@@ -2876,6 +2876,62 @@ export function resolveEffectiveStoreCode(ctx, {
 /**
  * Authoritative shared Express + Netlify Tenant Authentication & RBAC Guard.
  */
+export const SLIDING_SHOP_REFRESH_WINDOW_SEC = 7 * 24 * 3600; // Refresh 30d shop JWT when < 7 days remain
+export const SLIDING_STAFF_REFRESH_WINDOW_SEC = 6 * 3600;     // Refresh 24h staff JWT when < 6 hours remain
+
+/**
+ * Shared sliding-refresh helper for routes that use verifyTenantAuthorization directly (e.g. /api/sync/store-data).
+ * Strictly enforces:
+ *   - Non-empty, matching storeCode (prevents cross-tenant minting)
+ *   - Never refreshes temporary elevatedMenu (30m) PIN elevation tokens
+ */
+export function computeSlidingTokenRefreshes(reqOrEvent, authResult, storeCode) {
+  if (!authResult || !authResult.authorized) return { refreshedToken: null, refreshedStaffToken: null };
+  const primaryRole = normalizeBackendRole(authResult.user?.role || 'Cashier');
+  if (primaryRole === 'SuperAdmin') return { refreshedToken: null, refreshedStaffToken: null };
+  const authStore = String(authResult.storeCode || authResult.user?.storeCode || '').trim().toUpperCase();
+  const effectiveStore = String(storeCode || authStore).trim().toUpperCase();
+  if (!authStore || !effectiveStore || effectiveStore !== authStore) {
+    return { refreshedToken: null, refreshedStaffToken: null };
+  }
+
+  const ctx = normalizeRequestContext(reqOrEvent, null, { allowBodyToken: true, allowQueryToken: true });
+  const nowEpochSec = Math.floor(Date.now() / 1000);
+  let refreshedToken = authResult.refreshedToken || null;
+  if (!refreshedToken && ctx.token) {
+    const shopJwtCheck = verifySignedAuthToken(ctx.token);
+    if (shopJwtCheck.valid && shopJwtCheck.payload?.exp && (shopJwtCheck.payload.exp - nowEpochSec) < SLIDING_SHOP_REFRESH_WINDOW_SEC) {
+      refreshedToken = createSignedAuthToken({
+        uid: shopJwtCheck.payload.uid || authResult.user?.uid,
+        email: shopJwtCheck.payload.email || authResult.user?.email || '',
+        storeCode: authStore,
+        role: primaryRole
+      });
+    }
+  }
+
+  let refreshedStaffToken = null;
+  if (ctx.staffToken) {
+    const staffCheck = verifyStaffSessionToken(ctx.staffToken, authStore);
+    const sp = staffCheck.valid ? staffCheck.payload : null;
+    if (sp && sp.elevatedMenu !== true && sp.exp && (sp.exp - nowEpochSec) < SLIDING_STAFF_REFRESH_WINDOW_SEC) {
+      const signedRole = normalizeBackendRole(staffCheck.role || 'Cashier');
+      if ((ROLE_HIERARCHY_RANK[signedRole] || 0) <= (ROLE_HIERARCHY_RANK[primaryRole] || 0)) {
+        refreshedStaffToken = createStaffSessionToken({
+          storeCode: authStore,
+          email: sp.email || authResult.user?.email || '',
+          staffId: sp.staffId || '',
+          staffName: sp.staffName || '',
+          role: signedRole,
+          elevatedMenu: false,
+          ttlSeconds: 24 * 3600
+        });
+      }
+    }
+  }
+  return { refreshedToken, refreshedStaffToken };
+}
+
 export function enforceTenantRbac(reqOrEvent, {
   parsedBody = null,
   targetStoreCode = null,
@@ -2885,7 +2941,8 @@ export function enforceTenantRbac(reqOrEvent, {
   requireExplicitTargetStore = false,
   allowGracefulMigration = false,
   allowBodyToken = true,
-  allowQueryToken = true
+  allowQueryToken = true,
+  skipTokenRefresh = false
 } = {}) {
   const ctx = normalizeRequestContext(reqOrEvent, parsedBody, { allowBodyToken, allowQueryToken });
 
@@ -3028,6 +3085,43 @@ export function enforceTenantRbac(reqOrEvent, {
     }
   }
 
+  // 6. Sliding token refresh: seamlessly renew expiring valid shop (<7d) & non-elevated staff (<6h) JWTs
+  // Never refresh on logout/revoke (skipTokenRefresh), never refresh empty-storeCode tokens,
+  // and NEVER sliding-refresh temporary 30-min elevatedMenu tokens!
+  const nowEpochSec = Math.floor(Date.now() / 1000);
+  const canRefreshTenantToken = Boolean(!skipTokenRefresh && !isSuperAdmin && authStore && effectiveStoreCode === authStore);
+  let refreshedToken = skipTokenRefresh ? null : (authResult.refreshedToken || null);
+  if (canRefreshTenantToken && !refreshedToken && ctx.token) {
+    const shopJwtCheck = verifySignedAuthToken(ctx.token);
+    if (shopJwtCheck.valid && shopJwtCheck.payload?.exp && (shopJwtCheck.payload.exp - nowEpochSec) < SLIDING_SHOP_REFRESH_WINDOW_SEC) {
+      refreshedToken = createSignedAuthToken({
+        uid: shopJwtCheck.payload.uid || authResult.user?.uid,
+        email: shopJwtCheck.payload.email || authResult.user?.email || '',
+        storeCode: authStore,
+        role: primaryRole
+      });
+    }
+  }
+  let refreshedStaffToken = null;
+  if (
+    canRefreshTenantToken &&
+    staffPayload &&
+    !elevatedMenu &&
+    staffPayload.elevatedMenu !== true &&
+    staffPayload.exp &&
+    (staffPayload.exp - nowEpochSec) < SLIDING_STAFF_REFRESH_WINDOW_SEC
+  ) {
+    refreshedStaffToken = createStaffSessionToken({
+      storeCode: authStore,
+      email: staffPayload.email || authResult.user?.email || '',
+      staffId: staffPayload.staffId || '',
+      staffName: staffPayload.staffName || '',
+      role: effectiveRole,
+      elevatedMenu: false,
+      ttlSeconds: 24 * 3600
+    });
+  }
+
   return {
     authorized: true,
     status: 200,
@@ -3039,7 +3133,8 @@ export function enforceTenantRbac(reqOrEvent, {
     viaAdminSecret: false,
     user: authResult.user,
     staff: staffPayload,
-    refreshedToken: authResult.refreshedToken || null
+    refreshedToken,
+    refreshedStaffToken
   };
 }
 

@@ -2904,6 +2904,7 @@ async function confirmCheckout() {
         selectedCustomerForOrder = null;
 
         let stockModified = false;
+        const stockUpdates = {};
         tInfo.items.forEach(cartItem => { 
             const mItem = menuItems.find(m => m.id === cartItem.id); 
             if (mItem && mItem.trackStock) { 
@@ -2911,13 +2912,16 @@ async function confirmCheckout() {
                 if (mItem.stockQty < 0) mItem.stockQty = 0; 
                 mItem.stock = mItem.stockQty;
                 mItem.updatedAt = Date.now();
+                stockUpdates[String(mItem.id)] = mItem.stockQty;
                 stockModified = true;
             } 
         });
-        if (stockModified && (typeof canCurrentStaffManageMenu !== 'function' || canCurrentStaffManageMenu())) {
-            persistMenu(); 
-        } else if (stockModified && typeof idb !== 'undefined' && idb.set) {
-            idb.set('cafe_menu', menuItems);
+        if (stockModified) {
+            if (typeof persistMenuStockDelta === 'function') {
+                persistMenuStockDelta(stockUpdates);
+            } else if (typeof idb !== 'undefined' && idb.set) {
+                idb.set('cafe_menu', menuItems);
+            }
         }
         orderHistory.unshift(newOrder); 
         if (typeof saveToLocal === 'function') {
