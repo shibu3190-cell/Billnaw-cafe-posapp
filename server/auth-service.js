@@ -785,8 +785,94 @@ export function createSignedAuthToken(payload = {}) {
   return `${header}.${body}.${signature}`;
 }
 
+function isProductionRuntime() {
+  return Boolean((process.env.NETLIFY || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
+}
+
+function loadFirebaseServiceAccountForCustomToken() {
+  try {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+      const parsed = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+      if (parsed && parsed.client_email && parsed.private_key) {
+        return {
+          client_email: String(parsed.client_email).trim(),
+          private_key: String(parsed.private_key).replace(/\\n/g, '\n')
+        };
+      }
+    }
+  } catch (_) {}
+  const clientEmail = String(process.env.FIREBASE_CLIENT_EMAIL || '').trim();
+  const privateKey = String(process.env.FIREBASE_PRIVATE_KEY || '').replace(/\\n/g, '\n').trim();
+  if (clientEmail && privateKey) {
+    return { client_email: clientEmail, private_key: privateKey };
+  }
+  return null;
+}
+
+/**
+ * Mints a true Firebase Auth RS256 Custom Token signed with the Firebase Service Account private key
+ * so client SDK `signInWithCustomToken()` establishes a real `request.auth` session for live onSnapshot.
+ * Returns null if no Firebase Service Account credentials are configured in the environment.
+ */
+export function createFirebaseCustomToken(payload = {}) {
+  const sa = loadFirebaseServiceAccountForCustomToken();
+  if (!sa) return null;
+
+  const cleanStoreCode = String(payload.storeCode || '').trim().toUpperCase();
+  if (!cleanStoreCode) return null;
+  const cleanEmail = normalizeEmail(payload.email || '');
+  const normRoleLower = String(payload.role || '').trim().toLowerCase();
+  if (!normRoleLower) return null;
+  const isOwnerOrAdmin = ['owner', 'admin', 'superadmin'].includes(normRoleLower);
+
+  const rawUid = String(
+    payload.uid ||
+    (cleanEmail ? `usr_${hashStringServer(cleanEmail).slice(0, 12)}` : `usr_${crypto.randomBytes(6).toString('hex')}`)
+  ).trim().slice(0, 128);
+  const uid = rawUid || `usr_${crypto.randomBytes(6).toString('hex')}`;
+
+  const now = Math.floor(Date.now() / 1000);
+  // Firebase Auth custom token maximum lifetime is strictly 3600 seconds
+  const ttl = (typeof payload.ttlSeconds === 'number' && payload.ttlSeconds > 0)
+    ? Math.min(3600, Math.floor(payload.ttlSeconds))
+    : 3600;
+
+  const customClaims = {
+    tenantId: cleanStoreCode,
+    storeCode: cleanStoreCode,
+    shopId: cleanStoreCode,
+    cafeId: cleanStoreCode,
+    cafe_id: cleanStoreCode,
+    role: normRoleLower,
+    isOwner: isOwnerOrAdmin
+  };
+  if (cleanEmail) {
+    customClaims.email = cleanEmail;
+    customClaims.email_verified = true;
+  }
+
+  const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify({
+    iss: sa.client_email,
+    sub: sa.client_email,
+    aud: 'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit',
+    iat: now,
+    exp: now + ttl,
+    uid,
+    claims: customClaims
+  })).toString('base64url');
+
+  try {
+    const signature = crypto.createSign('RSA-SHA256').update(`${header}.${body}`).sign(sa.private_key, 'base64url');
+    return `${header}.${body}.${signature}`;
+  } catch (err) {
+    console.warn('[FIREBASE AUTH] Failed to sign RS256 custom token:', err?.message || err);
+    return null;
+  }
+}
+
 export function createCustomAuthToken(payload) {
-  return createSignedAuthToken(payload);
+  return createFirebaseCustomToken(payload) || createSignedAuthToken(payload);
 }
 
 // Bounded in-memory JWT revocation blocklist keyed by SHA-256 hash of revoked JWTs
@@ -1169,13 +1255,15 @@ async function syncShopToFirestore(storeCode, shopData) {
     if (!CONFIG?.firebase?.projectId || !CONFIG?.firebase?.firestoreDatabaseId) return;
     const codeStr = String(storeCode || '').trim();
     const emailStr = String(shopData?.ownerEmail || '').toLowerCase();
-    // Skip synthetic startup self-test accounts from polluting live Cloud Firestore
+    // Skip synthetic startup self-test accounts from polluting live Cloud Firestore (disabled in production runtime)
     if (
-      codeStr.startsWith('SHOP-AUDITSHO-') ||
-      codeStr.startsWith('SHOP-ALEXCAFE-') ||
-      emailStr.includes('selftest') ||
-      emailStr.includes('audit_') ||
-      emailStr.endsWith('@billnawcafe.com')
+      !isProductionRuntime() && (
+        codeStr.startsWith('SHOP-AUDITSHO-') ||
+        codeStr.startsWith('SHOP-ALEXCAFE-') ||
+        emailStr.includes('selftest') ||
+        emailStr.includes('audit_') ||
+        emailStr.endsWith('@billnawcafe.com')
+      )
     ) {
       return;
     }
@@ -1335,7 +1423,12 @@ export function sendOtp(email, purpose = 'login') {
     console.warn(`[AUTH OTP] Async dispatch error for ${normalizedEmail}:`, err.message);
   });
 
-  const isTestOrAudit = normalizedEmail.includes('selftest') || normalizedEmail.includes('audit_') || normalizedEmail.endsWith('@billnawcafe.com') || process.env.NODE_ENV === 'test';
+  const isTestOrAudit = !isProductionRuntime() && (
+    normalizedEmail.includes('selftest') ||
+    normalizedEmail.includes('audit_') ||
+    normalizedEmail.endsWith('@billnawcafe.com') ||
+    process.env.NODE_ENV === 'test'
+  );
 
   const otpTicket = generateOtpTicket(normalizedEmail, otp, purpose);
 
@@ -1368,8 +1461,13 @@ export function sendOtp(email, purpose = 'login') {
  * Seamlessly falls back to terminal logging if credentials are not yet set.
  */
 export async function sendActualOtpEmail(toEmail, otp, purpose = 'login') {
-  // Skip synthetic test and audit accounts from consuming real SMTP sending quota
-  const isTestEmail = toEmail.includes('selftest') || toEmail.includes('audit_') || toEmail.endsWith('@billnawcafe.com') || process.env.NODE_ENV === 'test';
+  // Skip synthetic test and audit accounts from consuming real SMTP sending quota (disabled in production)
+  const isTestEmail = !isProductionRuntime() && (
+    toEmail.includes('selftest') ||
+    toEmail.includes('audit_') ||
+    toEmail.endsWith('@billnawcafe.com') ||
+    process.env.NODE_ENV === 'test'
+  );
   if (isTestEmail) {
     console.log(`[AUTH OTP] 🧪 Test email skipped from SMTP delivery: ${toEmail} -> ${otp}`);
     return { sent: true, provider: 'test-mock' };
@@ -2181,15 +2279,17 @@ export function rebindOtpVerificationStoreCode(email, oldStoreCode, newStoreCode
       sessionStore.set(sessionToken, sess);
     }
   }
-  const signedJwt = createSignedAuthToken({
+  const tokenPayload = {
     uid: user?.uid || 'usr_' + crypto.createHash('sha256').update(normEmail).digest('hex').slice(0, 10),
     email: normEmail,
     storeCode: newStoreCode,
     role: user?.role || 'Owner'
-  });
+  };
+  const signedJwt = createSignedAuthToken(tokenPayload);
+  const customToken = createCustomAuthToken(tokenPayload);
   recentVerifiedOtpStore.delete(normEmail);
   saveAuthStoreToDisk();
-  return { token: signedJwt, customToken: signedJwt, storeCode: newStoreCode };
+  return { token: signedJwt, customToken, storeCode: newStoreCode };
 }
 
 /**
@@ -2467,7 +2567,7 @@ export function resetAdminPinWithOtp(ownerEmail, otp, newPin, storeCode, staffId
       }
     : undefined;
   const emailLower = String(normEmail || shop.ownerEmail || '').toLowerCase();
-  const isSyntheticAudit = (
+  const isSyntheticAudit = !isProductionRuntime() && (
     code.startsWith('SHOP-AUDITSHO-') ||
     code.startsWith('SHOP-ALEXCAFE-') ||
     code.startsWith('SHOP_TEST_') ||
@@ -2617,8 +2717,10 @@ function seedDemoData() {
   }
 }
 
-// Initial seed
-seedDemoData();
+// Initial demo seed (strictly disabled in production unless explicitly enabled via ENABLE_DEMO_ACCOUNT=true)
+if (!isProductionRuntime() || process.env.ENABLE_DEMO_ACCOUNT === 'true') {
+  seedDemoData();
+}
 
 /**
  * Self-test suite executing all 14 authentication and OTP verification vectors.
@@ -3144,5 +3246,7 @@ export {
   validateGoogleSheetsWebhookUrl
 } from './network-guard.js';
 
-// Execute self-test on load to guarantee module integrity
-runAuthSelfTest();
+// Execute self-test on load in non-production environments to guarantee module integrity
+if (!isProductionRuntime() && process.env.DISABLE_AUTH_SELFTEST !== 'true') {
+  runAuthSelfTest();
+}

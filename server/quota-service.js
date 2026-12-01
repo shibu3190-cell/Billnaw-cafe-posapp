@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG } from './config.js';
 import { resolveGeminiApiKey } from './gemini-service.js';
+import { getFirestoreAuthHeaders } from './sync-service.js';
 
 const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
 export const DEFAULT_MONTHLY_LIMIT = 15;
@@ -171,9 +172,13 @@ export async function getClientProfileData(clientId, { forceRefresh = false } = 
   const legacyClientUrl = `${FIRESTORE_BASE}/clients/${encodeURIComponent(targetId)}`;
 
   let confirmedNotFoundCount = 0;
+  const fsAuthHeaders = await getFirestoreAuthHeaders();
   for (const url of [shopQuotaUrl, legacyClientUrl]) {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined });
+      const res = await fetch(url, {
+        headers: { ...fsAuthHeaders },
+        signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined
+      });
       if (res && res.status === 404) {
         confirmedNotFoundCount++;
       } else if (res && res.ok) {
@@ -231,21 +236,24 @@ export async function updateClientProfileData(clientId, fieldsToUpdate) {
     else if (typeof v === 'boolean') firestoreFields[k] = { booleanValue: v };
   }
 
-  // Skip synthetic test IDs from polluting live Cloud Firestore
+  // Skip synthetic test IDs from polluting live Cloud Firestore (disabled in production runtime)
+  const isProdQuotaRuntime = Boolean((process.env.NETLIFY || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
   const idStr = String(targetId || '');
   if (
-    idStr.includes('TEST') ||
-    idStr.includes('ADV_') ||
-    idStr.includes('AUDITOR') ||
-    idStr.includes('BURST') ||
-    idStr.includes('EXHAUST') ||
-    idStr.includes('BYOK') ||
-    idStr.includes('PROBE') ||
-    idStr.includes('FAIL_RELEASE') ||
-    idStr.includes('MULTI_SHOP') ||
-    idStr.includes('SHOP_GUARD') ||
-    idStr.includes('SHOP_TENANT') ||
-    idStr.includes('SHOP_AUTH')
+    !isProdQuotaRuntime && (
+      idStr.includes('TEST') ||
+      idStr.includes('ADV_') ||
+      idStr.includes('AUDITOR') ||
+      idStr.includes('BURST') ||
+      idStr.includes('EXHAUST') ||
+      idStr.includes('BYOK') ||
+      idStr.includes('PROBE') ||
+      idStr.includes('FAIL_RELEASE') ||
+      idStr.includes('MULTI_SHOP') ||
+      idStr.includes('SHOP_GUARD') ||
+      idStr.includes('SHOP_TENANT') ||
+      idStr.includes('SHOP_AUTH')
+    )
   ) {
     return true;
   }
@@ -253,12 +261,13 @@ export async function updateClientProfileData(clientId, fieldsToUpdate) {
   const targets = [
     `${FIRESTORE_BASE}/shops/${encodeURIComponent(targetId)}/quota/menu_scans?${updateMask}`
   ];
+  const fsAuthHeaders = await getFirestoreAuthHeaders();
 
   for (const url of targets) {
     try {
       await fetch(url, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...fsAuthHeaders },
         body: JSON.stringify({ fields: firestoreFields }),
         signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined
       }).catch(() => null);

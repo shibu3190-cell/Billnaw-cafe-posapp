@@ -1141,19 +1141,29 @@ async function renderDashboardAnalytics() {
 }
 window.renderDashboardAnalytics = renderDashboardAnalytics;
 
+async function ensureChartJsLoaded() {
+    if (window.Chart) return true;
+    if (typeof loadLazyScript !== 'function') return false;
+    try {
+        await loadLazyScript('js/vendor/chart.umd.min.js?v=3010');
+        return Boolean(window.Chart);
+    } catch (localErr) {
+        try {
+            await loadLazyScript('https://cdn.jsdelivr.net/npm/chart.js');
+            return Boolean(window.Chart);
+        } catch (e) {
+            console.warn("Could not lazy-load Chart.js:", e);
+            return false;
+        }
+    }
+}
+
 async function renderDashboardChart(orders, expenses, selectedMonth) {
     const ctx = document.getElementById('monthlySalesChart');
     if (!ctx) return;
 
-    if (!window.Chart && typeof loadLazyScript === 'function') {
-        try {
-            await loadLazyScript('https://cdn.jsdelivr.net/npm/chart.js');
-        } catch (e) {
-            console.warn("Could not lazy-load Chart.js:", e);
-            return;
-        }
-    }
-    if (!window.Chart) return;
+    const loaded = await ensureChartJsLoaded();
+    if (!loaded || !window.Chart) return;
 
     let labels = [];
     let salesData = [];
@@ -1295,15 +1305,8 @@ async function renderDonutChart(orders, expenses) {
     const canvas = document.getElementById('dashDonutChart') || document.getElementById('revenueDistributionDonut');
     if (!canvas) return;
 
-    if (!window.Chart && typeof loadLazyScript === 'function') {
-        try {
-            await loadLazyScript('https://cdn.jsdelivr.net/npm/chart.js');
-        } catch (e) {
-            console.warn("Could not lazy-load Chart.js for Donut:", e);
-            return;
-        }
-    }
-    if (!window.Chart) return;
+    const loaded = await ensureChartJsLoaded();
+    if (!loaded || !window.Chart) return;
 
     let labels = [];
     let datasetData = [];

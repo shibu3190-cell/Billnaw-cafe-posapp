@@ -20,14 +20,15 @@ service cloud.firestore {
     }
 
     function matchesTenantId(tenantId) {
-      return ('storeCode' in request.auth.token && request.auth.token.storeCode is string && request.auth.token.storeCode == tenantId) ||
+      return ('tenantId' in request.auth.token && request.auth.token.tenantId is string && request.auth.token.tenantId == tenantId) ||
+             ('storeCode' in request.auth.token && request.auth.token.storeCode is string && request.auth.token.storeCode == tenantId) ||
              ('cafe_id' in request.auth.token && request.auth.token.cafe_id is string && request.auth.token.cafe_id == tenantId) ||
              ('cafeId' in request.auth.token && request.auth.token.cafeId is string && request.auth.token.cafeId == tenantId) ||
              ('shopId' in request.auth.token && request.auth.token.shopId is string && request.auth.token.shopId == tenantId);
     }
 
     function hasAdminOrOwnerClaim() {
-      return ('role' in request.auth.token && request.auth.token.role is string && (request.auth.token.role == 'admin' || request.auth.token.role == 'owner')) ||
+      return ('role' in request.auth.token && request.auth.token.role is string && request.auth.token.role.lower() in ['admin', 'owner', 'superadmin']) ||
              ('isOwner' in request.auth.token && request.auth.token.isOwner == true);
     }
 
@@ -281,6 +282,7 @@ service cloud.firestore {
       match /menu_items/{menuId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantAdmin(cafeId); }
       match /menu_meta/{metaId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantAdmin(cafeId); }
       match /inventory/{itemId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
+      match /inventory_stock/{docId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
       match /customers/{customerId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
       match /khata_payments/{paymentId} { allow read, create: if isTenantStaff(cafeId); allow update, delete: if false; }
       match /expenses/{expenseId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
@@ -400,6 +402,7 @@ service cloud.firestore {
       match /menu_items/{menuId} { allow read: if isTenantStaff(shopId); allow write: if isTenantAdmin(shopId); }
       match /menu_meta/{metaId} { allow read: if isTenantStaff(shopId); allow write: if isTenantAdmin(shopId); }
       match /inventory/{itemId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
+      match /inventory_stock/{docId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
       match /customers/{customerId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
       match /khata_payments/{paymentId} { allow read, create: if isTenantStaff(shopId); allow update, delete: if false; }
       match /expenses/{expenseId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
@@ -521,6 +524,7 @@ service cloud.firestore {
       match /menu_items/{menuId} { allow read: if isTenantStaff(clientId); allow write: if isTenantAdmin(clientId); }
       match /menu_meta/{metaId} { allow read: if isTenantStaff(clientId); allow write: if isTenantAdmin(clientId); }
       match /inventory/{itemId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }
+      match /inventory_stock/{docId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }
       match /customers/{customerId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }
       match /khata_payments/{paymentId} { allow read, create: if isTenantStaff(clientId); allow update, delete: if false; }
       match /expenses/{expenseId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }

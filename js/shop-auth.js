@@ -1896,7 +1896,8 @@
             }
         } catch (e) {}
 
-        // 3. Await Firebase signOut
+        // 3. Guard against mid-logout RS256 re-hydration race, then await Firebase signOut
+        window._billnawLoggingOut = true;
         if (window.auth && typeof window.firebaseSignOut === 'function') {
             try {
                 await window.firebaseSignOut(window.auth).catch(() => {});
@@ -1907,6 +1908,7 @@
         // 4. Purge ALL storage, IndexedDB, cookies & SW Cache Storage on device logout
         await clearAllTenantLocalData();
         await purgeDeviceCookiesAndCaches();
+        window._billnawLoggingOut = false;
 
         // 5. Reset reactive in-memory state (tablesInfo MUST be an Object {}, never [])
         window.currentStaff = null;

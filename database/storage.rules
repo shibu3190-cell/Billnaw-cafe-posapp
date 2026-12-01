@@ -14,7 +14,8 @@ service firebase.storage {
     }
 
     function matchesTenantId(tenantId) {
-      return ('storeCode' in request.auth.token && request.auth.token.storeCode is string && request.auth.token.storeCode == tenantId) ||
+      return ('tenantId' in request.auth.token && request.auth.token.tenantId is string && request.auth.token.tenantId == tenantId) ||
+             ('storeCode' in request.auth.token && request.auth.token.storeCode is string && request.auth.token.storeCode == tenantId) ||
              ('cafe_id' in request.auth.token && request.auth.token.cafe_id is string && request.auth.token.cafe_id == tenantId) ||
              ('cafeId' in request.auth.token && request.auth.token.cafeId is string && request.auth.token.cafeId == tenantId) ||
              ('shopId' in request.auth.token && request.auth.token.shopId is string && request.auth.token.shopId == tenantId) ||
@@ -27,9 +28,8 @@ service firebase.storage {
 
     function isTenantAdmin(tenantId) {
       return isTenantStaff(tenantId) && (
-        ('role' in request.auth.token && request.auth.token.role is string && (request.auth.token.role == 'admin' || request.auth.token.role == 'owner')) ||
-        ('isOwner' in request.auth.token && request.auth.token.isOwner == true) ||
-        ('email' in request.auth.token && request.auth.token.email is string && request.auth.token.email.matches('.*@.*'))
+        ('role' in request.auth.token && request.auth.token.role is string && request.auth.token.role.lower() in ['admin', 'owner', 'superadmin']) ||
+        ('isOwner' in request.auth.token && request.auth.token.isOwner == true)
       );
     }
 
@@ -57,14 +57,14 @@ service firebase.storage {
     // --- Dual-Path Tenant Storage: /cafes/{cafeId}/... ---
     match /cafes/{cafeId} {
       
-      // Menu items & Store logos: Publicly / Authenticated readable by staff and guests
+      // Menu items & Store logos: Strictly tenant-isolated
       match /menu/{allPaths=**} {
-        allow read: if isAuthenticated();
+        allow read: if isTenantStaff(cafeId);
         allow create, update: if isTenantStaff(cafeId) && isValidImage();
         allow delete: if isTenantStaff(cafeId);
       }
       match /logos/{allPaths=**} {
-        allow read: if isAuthenticated();
+        allow read: if isTenantStaff(cafeId);
         allow create, update: if isTenantAdmin(cafeId) && isValidImage();
         allow delete: if isTenantAdmin(cafeId);
       }
@@ -92,12 +92,12 @@ service firebase.storage {
     // --- Dual-Path Tenant Storage: /shops/{shopId}/... ---
     match /shops/{shopId} {
       match /menu/{allPaths=**} {
-        allow read: if isAuthenticated();
+        allow read: if isTenantStaff(shopId);
         allow create, update: if isTenantStaff(shopId) && isValidImage();
         allow delete: if isTenantStaff(shopId);
       }
       match /logos/{allPaths=**} {
-        allow read: if isAuthenticated();
+        allow read: if isTenantStaff(shopId);
         allow create, update: if isTenantAdmin(shopId) && isValidImage();
         allow delete: if isTenantAdmin(shopId);
       }

@@ -42,7 +42,8 @@ import {
   getShopStatus,
   getPublicClientConfig,
   createShopExportBundle,
-  validateShopImportBundle
+  validateShopImportBundle,
+  getFirestoreAuthHeaders
 } from '../../server/sync-service.js';
 import {
   getRawMaterials,
@@ -72,6 +73,8 @@ import {
 } from '../../server/inventory-service.js';
 import {
   createSignedAuthToken,
+  createFirebaseCustomToken,
+  createCustomAuthToken,
   verifySignedAuthToken,
   generateOtpTicket,
   verifyOtpTicket,
@@ -368,9 +371,10 @@ async function persistOtpToFirestore(record) {
 
   // 3. Firestore REST API (L3 - external cloud db)
   try {
+    const fsAuth = await getFirestoreAuthHeaders();
     const res = await fetch(FIRESTORE_OTP_URL(email), {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...fsAuth },
       body: JSON.stringify({
         fields: {
           otp: { stringValue: String(record.otp) },
@@ -433,7 +437,8 @@ async function retrieveOtpFromFirestore(email) {
 
   // 3. Fallback to L3 Firestore REST API
   try {
-    const res = await fetch(FIRESTORE_OTP_URL(normEmail));
+    const fsAuth = await getFirestoreAuthHeaders();
+    const res = await fetch(FIRESTORE_OTP_URL(normEmail), { headers: { ...fsAuth } });
     if (res && res.ok) {
       const json = await res.json();
       if (json && json.fields) {
@@ -488,9 +493,10 @@ async function markOtpConsumedOrLocked(email, status = 'consumed') {
   } catch (_) {}
 
   try {
+    const fsAuth = await getFirestoreAuthHeaders();
     await fetch(FIRESTORE_OTP_URL(normEmail), {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...fsAuth },
       body: JSON.stringify({
         fields: {
           email: { stringValue: normEmail },
@@ -543,9 +549,10 @@ async function persistAuthUserToFirestore(user) {
       }
     } catch (_) {}
 
+    const fsAuth = await getFirestoreAuthHeaders();
     const res = await fetch(FIRESTORE_USER_URL(normEmail), {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...fsAuth },
       body: JSON.stringify({
         fields: {
           uid: { stringValue: String(user.uid || '') },
@@ -585,7 +592,8 @@ async function retrieveAuthUserFromFirestore(email) {
       }
     } catch (_) {}
 
-    const res = await fetch(FIRESTORE_USER_URL(normEmail));
+    const fsAuth = await getFirestoreAuthHeaders();
+    const res = await fetch(FIRESTORE_USER_URL(normEmail), { headers: { ...fsAuth } });
     if (!res || !res.ok) return null;
     const json = await res.json();
     if (!json || !json.fields) return null;
@@ -2216,7 +2224,12 @@ export async function handler(event, context) {
       await persistAuthUserToFirestore(newUserRecord).catch(() => {});
     }
 
-    const token = createSignedAuthToken({ email, storeCode: cleanStoreCode, role: 'owner' });
+    const resolvedUid = (existingUser && existingUser.uid)
+      ? existingUser.uid
+      : ('usr_' + crypto.createHash('sha256').update(email).digest('hex').slice(0, 10));
+    const resolvedRole = (existingUser && existingUser.role) ? existingUser.role : 'Owner';
+    const isResolvedOwner = ['owner', 'admin', 'superadmin'].includes(String(resolvedRole).trim().toLowerCase());
+    const token = createSignedAuthToken({ uid: resolvedUid, email, storeCode: cleanStoreCode, role: resolvedRole });
     const sessionToken = 'billnaw_' + crypto.randomBytes(24).toString('hex');
 
     let existingShop = null;
@@ -2230,17 +2243,19 @@ export async function handler(event, context) {
           ? existingShop.profile.name
           : ((existingShop?.name && existingShop.name !== 'My Cafe') ? existingShop.name : (shopName || cleanStoreCode)));
 
+    const firebaseCustomTok = createCustomAuthToken({ uid: resolvedUid, email, storeCode: cleanStoreCode, role: resolvedRole });
     const successPayload = {
       success: true,
       token,
       sessionToken,
-      customToken: token,
+      customToken: firebaseCustomTok,
       storeCode: cleanStoreCode,
-      isOwner: true,
+      isOwner: isResolvedOwner,
       user: {
+        uid: resolvedUid,
         email,
-        role: 'owner',
-        isOwner: true
+        role: resolvedRole,
+        isOwner: isResolvedOwner
       },
       shop: existingShop ? {
         storeCode: cleanStoreCode,
@@ -2959,12 +2974,13 @@ export async function handler(event, context) {
         }
       : (localShop ? { ...localShop, menu: [] } : { name: verifiedUser.shopName || body.shopName || storeCode, storeCode });
 
+    const firebaseLoginTok = createCustomAuthToken({ uid: verifiedUser.uid, email: verifiedUser.email, storeCode, role: resolvedRole });
     return jsonResponse(200, {
       success: true,
       message: 'Login successful',
       token,
       sessionToken,
-      customToken: token,
+      customToken: firebaseLoginTok,
       storeCode,
       isOwner: true,
       user: { ...verifiedUser, role: resolvedRole, isOwner: true },
@@ -3188,12 +3204,13 @@ export async function handler(event, context) {
       console.warn('[NETLIFY SIGNUP] Auto-seed note:', seedErr.message);
     }
 
+    const firebaseSignupTok = createCustomAuthToken({ uid: regUser.uid, email: regUser.email, storeCode, role: 'Owner' });
     const signupResponse = {
       success: true,
       message: 'Account created successfully',
       token,
       sessionToken: regResult.data.sessionToken,
-      customToken: token,
+      customToken: firebaseSignupTok,
       storeCode,
       isOwner: true,
       user: { ...regUser, role: 'Owner', isOwner: true },
@@ -3205,6 +3222,45 @@ export async function handler(event, context) {
     }
 
     return jsonResponse(200, signupResponse);
+  }
+
+  // -----------------------------------------------------------
+  // Route: /auth/firebase-token (Mints 1-hour RS256 Firebase Custom Token for live onSnapshot)
+  // -----------------------------------------------------------
+  if (cleanPath === '/auth/firebase-token') {
+    if (event.httpMethod !== 'GET' && event.httpMethod !== 'POST') {
+      return jsonResponse(405, { success: false, error: 'Method not allowed' });
+    }
+    const rawToken = extractAuthToken(event, {}, { allowQueryToken: false, allowBodyToken: false });
+    const requestedStoreCode = sanitizeTenantStoreCode(event, body) || undefined;
+    const auth = verifyTenantAuthorization({ token: rawToken, targetStoreCode: requestedStoreCode, allowGracefulMigration: false });
+    if (!auth.authorized) {
+      return jsonResponse(auth.status || 401, { success: false, error: auth.error || 'Unauthorized' });
+    }
+    const authUser = auth.user || {};
+    const targetStore = String(auth.storeCode || requestedStoreCode || '').trim().toUpperCase();
+    if (!targetStore || targetStore === 'PLATFORM') {
+      return jsonResponse(400, { success: false, error: 'A valid storeCode is required to issue a Firebase token.' });
+    }
+    if (!authUser.role) {
+      return jsonResponse(403, { success: false, error: 'Authenticated role claim is required to issue a Firebase token.' });
+    }
+    const rsToken = createFirebaseCustomToken({
+      uid: authUser.uid,
+      email: authUser.email || '',
+      storeCode: targetStore,
+      role: authUser.role
+    });
+    const sliding = computeSlidingTokenRefreshes(event, auth, targetStore);
+    const extraHeaders = {};
+    if (sliding.refreshedToken || auth.refreshedToken) extraHeaders['x-refreshed-token'] = sliding.refreshedToken || auth.refreshedToken;
+    if (sliding.refreshedStaffToken || auth.refreshedStaffToken) extraHeaders['x-refreshed-staff-token'] = sliding.refreshedStaffToken || auth.refreshedStaffToken;
+    return jsonResponse(200, {
+      success: true,
+      firebaseAuthReady: Boolean(rsToken),
+      customToken: rsToken || null,
+      storeCode: targetStore
+    }, extraHeaders);
   }
 
   // -----------------------------------------------------------
@@ -3349,9 +3405,10 @@ export async function handler(event, context) {
       const newStatus = isRevoke ? 'REVOKED' : 'AUTHORIZED';
       const url = `${base}/cafes/${encodeURIComponent(code)}/devices/${encodeURIComponent(deviceId.trim())}?updateMask.fieldPaths=status&updateMask.fieldPaths=${fieldName}`;
       try {
+        const fsAuth = await getFirestoreAuthHeaders();
         const patchRes = await fetch(url, {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...fsAuth },
           body: JSON.stringify({
             fields: {
               status: { stringValue: newStatus },

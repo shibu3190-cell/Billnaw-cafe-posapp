@@ -150,6 +150,60 @@ async function initFirebaseFromBackend() {
     }
     window.isGoogleFirebaseCustomToken = isGoogleFirebaseCustomToken;
 
+    let _firebaseTokenHydrationInFlight = null;
+    let _firebaseTokenHydrationLastAttemptAt = 0;
+    let _firebaseTokenBackendReady = true;
+    async function hydrateFirebaseAuthSessionFromBackend(force = false) {
+        if (!auth || typeof signInWithCustomToken !== 'function') return false;
+        if (window._billnawLoggingOut) return false;
+        if (auth.currentUser) return true;
+        if (!_firebaseTokenBackendReady && !force) return false;
+        if (_firebaseTokenHydrationInFlight) return _firebaseTokenHydrationInFlight;
+        const nowMs = Date.now();
+        if (!force && (nowMs - _firebaseTokenHydrationLastAttemptAt) < 15000) return false;
+
+        const activeToken = localStorage.getItem('billnaw_auth_token') || sessionStorage.getItem('billnaw_auth_token');
+        const currentAuthMode = localStorage.getItem('billnaw_auth_mode');
+        if (!activeToken || currentAuthMode === 'demo') return false;
+
+        _firebaseTokenHydrationLastAttemptAt = nowMs;
+        _firebaseTokenHydrationInFlight = (async () => {
+            try {
+                const storeCode = localStorage.getItem('billnaw_store_code') || sessionStorage.getItem('billnaw_store_code') || '';
+                const headers = { 'Authorization': `Bearer ${activeToken}` };
+                if (storeCode) headers['x-store-code'] = storeCode;
+                const res = await fetch('/api/auth/firebase-token', { method: 'GET', headers });
+                if (!res || !res.ok) return false;
+                const data = await res.json();
+                if (data && data.firebaseAuthReady === false) {
+                    _firebaseTokenBackendReady = false;
+                    return false;
+                }
+                if (window._billnawLoggingOut || !(localStorage.getItem('billnaw_auth_token') || sessionStorage.getItem('billnaw_auth_token'))) {
+                    return false;
+                }
+                if (data && data.firebaseAuthReady && data.customToken && isGoogleFirebaseCustomToken(data.customToken)) {
+                    await signInWithCustomToken(auth, data.customToken);
+                    return true;
+                }
+            } catch (err) {
+                console.debug('[Firebase Auth] RS256 custom token hydration skipped:', err?.message || err);
+            } finally {
+                _firebaseTokenHydrationInFlight = null;
+            }
+            return false;
+        })();
+        return _firebaseTokenHydrationInFlight;
+    }
+    window.hydrateFirebaseAuthSessionFromBackend = hydrateFirebaseAuthSessionFromBackend;
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('online', () => {
+            if (auth && !auth.currentUser && !window._billnawLoggingOut) {
+                hydrateFirebaseAuthSessionFromBackend(true).catch(() => {});
+            }
+        });
+    }
+
     if (auth && typeof onAuthStateChanged === 'function') {
         try {
             onAuthStateChanged(auth, (user) => {
@@ -162,7 +216,7 @@ async function initFirebaseFromBackend() {
                     if (typeof updateShopAuthUI === 'function') {
                         updateShopAuthUI();
                     }
-                    const activeStoreCode = localStorage.getItem('billnaw_store_code') || ('SHOP-' + (user.uid || '').slice(0, 6).toUpperCase());
+                    const activeStoreCode = localStorage.getItem('billnaw_store_code') || sessionStorage.getItem('billnaw_store_code') || ('SHOP-' + (user.uid || '').slice(0, 6).toUpperCase());
                     if (typeof attachFirestoreListener === 'function') {
                         attachFirestoreListener(activeStoreCode);
                     }
@@ -178,6 +232,11 @@ async function initFirebaseFromBackend() {
                     }
                     if (typeof updateShopAuthUI === 'function') {
                         updateShopAuthUI();
+                    }
+
+                    // Auto-upgrade existing authenticated shop sessions to live RS256 Firebase SDK auth
+                    if (activeToken && !isExplicitDemo) {
+                        hydrateFirebaseAuthSessionFromBackend().catch(() => {});
                     }
 
                     // Strict Auth Gate: No silent fallback into Demo/Guest mode

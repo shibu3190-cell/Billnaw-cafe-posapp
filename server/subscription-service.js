@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import { CONFIG } from './config.js';
 import { normalizeEmail, isValidEmail, generateStoreCode } from './auth-service.js';
+import { getFirestoreAuthHeaders } from './sync-service.js';
 import { getDbClient } from '../src/core/db-client.js';
 
 const isServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
@@ -201,9 +202,12 @@ export async function getShopSubscription(shopId, shopEmail) {
       }
       return null;
     };
+    const fsAuthHeaders = await getFirestoreAuthHeaders();
     for (const coll of ['shops', 'cafes']) {
       try {
-        const res = await fetch(`${base}/${coll}/${encodeURIComponent(cleanShopId)}`);
+        const res = await fetch(`${base}/${coll}/${encodeURIComponent(cleanShopId)}`, {
+          headers: { ...fsAuthHeaders }
+        });
         if (!res || !res.ok) continue;
         const doc = await res.json().catch(() => null);
         const subObj = decodeFsField(doc?.fields?.subscription);
@@ -272,25 +276,29 @@ export async function persistSubscriptionToFirestore(shopId, subscription) {
     }
   };
 
-  // Skip synthetic test shop IDs from polluting live Cloud Firestore
+  // Skip synthetic test shop IDs from polluting live Cloud Firestore (disabled in production runtime)
+  const isProdSubRuntime = Boolean((process.env.NETLIFY || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
   const idStr = String(shopId || '');
   if (
-    idStr.includes('TEST') ||
-    idStr.includes('CHALLENGER') ||
-    idStr.includes('FLIPFLOP') ||
-    idStr.includes('RACE') ||
-    idStr.includes('POLLUTION') ||
-    idStr.includes('MULTI-TENANT') ||
-    idStr.includes('SEC-') ||
-    idStr.includes('NON_EXISTENT') ||
-    idStr.includes('passwd')
+    !isProdSubRuntime && (
+      idStr.includes('TEST') ||
+      idStr.includes('CHALLENGER') ||
+      idStr.includes('FLIPFLOP') ||
+      idStr.includes('RACE') ||
+      idStr.includes('POLLUTION') ||
+      idStr.includes('MULTI-TENANT') ||
+      idStr.includes('SEC-') ||
+      idStr.includes('NON_EXISTENT') ||
+      idStr.includes('passwd')
+    )
   ) {
     return { shops: true, cafes: true };
   }
 
+  const fsAuthHeaders = await getFirestoreAuthHeaders();
   const shopsOk = await fetch(`${base}/shops/${encodeURIComponent(shopId)}?${updateMask}`, {
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...fsAuthHeaders },
     body: JSON.stringify(firestorePayload)
   }).then(r => r.ok).catch(() => false);
 

@@ -9,8 +9,8 @@
  * 4. All API mutations (/api/*) and Firebase/Firestore requests bypass CacheStorage completely.
  */
 
-const CACHE_VERSION = 'billnaw-pos-shell-v4.3.0';
-const ASSET_VER = '3009';
+const CACHE_VERSION = 'billnaw-pos-shell-v4.4.0';
+const ASSET_VER = '3010';
 
 // Core boot shell cached eagerly in small batches matching index.html ?v= query strings
 // so even the very first warm reload hits CacheStorage in 0ms without 304 round-trips
@@ -19,6 +19,7 @@ const CRITICAL_BOOT_ASSETS = [
   './index.html',
   `./style.css?v=${ASSET_VER}`,
   './manifest.json',
+  `./js/vendor/qrcode.min.js?v=${ASSET_VER}`,
   `./js/defensive-stubs.js?v=${ASSET_VER}`,
   `./js/firebase-init.js?v=${ASSET_VER}`,
   `./js/sw-register.js?v=${ASSET_VER}`,
@@ -44,6 +45,8 @@ const STATIC_SHELL_ASSETS = [
   './style.css',
   './manifest.json',
   './app.js',
+  `./js/vendor/qrcode.min.js?v=${ASSET_VER}`,
+  `./js/vendor/chart.umd.min.js?v=${ASSET_VER}`,
   './icon-192.png',
   './icon-512.png',
   './apple-touch-icon.png',

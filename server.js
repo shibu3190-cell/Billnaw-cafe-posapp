@@ -27,7 +27,7 @@ import {
   checkFoodImageRateLimit
 } from './server/gemini-service.js';
 import { relayGoogleSheetsAction } from './server/sheets-service.js';
-import { getShopStatus, getPublicClientConfig, createShopExportBundle, validateShopImportBundle, syncStoreToFirestoreREST, getStoreFromFirestoreREST, deleteStaffFromFirestoreREST, getInvoicesFromFirestoreREST, getReportsFromFirestoreREST, getStoreStateFromPersistentCache } from './server/sync-service.js';
+import { getShopStatus, getPublicClientConfig, createShopExportBundle, validateShopImportBundle, syncStoreToFirestoreREST, getStoreFromFirestoreREST, deleteStaffFromFirestoreREST, getInvoicesFromFirestoreREST, getReportsFromFirestoreREST, getStoreStateFromPersistentCache, getFirestoreAuthHeaders } from './server/sync-service.js';
 import { checkAiQuotaAndKey, recordSuccessfulAiUsage, getClientQuotaInfo, updateClientProfileData, releaseAiQuotaSlot, normalizeShopId, getClientProfileData, getCurrentYearMonth } from './server/quota-service.js';
 import { parseMenuFromText } from './server/menu-parser.js';
 import {
@@ -56,6 +56,7 @@ import {
   isValidEmail,
   normalizeBackendRole,
   createSignedAuthToken,
+  createFirebaseCustomToken,
   verifySignedAuthToken,
   verifyTenantAuthorization,
   hasRolePermission,
@@ -1490,9 +1491,10 @@ app.post('/api/devices/revoke', async (req, res) => {
     if (CONFIG?.firebase?.projectId && CONFIG?.firebase?.firestoreDatabaseId) {
       const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
       const url = `${base}/cafes/${encodeURIComponent(code)}/devices/${encodeURIComponent(deviceId.trim())}?updateMask.fieldPaths=status&updateMask.fieldPaths=revokedAt`;
+      const fsAuth = await getFirestoreAuthHeaders();
       const patchRes = await fetch(url, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...fsAuth },
         body: JSON.stringify({
           fields: {
             status: { stringValue: 'REVOKED' },
@@ -1533,9 +1535,10 @@ app.post('/api/devices/resume', async (req, res) => {
     if (CONFIG?.firebase?.projectId && CONFIG?.firebase?.firestoreDatabaseId) {
       const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
       const url = `${base}/cafes/${encodeURIComponent(code)}/devices/${encodeURIComponent(deviceId.trim())}?updateMask.fieldPaths=status&updateMask.fieldPaths=resumedAt`;
+      const fsAuth = await getFirestoreAuthHeaders();
       const patchRes = await fetch(url, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...fsAuth },
         body: JSON.stringify({
           fields: {
             status: { stringValue: 'AUTHORIZED' },
@@ -1555,6 +1558,41 @@ app.post('/api/devices/resume', async (req, res) => {
   } catch (err) {
     res.status(502).json({ success: false, error: err.message });
   }
+});
+
+// Mints a 1-hour RS256 Firebase Auth Custom Token for authenticated shop sessions (enables live onSnapshot)
+app.all('/api/auth/firebase-token', (req, res) => {
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    return res.status(405).json({ success: false, error: 'Method not allowed' });
+  }
+  if (req.query && req.query.token) {
+    return res.status(401).json({ success: false, error: 'Query-string bearer tokens are not permitted on this endpoint.' });
+  }
+  const requestedCode = sanitizeTenantStoreCode(req) || undefined;
+  const auth = checkTenantAuth(req, res, requestedCode, false);
+  if (!auth.authorized) {
+    return res.status(auth.status || 401).json({ success: false, error: auth.error || 'Unauthorized' });
+  }
+  const authUser = auth.user || {};
+  const targetStore = String(auth.storeCode || requestedCode || '').trim().toUpperCase();
+  if (!targetStore || targetStore === 'PLATFORM') {
+    return res.status(400).json({ success: false, error: 'A valid storeCode is required to issue a Firebase token.' });
+  }
+  if (!authUser.role) {
+    return res.status(403).json({ success: false, error: 'Authenticated role claim is required to issue a Firebase token.' });
+  }
+  const rsToken = createFirebaseCustomToken({
+    uid: authUser.uid,
+    email: authUser.email || '',
+    storeCode: targetStore,
+    role: authUser.role
+  });
+  return res.json({
+    success: true,
+    firebaseAuthReady: Boolean(rsToken),
+    customToken: rsToken || null,
+    storeCode: targetStore
+  });
 });
 
 // 3. User Signup (Email + Password account registration)

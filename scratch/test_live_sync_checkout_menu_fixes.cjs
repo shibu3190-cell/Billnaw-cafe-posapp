@@ -566,14 +566,16 @@ async function runTest(name, fn) {
   // ------------------------------------------------------------------
   // TEST 6: PWA Cache Bump (?v=3009 / v4.3.0) & SW byte-parity
   // ------------------------------------------------------------------
-  await runTest('6a. PWA cache version bumped to ?v=3009 / billnaw-pos-shell-v4.3.0 with service-worker.js === public/sw.js', () => {
+  await runTest('6a. PWA cache version bumped (>= ?v=3009 / >= v4.3.0) with service-worker.js === public/sw.js', () => {
     const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
     const rootSw = fs.readFileSync(path.join(ROOT, 'service-worker.js'), 'utf8');
     const pubSw = fs.readFileSync(path.join(ROOT, 'public/sw.js'), 'utf8');
     assert.strictEqual(rootSw, pubSw, 'service-worker.js and public/sw.js must be byte-identical');
-    assert.ok(rootSw.includes("billnaw-pos-shell-v4.3.0"), 'Expected CACHE_VERSION billnaw-pos-shell-v4.3.0');
-    assert.ok(rootSw.includes("ASSET_VER = '3009'"), "Expected ASSET_VER = '3009'");
-    assert.ok(indexHtml.includes('js/core.js?v=3009'), 'Expected js/core.js?v=3009 in index.html');
+    const assetMatch = rootSw.match(/ASSET_VER\s*=\s*'(\d+)'/);
+    assert.ok(assetMatch && Number(assetMatch[1]) >= 3009, 'Expected ASSET_VER >= 3009');
+    const ver = assetMatch[1];
+    assert.ok(/CACHE_VERSION = 'billnaw-pos-shell-v4\.[3-9]\.\d+'/.test(rootSw), 'Expected CACHE_VERSION >= billnaw-pos-shell-v4.3.0');
+    assert.ok(indexHtml.includes(`js/core.js?v=${ver}`), `Expected js/core.js?v=${ver} in index.html`);
     assert.ok(!indexHtml.includes('?v=3008'), 'No stale ?v=3008 query strings should remain in index.html');
   });
 
