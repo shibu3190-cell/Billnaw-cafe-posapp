@@ -322,7 +322,8 @@ async function test(name, fn) {
     assert.ok(fs.existsSync(path.join(ROOT, 'js/vendor/qrcode.min.js')), 'js/vendor/qrcode.min.js must exist');
     assert.ok(fs.existsSync(path.join(ROOT, 'js/vendor/chart.umd.min.js')), 'js/vendor/chart.umd.min.js must exist');
     const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
-    assert.ok(indexHtml.includes('js/vendor/qrcode.min.js?v=3010'), 'index.html must load local js/vendor/qrcode.min.js?v=3010');
+    const qrMatch = indexHtml.match(/js\/vendor\/qrcode\.min\.js\?v=(\d+)/);
+    assert.ok(qrMatch && Number(qrMatch[1]) >= 3010, 'index.html must load local js/vendor/qrcode.min.js?v>=3010');
     assert.ok(!indexHtml.includes('cdnjs.cloudflare.com/ajax/libs/qrcodejs'), 'index.html must not depend on external qrcodejs CDN');
     const dashSrc = fs.readFileSync(path.join(ROOT, 'js/dashboard.js'), 'utf8');
     assert.ok(dashSrc.includes('js/vendor/chart.umd.min.js'), 'js/dashboard.js must load local js/vendor/chart.umd.min.js first');
@@ -330,12 +331,14 @@ async function test(name, fn) {
     assert.strictEqual(cdnMatches.length, 1, 'Only shared ensureChartJsLoaded fallback may reference Chart.js CDN (both charts must load local vendor first)');
   });
 
-  await test('SA-8b: service-worker.js & public/sw.js precache offline vendor libs and bump to ?v=3010 / v4.4.0 (byte-identical)', () => {
+  await test('SA-8b: service-worker.js & public/sw.js precache offline vendor libs and bump to >= ?v=3010 / v4.4.0 (byte-identical)', () => {
     const sw = fs.readFileSync(path.join(ROOT, 'service-worker.js'), 'utf8');
     const pubSw = fs.readFileSync(path.join(ROOT, 'public/sw.js'), 'utf8');
     assert.strictEqual(sw, pubSw, 'service-worker.js and public/sw.js must be byte-identical');
-    assert.ok(sw.includes("CACHE_VERSION = 'billnaw-pos-shell-v4.4.0'"), 'CACHE_VERSION must be v4.4.0');
-    assert.ok(sw.includes("ASSET_VER = '3010'"), "ASSET_VER must be '3010'");
+    const verMatch = sw.match(/CACHE_VERSION\s*=\s*'billnaw-pos-shell-v4\.(\d+)\.(\d+)'/);
+    assert.ok(verMatch && Number(verMatch[1]) >= 4, 'CACHE_VERSION must be >= v4.4.0');
+    const assetMatch = sw.match(/ASSET_VER\s*=\s*'(\d+)'/);
+    assert.ok(assetMatch && Number(assetMatch[1]) >= 3010, 'ASSET_VER must be >= 3010');
     assert.ok(sw.includes('js/vendor/qrcode.min.js'), 'SW must precache js/vendor/qrcode.min.js');
     assert.ok(sw.includes('js/vendor/chart.umd.min.js'), 'SW must precache js/vendor/chart.umd.min.js');
   });

@@ -5,6 +5,20 @@ const path = require('path');
 const crypto = require('crypto');
 process.env.NODE_ENV = 'test';
 
+// Isolate unit test from live locked-down production Firestore REST API
+const _origFetch = global.fetch;
+global.fetch = async (url, init) => {
+  const urlStr = String(url || '');
+  if (urlStr.includes('firestore.googleapis.com')) {
+    const method = String((init && init.method) || 'GET').toUpperCase();
+    if (method === 'GET') {
+      return { ok: false, status: 404, json: async () => ({ error: { code: 404, status: 'NOT_FOUND' } }), text: async () => '{"error":{"code":404}}' };
+    }
+    return { ok: true, status: 200, json: async () => ({ name: 'mock' }), text: async () => '{"name":"mock"}' };
+  }
+  return _origFetch(url, init);
+};
+
 async function run() {
   console.log('====================================================');
   console.log('🧪 PIN OTP VERIFICATION & MULTI-CONTAINER RESILIENCE');

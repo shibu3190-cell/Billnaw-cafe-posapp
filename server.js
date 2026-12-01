@@ -62,6 +62,7 @@ import {
   hasRolePermission,
   verifyEndpointAccess,
   issueStaffSessionTokenForStore,
+  completeStaffFirstLoginPinForStore,
   checkRateLimit,
   enforceTenantRbac,
   computeSlidingTokenRefreshes,
@@ -1753,6 +1754,83 @@ app.post('/api/auth/staff-token', async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message || 'Failed to issue staff session token' });
+  }
+});
+
+app.post('/api/auth/staff-first-login-pin', async (req, res) => {
+  try {
+    const requestedStore = sanitizeTenantStoreCode(req) || undefined;
+    const auth = guardRoute(req, res, {
+      targetStoreCode: requestedStore,
+      requiredPermission: null,
+      allowBodyToken: false,
+      allowQueryToken: false,
+      ignoreStaffToken: true
+    });
+    if (!auth) return;
+    const storeCode = auth.storeCode || requestedStore;
+    const clientIp = req.ip || 'client';
+    const rateCheck = checkRateLimit({
+      key: `staff_first_pin_${clientIp}_${storeCode}`,
+      limit: 15,
+      windowSeconds: 300,
+      message: 'Too many first-login PIN attempts. Please wait 5 minutes.'
+    });
+    if (!rateCheck.allowed) {
+      return res.status(429).json({ success: false, error: rateCheck.error, retryAfter: rateCheck.retryAfter });
+    }
+    const storeRateCheck = checkRateLimit({
+      key: `staff_first_pin_store_${storeCode}`,
+      limit: 25,
+      windowSeconds: 300,
+      message: 'Too many first-login PIN attempts for this store. Please wait 5 minutes.'
+    });
+    if (!storeRateCheck.allowed) {
+      return res.status(429).json({ success: false, error: storeRateCheck.error, retryAfter: storeRateCheck.retryAfter });
+    }
+
+    const { staffId, currentOtp, newPin } = req.body || {};
+    let storeState = null;
+    try {
+      const cloudRes = await getStoreFromFirestoreREST(storeCode, { forceRefresh: true });
+      if (cloudRes && cloudRes.success && !cloudRes._fromCache) {
+        storeState = cloudRes;
+      }
+    } catch (_) {}
+
+    const result = completeStaffFirstLoginPinForStore({
+      authResult: auth,
+      storeState,
+      staffId,
+      currentOtp,
+      newPin
+    });
+    if (!result.ok) {
+      if (result.failedAttemptStaffList) {
+        await syncStoreToFirestoreREST(storeCode, { staff: result.failedAttemptStaffList }).catch(() => null);
+      }
+      return res.status(result.status || 400).json({ success: false, error: result.error });
+    }
+
+    const syncPayload = { staff: result.updatedStaffList };
+    if (result.updatedProfile) syncPayload.profile = result.updatedProfile;
+    const syncRes = await syncStoreToFirestoreREST(storeCode, syncPayload).catch(() => ({ success: false }));
+    if (!syncRes || !syncRes.success || syncRes.quotaFallback === true) {
+      return res.status(503).json({ success: false, error: 'Unable to persist new staff PIN right now. Please try again.' });
+    }
+
+    return res.status(200).json({
+      success: true,
+      staffToken: result.staffToken,
+      pinSalt: result.pinSalt,
+      pinHash: result.pinHash,
+      adminPinHash: result.adminPinHash,
+      staff: result.staff,
+      expiresIn: result.expiresIn
+    });
+  } catch (err) {
+    console.error('[EXPRESS STAFF FIRST LOGIN PIN] Error:', err && err.message ? err.message : err);
+    res.status(500).json({ success: false, error: 'Failed to complete first-login PIN setup' });
   }
 });
 

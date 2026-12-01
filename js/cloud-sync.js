@@ -320,7 +320,7 @@ async function confirmStaffProfilePin() {
                 _cancelStaffPinEntry();
                 hideStaffProfileSelector(true);
                 if (typeof openFirstLoginPinModal === 'function') {
-                    openFirstLoginPinModal(targetStaff);
+                    openFirstLoginPinModal(targetStaff, enteredPin);
                 } else {
                     activateStaffProfileSession(targetStaff);
                 }

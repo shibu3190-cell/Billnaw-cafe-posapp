@@ -53,7 +53,7 @@ window.closeModal = closeModal;
 // Global Backdrop Dismissal for Bottom Sheets & Modals (Tap outside to close non-locked modals)
 document.addEventListener('click', function(e) {
     if (e.target && e.target.classList && e.target.classList.contains('modal-overlay')) {
-        const lockedModals = ['loginOverlay', 'terminalLockOverlay', 'deviceRevokedOverlay', 'deviceLockedOverlay', 'subscriptionRevokedOverlay', 'activationOverlay'];
+        const lockedModals = ['loginOverlay', 'terminalLockOverlay', 'firstLoginPinModal', 'deviceRevokedOverlay', 'deviceLockedOverlay', 'subscriptionRevokedOverlay', 'activationOverlay'];
         if (!lockedModals.includes(e.target.id)) {
             closeModal(e.target.id);
         }
@@ -164,49 +164,80 @@ document.addEventListener('click', function(e) {
             // Attach active staff role & signed staff session token headers for granular RBAC
             let usedElevatedStaffLane = false;
             try {
-                const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
-                const isPinElevated = pinAuthUntil > Date.now();
-                const elevatedStaffToken = (isPinElevated && typeof sessionStorage !== 'undefined')
-                    ? (sessionStorage.getItem('billnaw_elevated_staff_token') || '')
-                    : '';
-                const baseStaffToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
-                    || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
-                    || '';
-                const activeStaffRaw = localStorage.getItem('billnaw_active_staff') || sessionStorage.getItem('billnaw_active_staff');
-                if (activeStaffRaw) {
-                    const activeStaff = JSON.parse(activeStaffRaw);
-                    const rawRole = String(activeStaff?.role || '').trim();
-                    const lowerRole = rawRole.toLowerCase();
-                    const isMenuRestrictedRole = (
-                        lowerRole === 'floor server' || lowerRole === 'server' || lowerRole === 'waiter' ||
-                        lowerRole === 'waiters' || lowerRole === 'floor_server' ||
-                        lowerRole === 'kitchen chef' || lowerRole === 'chef' || lowerRole === 'kitchen'
-                    );
-                    if (rawRole && !headers.has('x-staff-role')) {
-                        const effectiveRole = (isPinElevated && isMenuRestrictedRole) ? 'Cashier' : rawRole;
-                        headers.set('x-staff-role', effectiveRole);
+                const reqUrlStr = typeof input === 'string' ? input : (input?.url || '');
+                const isStaffTokenBootstrapRoute = (
+                    reqUrlStr.includes('/auth/staff-token') ||
+                    reqUrlStr.includes('/auth/staff-first-login-pin') ||
+                    reqUrlStr.includes('/auth/firebase-token') ||
+                    reqUrlStr.includes('/auth/login') ||
+                    reqUrlStr.includes('/auth/send-otp') ||
+                    reqUrlStr.includes('/auth/verify-otp') ||
+                    reqUrlStr.includes('/auth/otp') ||
+                    reqUrlStr.includes('/auth/admin-forgot-pin') ||
+                    reqUrlStr.includes('/auth/forgot-password') ||
+                    reqUrlStr.includes('/auth/validate-device') ||
+                    reqUrlStr.includes('/auth/register') ||
+                    reqUrlStr.includes('/auth/signup') ||
+                    reqUrlStr.includes('/auth/logout') ||
+                    reqUrlStr.includes('/auth/session')
+                );
+                // On auth bootstrap routes, never wait on or attach stale/previous staff headers
+                if (!isStaffTokenBootstrapRoute) {
+                    let waitTurns = 0;
+                    while (waitTurns < 5 && !headers.has('x-staff-token') && typeof window !== 'undefined' && window._staffTokenInFlightPromise) {
+                        const currentBase = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
+                            || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
+                            || '';
+                        if (currentBase) break;
+                        const pendingPromise = window._staffTokenInFlightPromise;
+                        await Promise.resolve(pendingPromise).catch(() => null);
+                        waitTurns += 1;
                     }
-                    if (activeStaff && activeStaff.id && !headers.has('x-staff-id')) {
-                        headers.set('x-staff-id', String(activeStaff.id));
-                    }
-                    if (!headers.has('x-staff-token')) {
-                        if (isPinElevated && isMenuRestrictedRole) {
-                            if (elevatedStaffToken) {
-                                headers.set('x-staff-token', elevatedStaffToken);
-                                usedElevatedStaffLane = true;
-                            }
-                        } else if (baseStaffToken) {
-                            headers.set('x-staff-token', baseStaffToken);
+
+                    const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
+                    const isPinElevated = pinAuthUntil > Date.now();
+                    const elevatedStaffToken = (isPinElevated && typeof sessionStorage !== 'undefined')
+                        ? (sessionStorage.getItem('billnaw_elevated_staff_token') || '')
+                        : '';
+                    const baseStaffToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
+                        || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
+                        || '';
+                    const activeStaffRaw = localStorage.getItem('billnaw_active_staff') || sessionStorage.getItem('billnaw_active_staff');
+                    if (activeStaffRaw) {
+                        const activeStaff = JSON.parse(activeStaffRaw);
+                        const rawRole = String(activeStaff?.role || '').trim();
+                        const lowerRole = rawRole.toLowerCase();
+                        const isMenuRestrictedRole = (
+                            lowerRole === 'floor server' || lowerRole === 'server' || lowerRole === 'waiter' ||
+                            lowerRole === 'waiters' || lowerRole === 'floor_server' ||
+                            lowerRole === 'kitchen chef' || lowerRole === 'chef' || lowerRole === 'kitchen'
+                        );
+                        if (rawRole && !headers.has('x-staff-role')) {
+                            const effectiveRole = (isPinElevated && isMenuRestrictedRole) ? 'Cashier' : rawRole;
+                            headers.set('x-staff-role', effectiveRole);
                         }
+                        if (activeStaff && activeStaff.id && !headers.has('x-staff-id')) {
+                            headers.set('x-staff-id', String(activeStaff.id));
+                        }
+                        if (!headers.has('x-staff-token')) {
+                            if (isPinElevated && isMenuRestrictedRole) {
+                                if (elevatedStaffToken) {
+                                    headers.set('x-staff-token', elevatedStaffToken);
+                                    usedElevatedStaffLane = true;
+                                }
+                            } else if (baseStaffToken) {
+                                headers.set('x-staff-token', baseStaffToken);
+                            }
+                        }
+                    } else if (isPinElevated) {
+                        if (!headers.has('x-staff-role')) headers.set('x-staff-role', 'Cashier');
+                        if (elevatedStaffToken && !headers.has('x-staff-token')) {
+                            headers.set('x-staff-token', elevatedStaffToken);
+                            usedElevatedStaffLane = true;
+                        }
+                    } else if (baseStaffToken && !headers.has('x-staff-token')) {
+                        headers.set('x-staff-token', baseStaffToken);
                     }
-                } else if (isPinElevated) {
-                    if (!headers.has('x-staff-role')) headers.set('x-staff-role', 'Cashier');
-                    if (elevatedStaffToken && !headers.has('x-staff-token')) {
-                        headers.set('x-staff-token', elevatedStaffToken);
-                        usedElevatedStaffLane = true;
-                    }
-                } else if (baseStaffToken && !headers.has('x-staff-token')) {
-                    headers.set('x-staff-token', baseStaffToken);
                 }
             } catch (e) {}
 

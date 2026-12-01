@@ -193,10 +193,9 @@ const ROLE_HIERARCHY_RANK = {
 
 function timingSafeEqualStrings(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
 }
 
 /**
@@ -501,6 +500,198 @@ export function issueStaffSessionTokenForStore({
     staff: {
       id: matchedStaff.id ?? '1',
       name: matchedStaff.name || resolvedRole,
+      role: resolvedRole
+    }
+  };
+}
+
+/**
+ * Verifies a staff member's first-login temporary OTP/PIN server-side, sets a salted v2 SHA-256 PIN,
+ * returns immutable updated staff/profile records for persistence, and mints a signed staff session token.
+ * Rejects already-configured staff, inactive/revoked staff, weak/duplicate PINs, and wrong OTPs.
+ */
+export function completeStaffFirstLoginPinForStore({
+  authResult,
+  storeState = null,
+  staffId = null,
+  currentOtp = '',
+  newPin = ''
+} = {}) {
+  if (!authResult || authResult.authorized === false || !authResult.user) {
+    return { ok: false, status: 401, error: 'Shop authentication required.' };
+  }
+  const storeCode = String(authResult.storeCode || authResult.user.storeCode || '').trim().toUpperCase();
+  if (!storeCode) {
+    return { ok: false, status: 400, error: 'Store tenant code could not be resolved.' };
+  }
+  if (!storeState || typeof storeState !== 'object') {
+    return { ok: false, status: 503, error: 'Store profile temporarily unavailable. Please try again.' };
+  }
+
+  const safeStaffId = (staffId !== null && staffId !== undefined) ? String(staffId).trim() : '';
+  const cleanOtp = String(currentOtp ?? '').trim();
+  const cleanNewPin = String(newPin ?? '').trim();
+
+  if (!safeStaffId) {
+    return { ok: false, status: 400, error: 'Staff ID is required.' };
+  }
+  if (!cleanOtp || cleanOtp.length > 16) {
+    return { ok: false, status: 400, error: 'Valid temporary login OTP/PIN is required.' };
+  }
+  if (!/^\d{4}$/.test(cleanNewPin) || /^(\d)\1{3}$/.test(cleanNewPin) || cleanNewPin === '1234' || cleanNewPin === '4321' || cleanNewPin === '0123' || cleanNewPin === '9876') {
+    return { ok: false, status: 400, error: 'New PIN must be 4 non-trivial numeric digits.' };
+  }
+
+  const rawStaffList = Array.isArray(storeState.staff) ? storeState.staff : [];
+  const profile = (storeState.profile && typeof storeState.profile === 'object') ? storeState.profile : {};
+  const targetIdx = rawStaffList.findIndex(s => s && String(s.id ?? s.staffId ?? '') === safeStaffId);
+  if (targetIdx === -1) {
+    return { ok: false, status: 404, error: 'Staff account not found in store roster.' };
+  }
+
+  const target = rawStaffList[targetIdx];
+  if (!isStaffRecordActive(target)) {
+    return { ok: false, status: 403, error: 'Staff account is inactive or revoked.' };
+  }
+
+  const isPendingFirstLogin = target.mustChangePin === true || Boolean(target.initialOtp && !target.otpConsumed);
+  if (!isPendingFirstLogin) {
+    return { ok: false, status: 403, error: 'First-login PIN setup is already completed for this staff account.' };
+  }
+
+  const failedAttempts = Number(target.otpFailedAttempts || 0);
+  if (failedAttempts >= 5) {
+    return { ok: false, status: 429, error: 'Too many failed temporary OTP attempts. Ask your Admin to issue a new OTP.' };
+  }
+
+  // Timing-safe verification strictly against this staff member's onboarding OTP/hash (NEVER store profile Admin PIN or default '1234')
+  const hasExplicitOtpField = Boolean(
+    (target.initialOtp !== undefined && target.initialOtp !== null && String(target.initialOtp).trim()) ||
+    (target.otp !== undefined && target.otp !== null && String(target.otp).trim()) ||
+    (target.otpHash && String(target.otpHash).trim())
+  );
+  let otpVerified = false;
+  if (hasExplicitOtpField) {
+    if (target.initialOtp !== undefined && target.initialOtp !== null && String(target.initialOtp).trim()) {
+      if (timingSafeEqualStrings(String(target.initialOtp).trim(), cleanOtp)) otpVerified = true;
+    }
+    if (target.otp !== undefined && target.otp !== null && String(target.otp).trim()) {
+      if (timingSafeEqualStrings(String(target.otp).trim(), cleanOtp)) otpVerified = true;
+    }
+    if (target.otpHash && String(target.otpHash).trim()) {
+      const storedOtpHash = String(target.otpHash).trim();
+      const staffSalt = String(target.pin_salt || target.pinSalt || target.salt || '').trim();
+      if (staffSalt) {
+        const v2OtpDigest = crypto.createHash('sha256').update(`${cleanOtp}:${staffSalt}:billnaw_pin_v2`).digest('hex');
+        if (timingSafeEqualStrings(v2OtpDigest, storedOtpHash)) otpVerified = true;
+        if (timingSafeEqualStrings(hashStringServer(cleanOtp + staffSalt), storedOtpHash)) otpVerified = true;
+      }
+      if (timingSafeEqualStrings(hashStringServer(cleanOtp), storedOtpHash)) otpVerified = true;
+    }
+  } else if (verifyStaffPinHashServer(cleanOtp, target, null, { storeHasCustomAdminPin: true })) {
+    otpVerified = true;
+  }
+
+  if (!otpVerified) {
+    const nextAttempts = failedAttempts + 1;
+    const failedAttemptStaffList = rawStaffList.map((s, idx) => (
+      idx === targetIdx ? { ...s, otpFailedAttempts: nextAttempts, updatedAt: new Date().toISOString() } : { ...s }
+    ));
+    return {
+      ok: false,
+      status: 401,
+      error: 'Incorrect temporary login OTP/PIN.',
+      failedAttemptStaffList
+    };
+  }
+
+  const tokenRole = authResult.user.role
+    ? normalizeBackendRole(authResult.user.role)
+    : (authResult.migrated ? 'Owner' : 'Cashier');
+  const tokenRank = ROLE_HIERARCHY_RANK[tokenRole] || 0;
+  let resolvedRole = normalizeBackendRole(target.role || 'Cashier');
+  if ((ROLE_HIERARCHY_RANK[resolvedRole] || 0) > tokenRank) {
+    resolvedRole = tokenRole;
+  }
+
+  const activeAdminCount = rawStaffList.filter(s => {
+    if (!isStaffRecordActive(s)) return false;
+    const r = normalizeBackendRole(s.role);
+    return r === 'Admin' || r === 'Owner';
+  }).length;
+  const isPrimaryAdminTarget = (resolvedRole === 'Admin' || resolvedRole === 'Owner') && (
+    String(target.id ?? safeStaffId) === '1' || activeAdminCount <= 1
+  );
+
+  // Store-wide PIN uniqueness check across all other active staff AND store profile Master Admin PIN
+  const duplicateStaff = rawStaffList.some((s, idx) => {
+    if (idx === targetIdx || !isStaffRecordActive(s)) return false;
+    return verifyStaffPinHashServer(cleanNewPin, s, null, { storeHasCustomAdminPin: true });
+  });
+  const duplicateProfileAdminPin = !isPrimaryAdminTarget && Boolean(
+    String(profile.adminSaltedPinHash || '').trim() || String(profile.adminPinHash || '').trim()
+  ) && verifyStaffPinHashServer(cleanNewPin, null, profile, { storeHasCustomAdminPin: true });
+  if (duplicateStaff || duplicateProfileAdminPin) {
+    return { ok: false, status: 409, error: 'This PIN is already assigned to another staff member.' };
+  }
+
+  const pinSalt = crypto.randomBytes(16).toString('hex');
+  const pinHash = crypto.createHash('sha256').update(`${cleanNewPin}:${pinSalt}:billnaw_pin_v2`).digest('hex');
+  const legacyAdminPinHash = hashStringServer(cleanNewPin);
+  const updatedAt = new Date().toISOString();
+
+  const updatedStaff = {
+    ...target,
+    role: resolvedRole,
+    pin_salt: pinSalt,
+    pin_hash: pinHash,
+    pinSalt,
+    pinHash,
+    mustChangePin: false,
+    otpConsumed: true,
+    otpHash: null,
+    otpFailedAttempts: 0,
+    updatedAt
+  };
+  delete updatedStaff.initialOtp;
+  delete updatedStaff.otp;
+  delete updatedStaff.pin;
+
+  const updatedStaffList = rawStaffList.map((s, idx) => (idx === targetIdx ? updatedStaff : { ...s }));
+  const updatedProfile = isPrimaryAdminTarget
+    ? {
+        ...profile,
+        adminPinHash: legacyAdminPinHash,
+        adminPinSalt: pinSalt,
+        adminSaltedPinHash: pinHash
+      }
+    : null;
+
+  const ttlSeconds = 24 * 3600;
+  const staffToken = createStaffSessionToken({
+    storeCode,
+    email: authResult.user.email || '',
+    staffId: updatedStaff.id ?? safeStaffId,
+    staffName: updatedStaff.name || resolvedRole,
+    role: resolvedRole,
+    ttlSeconds,
+    elevatedMenu: false
+  });
+
+  return {
+    ok: true,
+    status: 200,
+    pinSalt,
+    pinHash,
+    adminPinHash: isPrimaryAdminTarget ? legacyAdminPinHash : null,
+    updatedStaff,
+    updatedStaffList,
+    updatedProfile,
+    staffToken,
+    expiresIn: ttlSeconds,
+    staff: {
+      id: updatedStaff.id ?? safeStaffId,
+      name: updatedStaff.name || resolvedRole,
       role: resolvedRole
     }
   };
@@ -3044,7 +3235,8 @@ export function enforceTenantRbac(reqOrEvent, {
   allowGracefulMigration = false,
   allowBodyToken = true,
   allowQueryToken = true,
-  skipTokenRefresh = false
+  skipTokenRefresh = false,
+  ignoreStaffToken = false
 } = {}) {
   const ctx = normalizeRequestContext(reqOrEvent, parsedBody, { allowBodyToken, allowQueryToken });
 
@@ -3130,7 +3322,7 @@ export function enforceTenantRbac(reqOrEvent, {
     ? allowedPermissions.filter(Boolean)
     : (requiredPermission ? [requiredPermission] : []);
 
-  if (ctx.staffToken && !isSuperAdmin) {
+  if (ctx.staffToken && !isSuperAdmin && !ignoreStaffToken) {
     const staffCheck = verifyStaffSessionToken(ctx.staffToken, effectiveStoreCode);
     if (!staffCheck.valid) {
       return {

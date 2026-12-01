@@ -82,6 +82,7 @@ import {
   hasRolePermission,
   verifyEndpointAccess,
   issueStaffSessionTokenForStore,
+  completeStaffFirstLoginPinForStore,
   getShopRecord,
   checkRateLimit,
   normalizeBackendRole,
@@ -2773,7 +2774,8 @@ export async function handler(event, context) {
       targetStoreCode: requestedStore,
       requiredPermission: null,
       allowBodyToken: false,
-      allowQueryToken: false
+      allowQueryToken: false,
+      ignoreStaffToken: true
     });
     if (!gate.ok) return gate.response;
     const auth = gate.auth;
@@ -2840,6 +2842,84 @@ export async function handler(event, context) {
       staff: issued.staff,
       expiresIn: issued.expiresIn,
       elevatedMenu: Boolean(issued.elevatedMenu)
+    }, extraHeaders);
+  }
+
+  // -----------------------------------------------------------
+  // Route: /auth/staff-first-login-pin (First-Login OTP -> Personal 4-Digit PIN + Signed Staff Token)
+  // -----------------------------------------------------------
+  if (event.httpMethod === 'POST' && (cleanPath === '/auth/staff-first-login-pin' || cleanPath.endsWith('/auth/staff-first-login-pin'))) {
+    const requestedStore = sanitizeTenantStoreCode(event, body) || undefined;
+    const gate = guardNetlifyRoute(event, body, {
+      targetStoreCode: requestedStore,
+      requiredPermission: null,
+      allowBodyToken: false,
+      allowQueryToken: false,
+      ignoreStaffToken: true
+    });
+    if (!gate.ok) return gate.response;
+    const auth = gate.auth;
+    const storeCode = auth.storeCode || requestedStore;
+    const clientIp = getClientIp(headers);
+    const rateCheck = checkRateLimit({
+      key: `staff_first_pin_${clientIp}_${storeCode}`,
+      limit: 15,
+      windowSeconds: 300,
+      message: 'Too many first-login PIN attempts. Please wait 5 minutes.'
+    });
+    if (!rateCheck.allowed) {
+      return jsonResponse(429, { success: false, error: rateCheck.error, retryAfter: rateCheck.retryAfter });
+    }
+    const storeRateCheck = checkRateLimit({
+      key: `staff_first_pin_store_${storeCode}`,
+      limit: 25,
+      windowSeconds: 300,
+      message: 'Too many first-login PIN attempts for this store. Please wait 5 minutes.'
+    });
+    if (!storeRateCheck.allowed) {
+      return jsonResponse(429, { success: false, error: storeRateCheck.error, retryAfter: storeRateCheck.retryAfter });
+    }
+
+    const { staffId, currentOtp, newPin } = body || {};
+    let storeState = null;
+    try {
+      const cloudRes = await getStoreFromFirestoreREST(storeCode, { forceRefresh: true });
+      if (cloudRes && cloudRes.success && !cloudRes._fromCache) {
+        storeState = cloudRes;
+      }
+    } catch (_) {}
+
+    const result = completeStaffFirstLoginPinForStore({
+      authResult: auth,
+      storeState,
+      staffId,
+      currentOtp,
+      newPin
+    });
+    const extraHeaders = {};
+    if (auth.refreshedToken) extraHeaders['x-refreshed-token'] = auth.refreshedToken;
+    if (!result.ok) {
+      if (result.failedAttemptStaffList) {
+        await syncStoreToFirestoreREST(storeCode, { staff: result.failedAttemptStaffList }).catch(() => null);
+      }
+      return jsonResponse(result.status || 400, { success: false, error: result.error }, extraHeaders);
+    }
+
+    const syncPayload = { staff: result.updatedStaffList };
+    if (result.updatedProfile) syncPayload.profile = result.updatedProfile;
+    const syncRes = await syncStoreToFirestoreREST(storeCode, syncPayload).catch(() => ({ success: false }));
+    if (!syncRes || !syncRes.success || syncRes.quotaFallback === true) {
+      return jsonResponse(503, { success: false, error: 'Unable to persist new staff PIN right now. Please try again.' }, extraHeaders);
+    }
+
+    return jsonResponse(200, {
+      success: true,
+      staffToken: result.staffToken,
+      pinSalt: result.pinSalt,
+      pinHash: result.pinHash,
+      adminPinHash: result.adminPinHash,
+      staff: result.staff,
+      expiresIn: result.expiresIn
     }, extraHeaders);
   }
 
