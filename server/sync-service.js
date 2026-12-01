@@ -10,6 +10,22 @@ const STORE_CACHE_FILE = path.join(isServerlessEnv ? '/tmp' : path.resolve(proce
 const serverStoreMemoryCache = new Map();
 export const MAX_ROOT_HISTORY_COUNT = 50;
 export const STORE_CACHE_TTL_MS = 25000; // 25s warm read TTL (invalidated immediately on every write)
+const FIRESTORE_REST_TIMEOUT_MS = 8000;
+
+function fetchWithTimeout(url, options = {}, timeoutMs = FIRESTORE_REST_TIMEOUT_MS) {
+  if (options && options.signal) {
+    return fetch(url, options);
+  }
+  if (typeof AbortController === 'undefined') {
+    return fetch(url, options);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    try { controller.abort(); } catch (_) {}
+  }, timeoutMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
+}
 
 let _customStoreCacheAdapter = null;
 export function setStoreCacheAdapter(adapter) {
@@ -592,7 +608,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
   const rootReadPromise = needsRootRead
     ? (async () => {
         try {
-          const rootCheck = await fetch(rootUrl);
+          const rootCheck = await fetchWithTimeout(rootUrl);
           if (rootCheck && rootCheck.ok && typeof rootCheck.json === 'function') {
             const rootData = await rootCheck.json();
             return {
@@ -944,16 +960,26 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
     });
     payload.history.forEach(item => {
       if (!item || typeof item !== 'object') return;
-      const rawKey = String(item.id || item.billNo || item.bill_no || item.invoiceNo || '').trim();
+      const explicitId = String(item.id || '').trim();
       const bKey = String(item.billNo || item.bill_no || item.invoiceNo || '').trim();
-      const resolvedKey = (rawKey && rootHistMap.has(rawKey))
-        ? rawKey
-        : ((bKey && billNoToKeyMap.has(bKey)) ? billNoToKeyMap.get(bKey) : rawKey);
+      const rawKey = explicitId || bKey;
+      let resolvedKey = rawKey;
+      if (rawKey && rootHistMap.has(rawKey)) {
+        resolvedKey = rawKey;
+      } else if (bKey && billNoToKeyMap.has(bKey)) {
+        const mappedKey = billNoToKeyMap.get(bKey);
+        const existingEntry = rootHistMap.get(mappedKey);
+        const existingId = String(existingEntry?.id || '').trim();
+        // Only coalesce via billNo when either record lacks a distinct id OR ids match.
+        // Two distinct counters generating the same offline billNo have distinct ids and MUST BOTH be preserved.
+        const isSameOrder = !explicitId || !existingId || explicitId === existingId;
+        resolvedKey = isSameOrder ? mappedKey : rawKey;
+      }
       if (resolvedKey) {
         const merged = _mergeClientOrderEntry(rootHistMap.get(resolvedKey), item);
         if (merged) {
           rootHistMap.set(resolvedKey, merged);
-          if (bKey) billNoToKeyMap.set(bKey, resolvedKey);
+          if (bKey && !billNoToKeyMap.has(bKey)) billNoToKeyMap.set(bKey, resolvedKey);
         }
       } else if (payload.allowVoidAndEdit !== false) {
         rootHistMap.set(String(Math.random()), item);
@@ -1044,7 +1070,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
   let rootPatchError = null;
   let rootPatchStatus = null;
   try {
-    const rootRes = await fetch(patchUrl, {
+    const rootRes = await fetchWithTimeout(patchUrl, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fields: jsonToFirestoreFields(fieldsToPatch) })
@@ -1202,8 +1228,8 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
         const delUrl = `${base}/${collection}/${encodeURIComponent(code)}/staff/${encodeURIComponent(delId)}`;
         const revokeSessionUrl = `${base}/${collection}/${encodeURIComponent(code)}/staffSessions/${encodeURIComponent(delId)}`;
         await Promise.allSettled([
-          fetch(delUrl, { method: 'DELETE' }),
-          fetch(revokeSessionUrl, {
+          fetchWithTimeout(delUrl, { method: 'DELETE' }),
+          fetchWithTimeout(revokeSessionUrl, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1228,7 +1254,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
       if (!sId || deletedStaffIdSet.has(sId)) continue;
       const subdocUrl = `${base}/${collection}/${encodeURIComponent(code)}/staff/${encodeURIComponent(sId)}`;
       postRootTasks.push(
-        fetch(subdocUrl, {
+        fetchWithTimeout(subdocUrl, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ fields: jsonToFirestoreFields({ ...s, storeCode: code, updatedAt: timestamp }) })
@@ -1248,7 +1274,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
           ? { id: String(tId), ...mergedTData, updatedAt: timestamp }
           : { id: String(tId), status: mergedTData, updatedAt: timestamp };
         postRootTasks.push(
-          fetch(tableDocUrl, {
+          fetchWithTimeout(tableDocUrl, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ fields: jsonToFirestoreFields(itemPayload) })
@@ -1272,7 +1298,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
       metaFields.itemCount = fieldsToPatch.menu.length;
     }
     postRootTasks.push(
-      fetch(metaDocUrl, {
+      fetchWithTimeout(metaDocUrl, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ fields: jsonToFirestoreFields(metaFields) })
@@ -1396,7 +1422,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
               status: order.status || 'PAID'
             };
       postRootTasks.push(
-        fetch(targetInvoiceUrl, {
+        fetchWithTimeout(targetInvoiceUrl, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ fields: jsonToFirestoreFields(orderData) })
@@ -1417,7 +1443,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}) {
       updatedAt: timestamp
     };
     postRootTasks.push(
-      fetch(reportDocUrl, {
+      fetchWithTimeout(reportDocUrl, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ fields: jsonToFirestoreFields(reportData) })
@@ -1543,7 +1569,7 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
   const rootUrl = `${base}/${collection}/${encodeURIComponent(code)}`;
 
   try {
-    const res = await fetch(rootUrl);
+    const res = await fetchWithTimeout(rootUrl);
     if (!res.ok) {
       if (cached && (cached._quotaFallbackActive || cached._hasFullSnapshot === true)) {
         return maybeNotModified(buildCachedStoreResponse(cached));
@@ -1689,7 +1715,7 @@ export async function getInvoicesFromFirestoreREST(storeCode, { pageSize = 50, p
   if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
 
   try {
-    const res = await fetch(url);
+    const res = await fetchWithTimeout(url);
     if (!res.ok) {
       const cached = await getStoreStateFromPersistentCache(code);
       if (cached && Array.isArray(cached.history)) {
@@ -1746,7 +1772,7 @@ export async function getReportsFromFirestoreREST(storeCode, { date = null, page
     const safeDate = String(date).trim().replace(/[\/\s#?]/g, '_');
     const url = `${base}/${collection}/${encodeURIComponent(code)}/reports/${encodeURIComponent(safeDate)}`;
     try {
-      const res = await fetch(url);
+      const res = await fetchWithTimeout(url);
       if (!res.ok) {
         return { success: false, status: res.status, error: await res.text() };
       }
@@ -1763,7 +1789,7 @@ export async function getReportsFromFirestoreREST(storeCode, { date = null, page
   if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
 
   try {
-    const res = await fetch(url);
+    const res = await fetchWithTimeout(url);
     if (!res.ok) {
       return { success: false, status: res.status, error: await res.text() };
     }

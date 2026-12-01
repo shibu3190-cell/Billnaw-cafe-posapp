@@ -40,7 +40,7 @@ if ('serviceWorker' in navigator) {
             return (Date.now() - syncWaitStartedAt) < 12000;
         };
         const _isPosTransactionActive = () => {
-            const waRecent = Boolean(window._waExternalSharePendingAt && (Date.now() - Number(window._waExternalSharePendingAt)) < 12000);
+            const waRecent = Boolean(window._waExternalSharePendingAt && (Date.now() - Number(window._waExternalSharePendingAt)) < 120000);
             const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
             return Boolean(
                 isHidden ||

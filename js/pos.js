@@ -2706,16 +2706,19 @@ async function confirmCheckout() {
         if (typeof window !== 'undefined') {
             window._lastGeneratedOrderId = Math.max(nowTs, (Number(window._lastGeneratedOrderId) || 0) + 1);
         }
-        const generatedOrderId = (typeof window !== 'undefined' && window._lastGeneratedOrderId) ? window._lastGeneratedOrderId : nowTs;
+        const baseOrderTs = (typeof window !== 'undefined' && window._lastGeneratedOrderId) ? window._lastGeneratedOrderId : nowTs;
         const resolvedDeviceId = (typeof getOrCreateDeviceId === 'function')
             ? getOrCreateDeviceId()
             : (typeof getDeviceIdentity === 'function' && getDeviceIdentity() && getDeviceIdentity().deviceId)
                 ? getDeviceIdentity().deviceId
                 : (typeof localStorage !== 'undefined' ? (localStorage.getItem('billnaw_device_id') || '') : '');
+        const deviceTag = String(resolvedDeviceId || '').replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase();
+        const generatedOrderId = deviceTag ? `${baseOrderTs}_${deviceTag}` : baseOrderTs;
 
         const newOrder = { 
             id: generatedOrderId, 
             billNo: generatedBillNo, 
+            created_at: new Date(nowTs).toISOString(),
             date: fullDateStr, 
             filterDate: safeFilterDate, 
             table: finalTableStr, 
@@ -2980,8 +2983,9 @@ async function confirmCheckout() {
         showToast(isOfflineNow
             ? `✅ Bill #${generatedBillNo} saved locally (Offline — will auto-sync).`
             : "✅ Payment recorded & Table cleared.");
-        // Open WhatsApp AFTER local state, table clear, modal hide & KOT SERVED are safely committed,
-        // and right BEFORE persistHistoryFirebase(newOrder) so only ONE history sync is dispatched!
+        // Persist bill to local offline ledger + IndexedDB + cloud sync BEFORE opening WhatsApp
+        // so low-RAM Android tab suspension during external WhatsApp handoff can never lose a paid bill.
+        persistHistoryFirebase(newOrder);
         let waOpenedOnCheckout = false;
         if (resolvedCustomerPhone && typeof openWhatsAppBillLink === 'function' && typeof formatOrderBillWhatsAppText === 'function') {
             const waOpenRes = openWhatsAppBillLink(resolvedCustomerPhone, formatOrderBillWhatsAppText(newOrder), generatedBillNo);
@@ -2991,8 +2995,7 @@ async function confirmCheckout() {
                 newOrder.whatsappShareCount = 1;
                 if (typeof saveToLocal === 'function') { try { saveToLocal(); } catch (_) {} }
             }
-        }
-        persistHistoryFirebase(newOrder); 
+        } 
         const bridge = (typeof window !== 'undefined' && window.ThermalPrinterBridge) ? window.ThermalPrinterBridge : null;
         const receiptSlot = (bridge && bridge.routing)
             ? (bridge.routing.singlePrinterMode ? 'printer1' : (bridge.routing.defaultReceiptPrinter || 'printer1'))
@@ -4710,7 +4713,17 @@ if (typeof window !== 'undefined') {
 
 
 let _isKotDispatchInFlight = false;
-if (typeof window !== 'undefined') window._isKotDispatchInFlight = _isKotDispatchInFlight;
+if (typeof window !== 'undefined') {
+    try {
+        Object.defineProperty(window, '_isKotDispatchInFlight', {
+            get: () => _isKotDispatchInFlight,
+            set: (val) => { _isKotDispatchInFlight = Boolean(val); },
+            configurable: true
+        });
+    } catch (_) {
+        window._isKotDispatchInFlight = _isKotDispatchInFlight;
+    }
+}
 
 async function printKitchenTicket() {
     if (_isKotDispatchInFlight) {
@@ -4722,7 +4735,10 @@ async function printKitchenTicket() {
         return;
     }
     if (typeof _isKotDispatchInFlight !== 'undefined') _isKotDispatchInFlight = true;
-    if (typeof window !== 'undefined') window._isKotDispatchInFlight = true;
+    if (typeof window !== 'undefined') {
+        window._isKotDispatchInFlight = true;
+        window._kotDispatchStartedAt = Date.now();
+    }
 
     const btn = document.querySelector('#kotModal .btn-warning'); 
     let didAttemptExecution = false;
@@ -4861,6 +4877,7 @@ async function printKitchenTicket() {
             if (typeof _isKotDispatchInFlight !== 'undefined') _isKotDispatchInFlight = false;
             if (typeof window !== 'undefined') {
                 window._isKotDispatchInFlight = false;
+                window._kotDispatchStartedAt = 0;
                 window.dispatchEvent(new CustomEvent('billnaw:kot-dispatched'));
             }
         } else {
@@ -4868,6 +4885,7 @@ async function printKitchenTicket() {
                 if (typeof _isKotDispatchInFlight !== 'undefined') _isKotDispatchInFlight = false;
                 if (typeof window !== 'undefined') {
                     window._isKotDispatchInFlight = false;
+                    window._kotDispatchStartedAt = 0;
                     window.dispatchEvent(new CustomEvent('billnaw:kot-dispatched'));
                 }
             }, 800);

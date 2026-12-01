@@ -48,6 +48,10 @@ import {
   resetPasswordWithOtp,
   getShopRecord,
   generateStoreCode,
+  generateLegacyStoreCodes,
+  hasAuthUser,
+  rollbackOtpVerification,
+  rebindOtpVerificationStoreCode,
   normalizeEmail,
   isValidEmail,
   normalizeBackendRole,
@@ -1264,15 +1268,43 @@ app.post('/api/auth/verify-otp', async (req, res) => {
   try {
     if (!enforceIpRateLimit(req, res, 'verify_req', 20, 300, 'Too many verification attempts from this connection. Please wait 5 minutes.')) return;
     const { email, otp, shopName, otpTicket } = req.body || {};
+    const normEmailPre = normalizeEmail(email);
+    const hadPriorUser = hasAuthUser(normEmailPre);
     const result = verifyOtp(email, otp, shopName, null, otpTicket, true);
     if (result.status === 200 && result.data?.success && result.data?.storeCode) {
       const normEmail = normalizeEmail(email);
+      const mintedStoreCode = result.data.storeCode;
+      let resolvedStoreCode = mintedStoreCode;
       let cloudShop = null;
       let lookupThrew = false;
       try {
-        cloudShop = await getStoreFromFirestoreREST(result.data.storeCode);
+        cloudShop = await getStoreFromFirestoreREST(resolvedStoreCode);
       } catch (_) {
         lookupThrew = true;
+      }
+      // Legacy existing-shop fallback: if the new 12-hex storeCode is 404, check pre-c89caa5 legacy codes owned by this email
+      if (cloudShop && cloudShop.status === 404) {
+        const legacyCandidates = generateLegacyStoreCodes(shopName || 'Billnaw Cafe', normEmail);
+        for (const legacyCode of legacyCandidates) {
+          try {
+            const legacyShop = await getStoreFromFirestoreREST(legacyCode);
+            if (legacyShop && legacyShop.success) {
+              const legacyOwner = normalizeEmail(legacyShop.ownerEmail || legacyShop.profile?.ownerEmail || legacyShop.profile?.email || '');
+              if (legacyOwner && legacyOwner === normEmail) {
+                resolvedStoreCode = legacyCode;
+                const rebound = rebindOtpVerificationStoreCode(normEmail, mintedStoreCode, legacyCode, result.data.sessionToken);
+                result.data.storeCode = legacyCode;
+                if (rebound) {
+                  result.data.token = rebound.token;
+                  result.data.customToken = rebound.customToken;
+                }
+                if (result.data.user) result.data.user.storeCode = legacyCode;
+                cloudShop = legacyShop;
+                break;
+              }
+            }
+          } catch (_) {}
+        }
       }
       if (cloudShop && cloudShop.success) {
         const cloudOwner = normalizeEmail(cloudShop.ownerEmail || cloudShop.profile?.ownerEmail || cloudShop.profile?.email || '');
@@ -1282,6 +1314,8 @@ app.post('/api/auth/verify-otp', async (req, res) => {
           (Array.isArray(cloudShop.staff) && cloudShop.staff.length > 0)
         );
         if ((hasStoreContent && !cloudOwner) || (cloudOwner && cloudOwner !== normEmail)) {
+          // Full rollback of userStore/shopStore/sessionStore/recentVerifiedOtpStore so 403 leaves zero access behind
+          rollbackOtpVerification(normEmail, resolvedStoreCode, result.data.sessionToken, hadPriorUser);
           return res.status(403).json({
             success: false,
             error: 'Forbidden: storeCode belongs to another owner.'
@@ -1305,6 +1339,8 @@ app.post('/api/auth/verify-otp', async (req, res) => {
       } else {
         const isAllowedTestMiss = process.env.NODE_ENV === 'test' && (lookupThrew || !cloudShop || !cloudShop.status || String(cloudShop.error || '').includes('Firebase configuration missing'));
         if (!(cloudShop && cloudShop.status === 404) && !isAllowedTestMiss) {
+          // Roll back session/user on 503 as well so failed ownership checks never leave valid sessions behind
+          rollbackOtpVerification(normEmail, resolvedStoreCode, result.data.sessionToken, hadPriorUser);
           return res.status(503).json({
             success: false,
             error: 'Unable to verify store ownership right now. Please try again.'

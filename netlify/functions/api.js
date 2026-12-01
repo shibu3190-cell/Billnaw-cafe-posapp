@@ -87,6 +87,7 @@ import {
   hashPassword,
   hashStringServer,
   generateStoreCode,
+  generateLegacyStoreCodes,
   registerUser,
   loginWithPassword,
   verifySession,
@@ -2134,7 +2135,25 @@ export async function handler(event, context) {
     if (existingUser?.storeCode && /^[A-Za-z0-9_-]{3,64}$/.test(existingUser.storeCode)) {
       cleanStoreCode = existingUser.storeCode;
     } else {
-      cleanStoreCode = requestedCode || generateStoreCode(shopName || 'Billnaw Cafe', email);
+      // Legacy existing-shop compatibility: before creating a new 12-hex storeCode,
+      // check if a pre-c89caa5 legacy storeCode exists in Firestore owned by this exact email.
+      let matchedLegacyCode = '';
+      if (!requestedCode) {
+        const legacyCandidates = generateLegacyStoreCodes(shopName || 'Billnaw Cafe', email);
+        for (const legacyCode of legacyCandidates) {
+          try {
+            const legacyShop = await getStoreFromFirestoreREST(legacyCode);
+            if (legacyShop && legacyShop.success) {
+              const legacyOwner = normalizeEmail(legacyShop?.ownerEmail || legacyShop?.profile?.ownerEmail || legacyShop?.profile?.email || '');
+              if (legacyOwner && legacyOwner === email) {
+                matchedLegacyCode = legacyCode;
+                break;
+              }
+            }
+          } catch (_) {}
+        }
+      }
+      cleanStoreCode = requestedCode || matchedLegacyCode || generateStoreCode(shopName || 'Billnaw Cafe', email);
       // Security guard: ALWAYS verify resolved store does not belong to another owner (fail-closed)
       let candidateShop = null;
       let lookupThrew = false;

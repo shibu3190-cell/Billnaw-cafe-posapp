@@ -494,7 +494,7 @@ async function registerStaffSessionCloud(staff) {
         console.warn("[Presence] Cloud registration offline fallback:", e.message);
     }
 
-    // Start 60-second presence heartbeat
+    // Start 5-minute active-only presence heartbeat (cuts ~80% of idle Firestore writes)
     _startStaffPresenceHeartbeat(shopId, String(staff.id));
 }
 
@@ -508,7 +508,8 @@ function _startStaffPresenceHeartbeat(shopId, staffId) {
         if (!_currentSessionStaffId || !shopId) return;
 
         const isHidden = (typeof document !== 'undefined' && document.visibilityState === 'hidden');
-        const status = isHidden ? 'away' : 'online';
+        if (isHidden) return;
+        const status = 'online';
         const elapsedMins = Math.floor((Date.now() - _sessionStartTime) / 60000);
         const totalMinutes = _cachedActiveMinutes + elapsedMins;
 
@@ -526,7 +527,7 @@ function _startStaffPresenceHeartbeat(shopId, staffId) {
         } catch(e) {
             console.warn("[Presence] Heartbeat sync failed:", e.message);
         }
-    }, 60000);
+    }, 300000);
 }
 
 function stopStaffPresenceHeartbeat() {

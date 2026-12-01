@@ -927,7 +927,7 @@ function startSessionHeartbeat(sessionRecord) {
         const inactiveMs = now - lastLocalActivityTimestamp;
         const timeSinceCloudHeartbeat = now - lastCloudHeartbeatTimestamp;
 
-        if (timeSinceCloudHeartbeat >= 90 * 1000) {
+        if (timeSinceCloudHeartbeat >= 300 * 1000) {
             if (inactiveMs <= 5 * 60 * 1000) {
                 const nowIso = new Date().toISOString();
                 currentSessionRecord.lastActiveAt = nowIso;

@@ -712,6 +712,26 @@ export function generateStoreCode(shopName, email) {
 }
 
 /**
+ * Generates pre-c89caa5 legacy storeCode candidates (4-hex slug & 8-hex email-only)
+ * so existing OTP-only shops without a clients/_auth/users/{email} mapping can be
+ * matched safely when their Firestore doc's ownerEmail equals the verified caller.
+ */
+export function generateLegacyStoreCodes(shopName, email) {
+  const normEmail = normalizeEmail(email);
+  if (!normEmail) return [];
+  const fullHash = crypto.createHash('sha256').update(normEmail).digest('hex').toUpperCase();
+  const candidates = [];
+  if (shopName && typeof shopName === 'string') {
+    const slug = shopName.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    if (slug) {
+      candidates.push(`SHOP-${slug}-${fullHash.slice(0, 4)}`);
+    }
+  }
+  candidates.push(`SHOP-${fullHash.slice(0, 8)}`);
+  return Array.from(new Set(candidates));
+}
+
+/**
  * Resolves the signing secret for HMAC-SHA256 tokens.
  * Securely prioritizes environment secrets, generating an unguessable 256-bit ephemeral secret if unset.
  */
@@ -2097,6 +2117,79 @@ export function setAuthUserRecord(user) {
   if (!normEmail) return null;
   userStore.set(normEmail, { ...user, email: normEmail });
   return userStore.get(normEmail);
+}
+
+export function hasAuthUser(email) {
+  const normEmail = normalizeEmail(email);
+  return Boolean(normEmail && userStore.has(normEmail));
+}
+
+/**
+ * Rolls back local userStore/shopStore/sessionStore/recentVerifiedOtpStore mutations
+ * when Express /api/auth/verify-otp fails Firestore ownership verification (403/503).
+ * Preserves the consumed OTP tombstone in otpStore so the OTP cannot be replayed.
+ */
+export function rollbackOtpVerification(email, storeCode, sessionToken, hadPriorUser = false) {
+  const normEmail = normalizeEmail(email);
+  if (sessionToken && sessionStore.has(sessionToken)) {
+    sessionStore.delete(sessionToken);
+  }
+  if (normEmail) {
+    recentVerifiedOtpStore.delete(normEmail);
+    if (!hadPriorUser) {
+      const existing = userStore.get(normEmail);
+      if (existing && (!storeCode || existing.storeCode === storeCode)) {
+        userStore.delete(normEmail);
+      }
+      if (storeCode && shopStore.has(storeCode)) {
+        const shopRec = shopStore.get(storeCode);
+        if (!shopRec || normalizeEmail(shopRec.ownerEmail) === normEmail) {
+          shopStore.delete(storeCode);
+        }
+      }
+    }
+  }
+  saveAuthStoreToDisk();
+}
+
+/**
+ * Rebinds a freshly minted OTP verification from a newly derived 12-hex storeCode
+ * to a verified pre-c89caa5 legacy storeCode across userStore, sessionStore, and tokens.
+ */
+export function rebindOtpVerificationStoreCode(email, oldStoreCode, newStoreCode, sessionToken) {
+  const normEmail = normalizeEmail(email);
+  if (!normEmail || !newStoreCode) return null;
+
+  const user = userStore.get(normEmail);
+  if (user) {
+    user.storeCode = newStoreCode;
+    userStore.set(normEmail, user);
+  }
+  if (oldStoreCode && oldStoreCode !== newStoreCode && shopStore.has(oldStoreCode)) {
+    const oldShop = shopStore.get(oldStoreCode);
+    if (oldShop && normalizeEmail(oldShop.ownerEmail) === normEmail && !shopStore.has(newStoreCode)) {
+      shopStore.set(newStoreCode, { ...oldShop, storeCode: newStoreCode });
+    }
+    if (oldShop && normalizeEmail(oldShop.ownerEmail) === normEmail) {
+      shopStore.delete(oldStoreCode);
+    }
+  }
+  if (sessionToken && sessionStore.has(sessionToken)) {
+    const sess = sessionStore.get(sessionToken);
+    if (sess) {
+      sess.storeCode = newStoreCode;
+      sessionStore.set(sessionToken, sess);
+    }
+  }
+  const signedJwt = createSignedAuthToken({
+    uid: user?.uid || 'usr_' + crypto.createHash('sha256').update(normEmail).digest('hex').slice(0, 10),
+    email: normEmail,
+    storeCode: newStoreCode,
+    role: user?.role || 'Owner'
+  });
+  recentVerifiedOtpStore.delete(normEmail);
+  saveAuthStoreToDisk();
+  return { token: signedJwt, customToken: signedJwt, storeCode: newStoreCode };
 }
 
 /**

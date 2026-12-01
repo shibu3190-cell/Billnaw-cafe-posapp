@@ -2434,7 +2434,7 @@ if (posMeshChannel) {
                     }
                 }
             });
-            orderHistory = Array.from(histMap.values()).sort((a,b) => (Number(b.id || b.billNo || 0) - Number(a.id || a.billNo || 0)));
+            orderHistory = Array.from(histMap.values()).sort((a,b) => (_getOrderSortTimestamp(b) - _getOrderSortTimestamp(a)));
             window.orderHistory = orderHistory;
             if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
             if (typeof idb !== 'undefined' && idb.set) idb.set('cafe_history', orderHistory);
@@ -3580,7 +3580,7 @@ function handleRemoteFirestoreUpdate(data) {
                 }
             }
         });
-        orderHistory = Array.from(orderMap.values()).sort((a,b) => (Number(b.id || b.billNo || 0) - Number(a.id || a.billNo || 0)));
+        orderHistory = Array.from(orderMap.values()).sort((a,b) => (_getOrderSortTimestamp(b) - _getOrderSortTimestamp(a)));
         window.orderHistory = orderHistory;
         _changed.history = true;
         if (typeof recordHighestBillNumber === 'function') recordHighestBillNumber(orderHistory);
@@ -4320,7 +4320,7 @@ function subscribeInvoicesCloudListener(targetStoreCode = null) {
                     }
                 });
                 if (hasNewInvoices) {
-                    orderHistory = Array.from(orderMap.values()).sort((a,b) => (Number(b.id || b.billNo || 0) - Number(a.id || a.billNo || 0)));
+                    orderHistory = Array.from(orderMap.values()).sort((a,b) => (_getOrderSortTimestamp(b) - _getOrderSortTimestamp(a)));
                     window.orderHistory = orderHistory;
                     if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
                     if (typeof idb !== 'undefined' && idb.set) {
@@ -5208,8 +5208,28 @@ function writeOfflineSyncQueueMap(map) {
     try {
         if (!map || typeof map !== 'object' || Object.keys(map).length === 0) {
             localStorage.removeItem('billnaw_offline_sync_queue');
+            if (typeof idb !== 'undefined' && idb && typeof idb.set === 'function') {
+                try { idb.set('billnaw_offline_sync_queue_backup', {}); } catch (_) {}
+            }
         } else {
-            localStorage.setItem('billnaw_offline_sync_queue', JSON.stringify(map));
+            const serialized = JSON.stringify(map);
+            try {
+                localStorage.setItem('billnaw_offline_sync_queue', serialized);
+            } catch (quotaErr) {
+                // Evict non-critical logo cache and retry so offline bills/tables are never silently lost
+                try { localStorage.removeItem('billnaw_shop_logo'); } catch (_) {}
+                try {
+                    localStorage.setItem('billnaw_offline_sync_queue', serialized);
+                } catch (retryErr) {
+                    console.error('[OFFLINE QUEUE] localStorage quota exceeded; mirroring to IndexedDB:', retryErr?.message || retryErr);
+                    if (typeof showToast === 'function') {
+                        showToast('⚠️ Device storage almost full — offline queue backed up to IndexedDB.', 'warning');
+                    }
+                }
+            }
+            if (typeof idb !== 'undefined' && idb && typeof idb.set === 'function') {
+                try { idb.set('billnaw_offline_sync_queue_backup', map); } catch (_) {}
+            }
         }
     } catch (e) {}
 }
@@ -5281,7 +5301,15 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                                   (shopProfile && (shopProfile.storeCode || shopProfile.id)) ||
                                   null;
         if (!currentActiveCode || String(currentActiveCode).trim().toUpperCase() !== String(targetStoreCode).trim().toUpperCase()) {
-            const qMap = readOfflineSyncQueueMap();
+            let qMap = readOfflineSyncQueueMap();
+        if ((!qMap || Object.keys(qMap).length === 0) && typeof idb !== 'undefined' && idb && typeof idb.get === 'function') {
+            try {
+                const idbQueue = await idb.get('billnaw_offline_sync_queue_backup');
+                if (idbQueue && typeof idbQueue === 'object' && Object.keys(idbQueue).length > 0) {
+                    qMap = idbQueue;
+                }
+            } catch (_) {}
+        }
             if (Object.keys(payloadToSend).length > 0) {
                 qMap[targetStoreCode] = _mergePendingPayloads(qMap[targetStoreCode], payloadToSend, targetStoreCode);
                 writeOfflineSyncQueueMap(qMap);
@@ -5589,7 +5617,10 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                 }
                 return false;
             } else {
-                throw new Error(`Sync HTTP ${res ? res.status : 'unknown'}`);
+                const httpStatus = res ? res.status : 0;
+                const syncErr = new Error(`Sync HTTP ${httpStatus || 'unknown'}`);
+                syncErr.httpStatus = httpStatus;
+                throw syncErr;
             }
         } catch (err) {
             if (timeoutId) clearTimeout(timeoutId);
@@ -5602,7 +5633,15 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
             }
             qMapErr[qKey] = mergedErrPayload;
             writeOfflineSyncQueueMap(qMapErr);
-            setCloudSyncStatus('offline', 'Offline (Saved Locally)');
+            const isOnlineNow = (typeof navigator === 'undefined') || navigator.onLine !== false;
+            const errStatus = Number(err && err.httpStatus) || 0;
+            if (isOnlineNow && errStatus === 429) {
+                setCloudSyncStatus('offline', 'Server Busy (Queued Locally)');
+            } else if (isOnlineNow && errStatus >= 500) {
+                setCloudSyncStatus('offline', 'Sync Delayed (Queued Locally)');
+            } else {
+                setCloudSyncStatus('offline', 'Offline (Saved Locally)');
+            }
         } finally {
             if (typeof window !== 'undefined') {
                 window._inFlightBackendSyncCount = Math.max(0, (Number(window._inFlightBackendSyncCount) || 1) - 1);
@@ -5664,9 +5703,13 @@ function _attachOfflineOnlineListener() {
         if (typeof setCloudSyncStatus === 'function') {
             setCloudSyncStatus('syncing', 'Reconnected • Syncing...');
         }
-        if (typeof flushOfflineSyncQueue === 'function') {
-            flushOfflineSyncQueue(true).catch(() => {});
-        }
+        // Stagger reconnect flush across 10+ shop terminals (500ms-3000ms jitter) to prevent thundering herd
+        const jitterMs = 500 + Math.floor(Math.random() * 2500);
+        setTimeout(() => {
+            if (typeof flushOfflineSyncQueue === 'function') {
+                flushOfflineSyncQueue(true).catch(() => {});
+            }
+        }, jitterMs);
     });
     window.addEventListener('offline', () => {
         if (typeof setCloudSyncStatus === 'function') {
@@ -5691,12 +5734,31 @@ async function flushOfflineSyncQueue(forceImmediate = false) {
     }
 }
 
+function _getOrderSortTimestamp(o) {
+    if (!o || typeof o !== 'object') return 0;
+    const rawTs = o.created_at || o.createdAt || o.settled_at || o.updatedAt;
+    if (typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 0) return rawTs;
+    if (rawTs) {
+        const parsed = Date.parse(rawTs);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+    const idPrefix = parseInt(String(o.id || ''), 10);
+    if (Number.isFinite(idPrefix) && idPrefix > 0) return idPrefix;
+    return Number(o.billNo || o.bill_no || 0) || 0;
+}
+window._getOrderSortTimestamp = _getOrderSortTimestamp;
+
 async function _flushUnsyncedOfflineOrders(activeStoreCode) {
     if (!activeStoreCode || typeof localStorage === 'undefined' || typeof dispatchBackendStoreSync !== 'function') return true;
     try {
         const rawUnsynced = localStorage.getItem('billnaw_unsynced_orders');
-        if (!rawUnsynced) return true;
-        const list = JSON.parse(rawUnsynced);
+        let list = rawUnsynced ? JSON.parse(rawUnsynced) : [];
+        if ((!Array.isArray(list) || list.length === 0) && typeof idb !== 'undefined' && idb && typeof idb.get === 'function') {
+            try {
+                const idbBackup = await idb.get('billnaw_unsynced_orders_backup');
+                if (Array.isArray(idbBackup) && idbBackup.length > 0) list = idbBackup;
+            } catch (_) {}
+        }
         if (!Array.isArray(list) || list.length === 0) return true;
         const scUpper = String(activeStoreCode).trim().toUpperCase();
         const mine = list.filter(o => !o._storeCode || String(o._storeCode).trim().toUpperCase() === scUpper);
@@ -5729,7 +5791,15 @@ async function _executeOfflineSyncQueueFlush() {
                                 null;
         if (!activeStoreCode) return false;
 
-        const qMap = readOfflineSyncQueueMap();
+        let qMap = readOfflineSyncQueueMap();
+        if ((!qMap || Object.keys(qMap).length === 0) && typeof idb !== 'undefined' && idb && typeof idb.get === 'function') {
+            try {
+                const idbQueue = await idb.get('billnaw_offline_sync_queue_backup');
+                if (idbQueue && typeof idbQueue === 'object' && Object.keys(idbQueue).length > 0) {
+                    qMap = idbQueue;
+                }
+            } catch (_) {}
+        }
         const matchedKey = Object.keys(qMap).find(k => {
             const entry = qMap[k];
             if (!entry || typeof entry !== 'object') return false;
@@ -5744,7 +5814,8 @@ async function _executeOfflineSyncQueueFlush() {
                 _offlineQueueNextRetryAt = 0;
             } else {
                 _offlineQueueRetryCount = Math.min(6, _offlineQueueRetryCount + 1);
-                _offlineQueueBackoffMs = Math.min(60000, 2000 * Math.pow(2, _offlineQueueRetryCount - 1));
+                const baseBackoff = Math.min(60000, 2000 * Math.pow(2, _offlineQueueRetryCount - 1));
+                _offlineQueueBackoffMs = Math.round(baseBackoff * (0.75 + Math.random() * 0.5));
                 _offlineQueueNextRetryAt = Date.now() + _offlineQueueBackoffMs;
             }
             return unsyncedOk;
@@ -5807,7 +5878,8 @@ async function _executeOfflineSyncQueueFlush() {
                 }
             } else {
                 _offlineQueueRetryCount = Math.min(6, _offlineQueueRetryCount + 1);
-                _offlineQueueBackoffMs = Math.min(60000, 2000 * Math.pow(2, _offlineQueueRetryCount - 1));
+                const baseBackoff = Math.min(60000, 2000 * Math.pow(2, _offlineQueueRetryCount - 1));
+                _offlineQueueBackoffMs = Math.round(baseBackoff * (0.75 + Math.random() * 0.5));
                 _offlineQueueNextRetryAt = Date.now() + _offlineQueueBackoffMs;
             }
             return syncResult;
@@ -6416,9 +6488,12 @@ function persistProfile() {
         idb.set('cafe_logo', '');
     }
 
-    // Quad-Tier Local Persistence: Save JSON + discrete keys to prevent wipe on cache clear
+    // Quad-Tier Local Persistence: Save JSON (stripping large base64 logos >= 250KB which live in IndexedDB)
     try {
-        localStorage.setItem('billnaw_store_profile', JSON.stringify(shopProfile));
+        const lsProfile = (shopProfile && shopProfile.logo && String(shopProfile.logo).length >= 250000)
+            ? (() => { const { logo: _omitted, ...rest } = shopProfile; return rest; })()
+            : shopProfile;
+        localStorage.setItem('billnaw_store_profile', JSON.stringify(lsProfile));
     } catch(e) {
         console.warn('[STORAGE] Profile snapshot local storage defer:', e.message);
     }
@@ -6434,14 +6509,15 @@ function persistProfile() {
     try { localStorage.setItem('billnaw_gst_mode', shopProfile.gstMode || 'inclusive'); } catch(e) {}
     try { localStorage.setItem('billnaw_default_gst_rate', String(shopProfile.defaultGstRate !== undefined && shopProfile.defaultGstRate !== null ? shopProfile.defaultGstRate : 5)); } catch(e) {}
     try {
-        if (shopProfile.logo && shopProfile.logo.length < 2000000) {
+        if (shopProfile.logo && shopProfile.logo.length < 250000) {
             localStorage.setItem('billnaw_shop_logo', shopProfile.logo);
-        } else if (shopProfile.clearLogo === true) {
+        } else {
+            // Keep large base64 logos in IndexedDB only so localStorage stays free for offline order/sync queues
             localStorage.removeItem('billnaw_shop_logo');
         }
     } catch(e) {}
 
-    // Keep active authenticated shop session in sync with fresh profile changes
+    // Keep active authenticated shop session in sync with fresh profile changes (without duplicating base64 logo)
     try {
         const sessRaw = localStorage.getItem('billnaw_shop_session');
         if (sessRaw) {
@@ -6449,13 +6525,18 @@ function persistProfile() {
             if (sess && typeof sess === 'object') {
                 if (!sess.shop) sess.shop = {};
                 if (shopProfile.name) sess.shop.name = shopProfile.name;
-                if (shopProfile.logo) sess.shop.logo = shopProfile.logo;
-                else if (shopProfile.clearLogo === true) sess.shop.logo = '';
+                if (shopProfile.clearLogo === true || (sess.shop.logo && String(sess.shop.logo).length >= 250000)) {
+                    delete sess.shop.logo;
+                }
                 if (shopProfile.upiId) sess.shop.upiId = shopProfile.upiId;
                 else if (shopProfile.clearUpiId === true) sess.shop.upiId = '';
                 if (shopProfile.address !== undefined) sess.shop.address = shopProfile.address;
                 if (shopProfile.phone !== undefined) sess.shop.phone = shopProfile.phone;
-                sess.shop.profile = { ...(sess.shop.profile || {}), ...shopProfile };
+                const { logo: _omittedLogo, ...lightProfile } = shopProfile;
+                sess.shop.profile = { ...(sess.shop.profile || {}), ...lightProfile };
+                if (sess.shop.profile && sess.shop.profile.logo && String(sess.shop.profile.logo).length >= 250000) {
+                    delete sess.shop.profile.logo;
+                }
                 localStorage.setItem('billnaw_shop_session', JSON.stringify(sess));
             }
         }
@@ -6501,21 +6582,46 @@ function _trackUnsyncedOfflineOrder(order) {
         const list = raw ? JSON.parse(raw) : [];
         const deduped = (Array.isArray(list) ? list : []).filter(o => o && String(o.id) !== String(order.id));
         deduped.unshift({ ...order, _storeCode: sc });
-        localStorage.setItem('billnaw_unsynced_orders', JSON.stringify(deduped.slice(0, 200)));
+        const bounded = deduped.slice(0, 200);
+        const serialized = JSON.stringify(bounded);
+        try {
+            localStorage.setItem('billnaw_unsynced_orders', serialized);
+        } catch (quotaErr) {
+            try { localStorage.removeItem('billnaw_shop_logo'); } catch (_) {}
+            try {
+                localStorage.setItem('billnaw_unsynced_orders', serialized);
+            } catch (retryErr) {
+                console.error('[OFFLINE LEDGER] localStorage quota exceeded; mirroring unsynced orders to IndexedDB:', retryErr?.message || retryErr);
+            }
+        }
+        if (typeof idb !== 'undefined' && idb && typeof idb.set === 'function') {
+            try { idb.set('billnaw_unsynced_orders_backup', bounded); } catch (_) {}
+        }
     } catch (_) {}
 }
 
 function _markOrdersSyncedFromLocalLedger(ordersBatch) {
     if (!Array.isArray(ordersBatch) || ordersBatch.length === 0 || typeof localStorage === 'undefined') return;
     try {
-        const raw = localStorage.getItem('billnaw_unsynced_orders');
-        if (!raw) return;
-        const list = JSON.parse(raw);
-        if (!Array.isArray(list) || list.length === 0) return;
         const syncedIds = new Set(ordersBatch.map(o => o && String(o.id)));
-        const remaining = list.filter(o => o && !syncedIds.has(String(o.id)));
-        if (remaining.length > 0) localStorage.setItem('billnaw_unsynced_orders', JSON.stringify(remaining));
-        else localStorage.removeItem('billnaw_unsynced_orders');
+        const raw = localStorage.getItem('billnaw_unsynced_orders');
+        let remaining = [];
+        if (raw) {
+            const list = JSON.parse(raw);
+            if (Array.isArray(list) && list.length > 0) {
+                remaining = list.filter(o => o && !syncedIds.has(String(o.id)));
+                if (remaining.length > 0) localStorage.setItem('billnaw_unsynced_orders', JSON.stringify(remaining));
+                else localStorage.removeItem('billnaw_unsynced_orders');
+            }
+        }
+        if (typeof idb !== 'undefined' && idb && typeof idb.get === 'function' && typeof idb.set === 'function') {
+            idb.get('billnaw_unsynced_orders_backup').then(backupList => {
+                if (Array.isArray(backupList) && backupList.length > 0) {
+                    const nextBackup = backupList.filter(o => o && !syncedIds.has(String(o.id)));
+                    idb.set('billnaw_unsynced_orders_backup', nextBackup).catch(() => {});
+                }
+            }).catch(() => {});
+        }
     } catch (_) {}
 }
 
@@ -7289,6 +7395,18 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
             try { await flushOfflineSyncQueue(); } catch(e) {}
         }
 
+        // Skip redundant root getDoc / REST pull when Firestore root realtime listener is already active and healthy
+        const hasHealthyRealtimeListeners = Boolean(
+            (!options || !options.forceFull) &&
+            typeof firestoreUnsubscribe === 'function' &&
+            (typeof _hasPendingOfflineQueueForBgSync !== 'function' || !_hasPendingOfflineQueueForBgSync()) &&
+            window.firestoreDB && window.auth && window.auth.currentUser
+        );
+        if (hasHealthyRealtimeListeners) {
+            _lastBgHealthCheckAt = Date.now();
+            return;
+        }
+
         let data = null;
         const activeToken = (typeof localStorage !== 'undefined' ? (localStorage.getItem('billnaw_auth_token') || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_auth_token') : null)) : '') || '';
         const reqHeaders = { 'Content-Type': 'application/json' };
@@ -7474,7 +7592,7 @@ function recoverUiAfterExternalReturn(options = {}) {
         }
     } catch (_) {}
 
-    // 4. Heal orphaned checkout lock if stalled > 15s (e.g. interrupted by background/print switch)
+    // 4. Heal orphaned checkout or KOT dispatch locks if stalled > 15s (e.g. interrupted by background/print switch)
     try {
         const startedAt = Number(window._checkoutStartedAt || 0);
         if (window._isCheckoutInFlight && (force || (startedAt > 0 && (now - startedAt) > 15000))) {
@@ -7482,6 +7600,15 @@ function recoverUiAfterExternalReturn(options = {}) {
             window._checkoutStartedAt = 0;
             if (typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
                 window.dispatchEvent(new CustomEvent('billnaw:checkout-settled'));
+            }
+            cleaned = true;
+        }
+        const kotStartedAt = Number(window._kotDispatchStartedAt || 0);
+        if (window._isKotDispatchInFlight && (force || (kotStartedAt > 0 && (now - kotStartedAt) > 15000))) {
+            window._isKotDispatchInFlight = false;
+            window._kotDispatchStartedAt = 0;
+            if (typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('billnaw:kot-dispatched'));
             }
             cleaned = true;
         }
@@ -7653,7 +7780,8 @@ const TENANT_IDB_STORES = [
     'cafe_menu', 'cafe_categories', 'cafe_history', 'cafe_tables',
     'cafe_customers', 'cafe_expenses', 'cafe_staff', 'cafe_profile',
     'cafe_logo', 'cafe_khata', 'cafe_raw_materials', 'cafe_sub_recipes',
-    'cafe_unsettled_orders', 'billnaw_devices', 'billnaw_sessions'
+    'cafe_unsettled_orders', 'billnaw_devices', 'billnaw_sessions',
+    'billnaw_offline_sync_queue_backup', 'billnaw_unsynced_orders_backup'
 ];
 
 function clearAllTenantLocalData() {
