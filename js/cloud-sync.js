@@ -361,6 +361,7 @@ function activateStaffProfileSession(staff, options = {}) {
     hideStaffProfileSelector(true);
     if (typeof window !== 'undefined') {
         window.isTerminalLocked = false;
+        window._isDefaultBootStaffFallback = false;
         window._menuAdminPinAuthorizedUntil = 0;
     }
     try { isTerminalLocked = false; } catch (_) {}

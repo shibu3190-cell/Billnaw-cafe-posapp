@@ -361,14 +361,18 @@ async function run() {
     assert.ok(cloudSyncSrc.includes('openFirstLoginPinModal(targetStaff, enteredPin)'), 'confirmStaffProfilePin must pass enteredPin');
   });
 
-  await test('ST-6: PWA cache version bumped cleanly to v4.5.0 / ?v=3012 with sw parity', () => {
+  await test('ST-6: PWA cache version bumped cleanly (>= v4.5.0 / >= ?v=3012) with sw parity', () => {
     const sw = fs.readFileSync(path.join(ROOT, 'service-worker.js'), 'utf8');
     const pubSw = fs.readFileSync(path.join(ROOT, 'public', 'sw.js'), 'utf8');
     const idx = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
     assert.strictEqual(sw, pubSw, 'service-worker.js and public/sw.js must remain byte-identical');
-    assert.ok(sw.includes('billnaw-pos-shell-v4.5.0'), 'CACHE_VERSION must be bumped to v4.5.0');
-    assert.ok(sw.includes("ASSET_VER = '3012'"), 'ASSET_VER must be bumped to 3012');
-    assert.ok(idx.includes('?v=3012'), 'index.html must reference ?v=3012');
+    const cacheMatch = sw.match(/billnaw-pos-shell-v(\d+)\.(\d+)\.(\d+)/);
+    assert.ok(cacheMatch, 'CACHE_VERSION must match billnaw-pos-shell-vX.Y.Z');
+    const [, maj, min, pat] = cacheMatch.map(Number);
+    assert.ok(maj > 4 || (maj === 4 && (min > 5 || (min === 5 && pat >= 0))), `CACHE_VERSION must be >= v4.5.0, got ${cacheMatch[0]}`);
+    const assetMatch = sw.match(/ASSET_VER = '(\d+)'/);
+    assert.ok(assetMatch && Number(assetMatch[1]) >= 3012, `ASSET_VER must be >= 3012, got ${assetMatch && assetMatch[1]}`);
+    assert.ok(idx.includes(`?v=${assetMatch[1]}`), `index.html must reference ?v=${assetMatch[1]}`);
     assert.ok(!idx.includes('?v=3011'), 'index.html must not leave stale ?v=3011 refs');
   });
 

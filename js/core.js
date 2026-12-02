@@ -2643,6 +2643,19 @@ function recordHighestBillNumber(ordersOrNum) {
 }
 window.recordHighestBillNumber = recordHighestBillNumber;
 
+function _isRecordWithinRetentionDays(record, cutoffMs, kind = 'order') {
+    if (!record || typeof record !== 'object') return false;
+    if (kind === 'order') {
+        if (record._isCloudArchive === true) return true;
+        const rawDate = record.filterDate || record.created_at || (record.date ? String(record.date).split(',')[0].trim() : null) || record.id;
+        const itemTime = typeof rawDate === 'number' ? rawDate : new Date(rawDate).getTime();
+        return !isNaN(itemTime) && itemTime >= cutoffMs;
+    }
+    const expDate = record.filterDate || record.date || record.id;
+    const expTime = typeof expDate === 'number' ? expDate : new Date(expDate).getTime();
+    return !isNaN(expTime) && expTime >= cutoffMs;
+}
+
 // Strict 10-Day Rolling Cache Eviction
 async function pruneClientTransactionalCache(retentionDays = 10) {
     const cutoffMs = Date.now() - (retentionDays * 24 * 60 * 60 * 1000);
@@ -2652,12 +2665,7 @@ async function pruneClientTransactionalCache(retentionDays = 10) {
     let initialCount = Array.isArray(window.orderHistory) ? window.orderHistory.length : 0;
     if (initialCount > 0) {
         recordHighestBillNumber(window.orderHistory);
-        window.orderHistory = window.orderHistory.filter(order => {
-            if (order && order._isCloudArchive === true) return true;
-            const rawDate = order.filterDate || order.created_at || (order.date ? order.date.split(',')[0].trim() : null) || order.id;
-            const itemTime = typeof rawDate === 'number' ? rawDate : new Date(rawDate).getTime();
-            return !isNaN(itemTime) && itemTime >= cutoffMs;
-        });
+        window.orderHistory = window.orderHistory.filter(order => _isRecordWithinRetentionDays(order, cutoffMs, 'order'));
         orderHistory = window.orderHistory;
         if (typeof idb !== 'undefined' && idb.set) {
             await idb.set('cafe_history', window.orderHistory);
@@ -2669,11 +2677,7 @@ async function pruneClientTransactionalCache(retentionDays = 10) {
     // 2. Prune dailyExpenses
     let initialExpCount = Array.isArray(window.dailyExpenses) ? window.dailyExpenses.length : 0;
     if (initialExpCount > 0) {
-        window.dailyExpenses = window.dailyExpenses.filter(exp => {
-            const expDate = exp.filterDate || exp.date || exp.id;
-            const expTime = typeof expDate === 'number' ? expDate : new Date(expDate).getTime();
-            return !isNaN(expTime) && expTime >= cutoffMs;
-        });
+        window.dailyExpenses = window.dailyExpenses.filter(exp => _isRecordWithinRetentionDays(exp, cutoffMs, 'expense'));
         dailyExpenses = window.dailyExpenses;
         if (typeof idb !== 'undefined' && idb.set) {
             await idb.set('cafe_expenses', window.dailyExpenses);
@@ -3676,22 +3680,27 @@ function handleRemoteFirestoreUpdate(data) {
     }
     if (Array.isArray(data.history) || (data.history && typeof data.history === 'object')) {
         const remoteList = Array.isArray(data.history) ? data.history : Object.values(data.history);
+        // Preserve highest bill number even from >10-day root orders before filtering local cache
+        if (typeof recordHighestBillNumber === 'function') recordHighestBillNumber(remoteList);
+        const histRetentionCutoffMs = Date.now() - (10 * 24 * 60 * 60 * 1000);
         const orderMap = new Map();
         (orderHistory || []).forEach(o => {
             if (o) {
-                const key = String(o.id || o.billNo || o.bill_no || Math.random());
                 if (!o.filterDate || !/^\d{4}-\d{2}-\d{2}$/.test(o.filterDate)) {
                     o.filterDate = (typeof getOrderFilterDate === 'function') ? getOrderFilterDate(o) : (o.date ? o.date.split(',')[0].trim() : getLocalISODate());
                 }
+                if (!_isRecordWithinRetentionDays(o, histRetentionCutoffMs, 'order')) return;
+                const key = String(o.id || o.billNo || o.bill_no || Math.random());
                 orderMap.set(key, o);
             }
         });
         remoteList.forEach(o => {
             if (o) {
-                const key = String(o.id || o.billNo || o.bill_no || Math.random());
                 if (!o.filterDate || !/^\d{4}-\d{2}-\d{2}$/.test(o.filterDate)) {
                     o.filterDate = (typeof getOrderFilterDate === 'function') ? getOrderFilterDate(o) : (o.date ? o.date.split(',')[0].trim() : getLocalISODate());
                 }
+                if (!_isRecordWithinRetentionDays(o, histRetentionCutoffMs, 'order')) return;
+                const key = String(o.id || o.billNo || o.bill_no || Math.random());
                 const existing = orderMap.get(key);
                 if (_shouldAcceptIncomingOrder(existing, o)) {
                     const mergedOrder = (isOrderVoided(o) && existing)
@@ -3714,23 +3723,26 @@ function handleRemoteFirestoreUpdate(data) {
     }
     if (Array.isArray(data.expenses) || (data.expenses && typeof data.expenses === 'object')) {
         const remoteExp = Array.isArray(data.expenses) ? data.expenses : Object.values(data.expenses);
+        const expRetentionCutoffMs = Date.now() - (10 * 24 * 60 * 60 * 1000);
         const expMap = new Map();
         remoteExp.forEach(e => {
             if (e) {
-                const key = String(e.id || Math.random());
                 if (!e.filterDate || !/^\d{4}-\d{2}-\d{2}$/.test(e.filterDate)) {
                     e.filterDate = (typeof getExpenseFilterDate === 'function') ? getExpenseFilterDate(e) : (e.date ? e.date.split(',')[0].trim() : getLocalISODate());
                 }
+                if (!_isRecordWithinRetentionDays(e, expRetentionCutoffMs, 'expense')) return;
+                const key = String(e.id || Math.random());
                 expMap.set(key, e);
             }
         });
         (dailyExpenses || []).forEach(e => {
             if (e) {
+                if (!e.filterDate || !/^\d{4}-\d{2}-\d{2}$/.test(e.filterDate)) {
+                    e.filterDate = (typeof getExpenseFilterDate === 'function') ? getExpenseFilterDate(e) : (e.date ? e.date.split(',')[0].trim() : getLocalISODate());
+                }
+                if (!_isRecordWithinRetentionDays(e, expRetentionCutoffMs, 'expense')) return;
                 const key = String(e.id || Math.random());
                 if (!expMap.has(key)) {
-                    if (!e.filterDate || !/^\d{4}-\d{2}-\d{2}$/.test(e.filterDate)) {
-                        e.filterDate = (typeof getExpenseFilterDate === 'function') ? getExpenseFilterDate(e) : (e.date ? e.date.split(',')[0].trim() : getLocalISODate());
-                    }
                     expMap.set(key, e);
                 }
             }
@@ -3806,8 +3818,13 @@ function handleRemoteFirestoreUpdate(data) {
         }
     }
 
-    if (typeof pruneClientTransactionalCache === 'function') {
-        pruneClientTransactionalCache(10).catch(() => {});
+    if ((_changed.history || _changed.expenses) && typeof pruneClientTransactionalCache === 'function') {
+        const snapCutoffMs = Date.now() - (10 * 24 * 60 * 60 * 1000);
+        const hasExpiredOrder = Array.isArray(window.orderHistory) && window.orderHistory.some(o => !_isRecordWithinRetentionDays(o, snapCutoffMs, 'order'));
+        const hasExpiredExpense = Array.isArray(window.dailyExpenses) && window.dailyExpenses.some(e => !_isRecordWithinRetentionDays(e, snapCutoffMs, 'expense'));
+        if (hasExpiredOrder || hasExpiredExpense) {
+            pruneClientTransactionalCache(10).catch(() => {});
+        }
     }
 
     // Only coalesce & render the active tab(s) for domains that actually arrived in this snapshot.
@@ -5485,6 +5502,69 @@ function writeOfflineSyncQueueMap(map) {
     } catch (e) {}
 }
 
+function _decodeJwtPayloadUnsafe(rawTok) {
+    if (!rawTok || typeof rawTok !== 'string') return null;
+    try {
+        const parts = rawTok.trim().split('.');
+        if (parts.length !== 3) return null;
+        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+        return JSON.parse(atob(padded));
+    } catch (_) {
+        return null;
+    }
+}
+if (typeof window !== 'undefined') window._decodeJwtPayloadUnsafe = _decodeJwtPayloadUnsafe;
+
+function _normalizeClientSyncRole(roleStr) {
+    const r = String(roleStr || '').trim().toLowerCase();
+    if (!r) return '';
+    if (r === 'superadmin' || r === 'super_admin') return 'superadmin';
+    if (r === 'owner' || r === 'admin' || r === 'administrator') return 'owner';
+    if (r === 'manager' || r === 'store manager') return 'manager';
+    if (r === 'cashier' || r === 'billing') return 'cashier';
+    if (r === 'floor server' || r === 'server' || r === 'waiter' || r === 'waiters' || r === 'floor_server') return 'floor server';
+    if (r === 'kitchen chef' || r === 'chef' || r === 'kitchen' || r === 'kds') return 'kitchen chef';
+    return r;
+}
+
+function _clientSyncRoleRank(normRole) {
+    switch (normRole) {
+        case 'superadmin': return 60;
+        case 'owner': return 50;
+        case 'manager': return 40;
+        case 'cashier': return 30;
+        case 'floor server': return 20;
+        case 'kitchen chef': return 10;
+        default: return 0;
+    }
+}
+
+function _resolveEffectiveSyncRole(localRoleStr) {
+    let eff = _normalizeClientSyncRole(localRoleStr);
+    const staffTok = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
+        || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
+        || '';
+    const staffClaims = _decodeJwtPayloadUnsafe(staffTok);
+    if (staffClaims && staffClaims.role) {
+        const signedStaffRole = _normalizeClientSyncRole(staffClaims.role);
+        if (signedStaffRole && (!eff || _clientSyncRoleRank(signedStaffRole) < _clientSyncRoleRank(eff))) {
+            eff = signedStaffRole;
+        }
+    }
+    const shopTok = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token'))
+        || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
+        || '';
+    const shopClaims = _decodeJwtPayloadUnsafe(shopTok);
+    if (shopClaims) {
+        const signedShopRole = _normalizeClientSyncRole(shopClaims.role || 'cashier');
+        if (signedShopRole && (!eff || _clientSyncRoleRank(signedShopRole) < _clientSyncRoleRank(eff))) {
+            eff = signedShopRole;
+        }
+    }
+    return eff;
+}
+
 function stripRestrictedSyncPayloadKeys(payload = {}) {
     if (!payload || typeof payload !== 'object') return {};
     const next = { ...payload };
@@ -5734,15 +5814,18 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
                 isShopAuthedMode &&
                 hasShopAuthToken &&
                 (typeof staffList === 'undefined' || !Array.isArray(staffList) || staffList.length === 0);
-            if (!hasActiveStaff && !isOwnerSetupSession) {
-                // Terminal is awaiting Staff PIN selection (no staff session/token issued yet): defer queue locally instead of firing a 403 burst
+            const isDefaultBootFallback = Boolean(typeof window !== 'undefined' && window._isDefaultBootStaffFallback === true);
+            if ((!hasActiveStaff || isDefaultBootFallback) && !isOwnerSetupSession) {
+                // Terminal is awaiting Staff PIN selection (or sitting on unverified boot default staffList[0]):
+                // defer queue locally instead of firing a 403 burst
                 _persistDeferredQueueSnapshot();
                 return false;
             }
-            const normStaffRole = hasActiveStaff
+            const rawLocalRole = hasActiveStaff
                 ? String(activeStaffObj.role).trim().toLowerCase()
                 : (isOwnerSetupSession ? 'admin' : '');
-            const isAdminStaff = normStaffRole === 'admin' || normStaffRole === 'owner';
+            const normStaffRole = _resolveEffectiveSyncRole(rawLocalRole);
+            const isAdminStaff = normStaffRole === 'admin' || normStaffRole === 'owner' || normStaffRole === 'superadmin';
             const preserveKey = (key) => {
                 if (finalPayload[key] !== undefined) {
                     if (!preservedRestrictedFields) preservedRestrictedFields = { storeCode: targetStoreCode };
@@ -5863,6 +5946,21 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
             reqHeaders['x-auth-token'] = activeToken;
             reqHeaders['x-session-token'] = activeToken;
         }
+
+        const sentHadRestrictedKeys = Boolean(
+            finalPayload.staff !== undefined ||
+            finalPayload.replaceStaff !== undefined ||
+            finalPayload.deletedStaffId !== undefined ||
+            finalPayload.deletedStaffIds !== undefined ||
+            finalPayload.profile !== undefined ||
+            finalPayload.menu !== undefined ||
+            finalPayload.categories !== undefined ||
+            finalPayload.menuVersion !== undefined ||
+            finalPayload.deletedMenuIds !== undefined ||
+            finalPayload.deletedMenuNames !== undefined ||
+            finalPayload.expenses !== undefined ||
+            finalPayload.dailyReport !== undefined
+        );
 
         if (typeof window !== 'undefined') {
             window._inFlightBackendSyncCount = (Number(window._inFlightBackendSyncCount) || 0) + 1;
@@ -6000,7 +6098,13 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
                         }
                     }
                 } else {
-                    // 403 Forbidden (role boundary rejection): strip ONLY restricted admin/manager keys so valid operational settlements (tables, history, stockDeltas, kots) never get wiped!
+                    // 403 Forbidden: inspect backend reason so unrecoverable tenant mismatches or already-stripped
+                    // operational rejections never get trapped in an infinite offline queue retry loop.
+                    let errBody = null;
+                    if (typeof res.json === 'function') {
+                        try { errBody = await res.json(); } catch (_) {}
+                    }
+                    const rejectReason = String(errBody?.reason || '').trim().toUpperCase();
                     const qMapErr = readOfflineSyncQueueMap();
                     const qKey = existingQueueKey || targetStoreCode;
                     const existingBucket = qMapErr[qKey];
@@ -6009,6 +6113,34 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
                             delete qMapErr[k];
                         }
                     });
+                    const latestGenErr = (typeof window !== 'undefined' && window._syncQueueGenByStore)
+                        ? (window._syncQueueGenByStore[targetStoreCode] || 0)
+                        : dispatchGen;
+                    const concurrentRemainder = (latestGenErr !== dispatchGen && existingBucket)
+                        ? _subtractCommittedFromQueue(existingBucket, finalPayload)
+                        : null;
+                    const hasConcurrentRem = Boolean(
+                        concurrentRemainder &&
+                        Object.keys(concurrentRemainder).some(k => k !== 'storeCode' && k !== 'ownerEmail')
+                    );
+                    if (rejectReason === 'TENANT_MISMATCH') {
+                        console.warn(`[BACKEND SYNC] Tenant mismatch (403) for ${targetStoreCode} - dropping unrecoverable queue entry to stop retry loop.`);
+                        writeOfflineSyncQueueMap(qMapErr);
+                        return false;
+                    }
+                    if (!sentHadRestrictedKeys) {
+                        // Even operational-only payload was rejected with 403: preserve any concurrently queued newer work
+                        // and any deferred restricted fields, but do not infinitely loop the rejected payload itself.
+                        if (hasConcurrentRem && preservedRestrictedFields) {
+                            qMapErr[qKey] = { ...concurrentRemainder, ...preservedRestrictedFields, storeCode: targetStoreCode };
+                        } else if (hasConcurrentRem) {
+                            qMapErr[qKey] = { ...concurrentRemainder, storeCode: targetStoreCode };
+                        } else if (preservedRestrictedFields) {
+                            qMapErr[qKey] = preservedRestrictedFields;
+                        }
+                        writeOfflineSyncQueueMap(qMapErr);
+                        return false;
+                    }
                     const safeQueuedPart = stripRestrictedSyncPayloadKeys({
                         ...stripRestrictedSyncPayloadKeys(finalPayload),
                         ...(existingBucket && typeof existingBucket === 'object' ? stripRestrictedSyncPayloadKeys(existingBucket) : {})
@@ -6323,7 +6455,20 @@ async function reconcileExistingShopCloudSync() {
     }
 
     // 2. If the local client has existing staff or tables (e.g. Amber & Oak with 9 staff, 24 tables),
-    // proactively ensure they are synchronized to Cloud Firestore
+    // proactively ensure they are synchronized to Cloud Firestore at most once per browser session,
+    // and only include Admin-restricted fields (staff/profile) when verified Owner/Admin credentials are active.
+    const normReconcileCode = String(storeCode).trim().toUpperCase();
+    try {
+        if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_reconciled_store') === normReconcileCode) {
+            return;
+        }
+    } catch (_) {}
+    const isLockedNow = Boolean(
+        (typeof window !== 'undefined' && (window.isTerminalLocked || window._isDefaultBootStaffFallback === true)) ||
+        (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true')
+    );
+    if (isLockedNow) return;
+
     const sList = (typeof staffList !== 'undefined' && Array.isArray(staffList)) ? staffList : [];
     const tInfo = (typeof tablesInfo !== 'undefined' && tablesInfo && typeof tablesInfo === 'object') ? tablesInfo : {};
     const hasData = sList.length > 0 || Object.keys(tInfo).length > 0;
@@ -6333,22 +6478,39 @@ async function reconcileExistingShopCloudSync() {
     const isTemplateMenu = typeof isDefaultTemplateMenu === 'function' ? isDefaultTemplateMenu(menuItems) : false;
     const safeMenuToSend = (Array.isArray(menuItems) && menuItems.length > 0 && (!isAuth || !isTemplateMenu)) ? menuItems : undefined;
 
+    const activeStaffForReconcile = (typeof window !== 'undefined' && 'currentStaff' in window)
+        ? window.currentStaff
+        : (typeof currentStaff !== 'undefined' ? currentStaff : null);
+    const effReconcileRole = _resolveEffectiveSyncRole(activeStaffForReconcile?.role || '');
+    const canReconcileAdminFields = effReconcileRole === 'owner' || effReconcileRole === 'admin' || effReconcileRole === 'superadmin';
+    const canReconcileMenuFields = canReconcileAdminFields || effReconcileRole === 'manager' || effReconcileRole === 'cashier';
+
     if (hasData && typeof dispatchBackendStoreSync === 'function') {
         const currentMenuVer = Number(localStorage.getItem('billnaw_menu_version') || (typeof shopProfile !== 'undefined' && shopProfile && shopProfile.menuVersion) || 0) || undefined;
         const delMenuIds = (typeof getDeletedMenuItemIds === 'function') ? getDeletedMenuItemIds() : undefined;
         const delMenuNames = (typeof getDeletedMenuItemNames === 'function') ? getDeletedMenuItemNames() : undefined;
-        console.log(`[EXISTING SHOP SYNC] Reconciling shop data for ${storeCode}: ${sList.length} staff, ${Object.keys(tInfo).length} tables`);
-        await dispatchBackendStoreSync({
+        const reconcilePayload = {
             storeCode,
-            profile: (typeof shopProfile !== 'undefined' && shopProfile) ? shopProfile : undefined,
-            staff: sList.length > 0 ? sList : undefined,
-            tables: Object.keys(tInfo).length > 0 ? tInfo : undefined,
-            menu: safeMenuToSend,
-            menuVersion: safeMenuToSend ? currentMenuVer : undefined,
-            deletedMenuIds: safeMenuToSend && Array.isArray(delMenuIds) && delMenuIds.length > 0 ? delMenuIds : undefined,
-            deletedMenuNames: safeMenuToSend && Array.isArray(delMenuNames) && delMenuNames.length > 0 ? delMenuNames : undefined,
-            categories: (typeof menuCategories !== 'undefined' && Array.isArray(menuCategories) && menuCategories.length > 0) ? menuCategories : undefined
-        }, true);
+            tables: Object.keys(tInfo).length > 0 ? tInfo : undefined
+        };
+        if (canReconcileAdminFields) {
+            reconcilePayload.profile = (typeof shopProfile !== 'undefined' && shopProfile) ? shopProfile : undefined;
+            reconcilePayload.staff = sList.length > 0 ? sList : undefined;
+        }
+        if (canReconcileMenuFields && safeMenuToSend) {
+            reconcilePayload.menu = safeMenuToSend;
+            reconcilePayload.menuVersion = currentMenuVer;
+            reconcilePayload.deletedMenuIds = Array.isArray(delMenuIds) && delMenuIds.length > 0 ? delMenuIds : undefined;
+            reconcilePayload.deletedMenuNames = Array.isArray(delMenuNames) && delMenuNames.length > 0 ? delMenuNames : undefined;
+            reconcilePayload.categories = (typeof menuCategories !== 'undefined' && Array.isArray(menuCategories) && menuCategories.length > 0) ? menuCategories : undefined;
+        }
+        console.log(`[EXISTING SHOP SYNC] Reconciling shop data for ${storeCode}: ${canReconcileAdminFields ? sList.length : 0} staff, ${Object.keys(tInfo).length} tables`);
+        const didReconcile = await dispatchBackendStoreSync(reconcilePayload, true);
+        if (didReconcile) {
+            try {
+                if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('billnaw_reconciled_store', normReconcileCode);
+            } catch (_) {}
+        }
     }
 }
 window.reconcileExistingShopCloudSync = reconcileExistingShopCloudSync;
@@ -7194,7 +7356,12 @@ async function persistHistoryFirebase(newOrder = null, options = {}) {
         recordHighestBillNumber(newOrder);
     }
     if (typeof pruneClientTransactionalCache === 'function') {
-        pruneClientTransactionalCache(10).catch(() => {});
+        const histCutoffMs = Date.now() - (10 * 24 * 60 * 60 * 1000);
+        const hasExpiredOrder = Array.isArray(window.orderHistory) && window.orderHistory.some(o => !_isRecordWithinRetentionDays(o, histCutoffMs, 'order'));
+        const hasExpiredExpense = Array.isArray(window.dailyExpenses) && window.dailyExpenses.some(e => !_isRecordWithinRetentionDays(e, histCutoffMs, 'expense'));
+        if (hasExpiredOrder || hasExpiredExpense) {
+            pruneClientTransactionalCache(10).catch(() => {});
+        }
     }
 
     // Send single delta order when settling/updating one bill; cap fallback array to 50 for full sync
@@ -9984,6 +10151,7 @@ function initStaffSystem() {
     migrateLegacyStaffPinStorage();
 
     // Restore active staff from localStorage if present
+    let restoredFromSavedStaff = false;
     try {
         const savedStaffRaw = localStorage.getItem('billnaw_active_staff');
         if (savedStaffRaw) {
@@ -9996,17 +10164,24 @@ function initStaffSystem() {
             if (found && !inactiveStatuses.has(String(found.status || '').trim().toLowerCase())) {
                 currentStaff = found;
                 selectedLoginStaffId = found.id;
+                restoredFromSavedStaff = true;
             }
         }
     } catch(e) {}
 
     const isTerminalLockedStored = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true');
-    if (!currentStaff) {
+    const isDemoBootMode = (typeof window !== 'undefined' && window.IS_DEMO_MODE === true) ||
+        (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'demo');
+    if (typeof window !== 'undefined') window._isDefaultBootStaffFallback = false;
+    if (!restoredFromSavedStaff) {
         if (isTerminalLockedStored) {
             currentStaff = null;
         } else {
             currentStaff = staffList[0];
             selectedLoginStaffId = staffList[0].id;
+            if (!isDemoBootMode && typeof window !== 'undefined') {
+                window._isDefaultBootStaffFallback = true;
+            }
         }
     }
     window.currentStaff = currentStaff;
@@ -10032,21 +10207,22 @@ function initStaffSystem() {
         const is24hShiftValid = Boolean(lastPinVerification && (Date.now() - Number(lastPinVerification)) < (24 * 60 * 60 * 1000));
 
         const isRealAuthMode = localStorage.getItem('billnaw_auth_mode') === 'authenticated';
+        const needsStaffPinVerification = isLocked || !is24hShiftValid || (isRealAuthMode && !restoredFromSavedStaff);
         if (!skipLockOverlay && !isExpired && isAuthorized && currentStaff) {
-            if (isLocked || !is24hShiftValid) {
-                // Multi-device or single-device: require profile & PIN selection if locked or 24h shift expired
+            if (needsStaffPinVerification) {
+                // Multi-device or single-device: require profile & PIN selection if locked, 24h shift expired, or unverified boot fallback
                 if (typeof showStaffProfileSelector === 'function' && isRealAuthMode) {
                     showStaffProfileSelector((shopProfile && shopProfile.name) || '');
                 } else if (typeof lockTerminal === 'function' && typeof document !== 'undefined' && document.getElementById('loginOverlay')) {
                     lockTerminal(false);
                 }
             } else {
-                // Within 24-hour shift window: remain smoothly unlocked without asking for PIN on reload
+                // Within 24-hour shift window with verified restored staff: remain smoothly unlocked without asking for PIN on reload
                 if (typeof unlockTerminal === 'function') {
                     unlockTerminal(currentStaff, false, { preserveStaffToken: true });
                 }
             }
-        } else if (!skipLockOverlay && !isExpired && isRealAuthMode && (isLocked || !is24hShiftValid || !currentStaff)) {
+        } else if (!skipLockOverlay && !isExpired && isRealAuthMode && (needsStaffPinVerification || !currentStaff)) {
             if (typeof showStaffProfileSelector === 'function') {
                 showStaffProfileSelector((shopProfile && shopProfile.name) || '');
             } else if (typeof lockTerminal === 'function') {

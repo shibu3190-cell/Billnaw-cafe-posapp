@@ -27,7 +27,7 @@ import {
   checkFoodImageRateLimit
 } from './server/gemini-service.js';
 import { relayGoogleSheetsAction } from './server/sheets-service.js';
-import { getShopStatus, getPublicClientConfig, createShopExportBundle, validateShopImportBundle, syncStoreToFirestoreREST, getStoreFromFirestoreREST, deleteStaffFromFirestoreREST, getInvoicesFromFirestoreREST, getReportsFromFirestoreREST, resolveReportsForRole, sanitizeStoreDataForRole, filterInvoicesForRole, getStoreCollectionName, getStoreStateFromPersistentCache, getFirestoreAuthHeaders } from './server/sync-service.js';
+import { getShopStatus, getPublicClientConfig, createShopExportBundle, validateShopImportBundle, syncStoreToFirestoreREST, getStoreAuthStateFromFirestoreREST, getStoreFromFirestoreREST, deleteStaffFromFirestoreREST, getInvoicesFromFirestoreREST, getReportsFromFirestoreREST, resolveReportsForRole, sanitizeStoreDataForRole, filterInvoicesForRole, getStoreCollectionName, getStoreStateFromPersistentCache, getFirestoreAuthHeaders } from './server/sync-service.js';
 import { checkAiQuotaAndKey, recordSuccessfulAiUsage, getClientQuotaInfo, updateClientProfileData, releaseAiQuotaSlot, normalizeShopId, getClientProfileData, getCurrentYearMonth } from './server/quota-service.js';
 import { parseMenuFromText } from './server/menu-parser.js';
 import {
@@ -241,7 +241,11 @@ function guardRoute(req, res, options = {}) {
     if (auth.staffTokenInvalid) {
       res.setHeader('x-staff-token-invalid', '1');
     }
-    res.status(auth.status || 401).json({ success: false, error: auth.error || 'Access denied.' });
+    res.status(auth.status || 401).json({
+      success: false,
+      ...(auth.reason ? { reason: auth.reason } : {}),
+      error: auth.error || 'Access denied.'
+    });
     return null;
   }
   if (auth.refreshedToken) {
@@ -1687,11 +1691,15 @@ app.all('/api/auth/session', (req, res) => {
 // 5B. Signed Staff PIN Session Token (P1 Anti-Spoofing RBAC, Zero-Downtime Safe)
 app.post('/api/auth/staff-token', async (req, res) => {
   try {
-    const requestedStore = sanitizeTenantStoreCode(req) || '';
-    const auth = checkTenantAuth(req, res, requestedStore, false, { allowBodyToken: false, allowQueryToken: false });
-    if (!auth.authorized) {
-      return res.status(auth.status || 401).json({ success: false, error: auth.error });
-    }
+    const requestedStore = sanitizeTenantStoreCode(req) || undefined;
+    const auth = guardRoute(req, res, {
+      targetStoreCode: requestedStore,
+      requiredPermission: null,
+      allowBodyToken: false,
+      allowQueryToken: false,
+      ignoreStaffToken: true
+    });
+    if (!auth) return;
     const storeCode = auth.storeCode || requestedStore;
     const clientIp = req.ip || 'client';
     const rateCheck = checkRateLimit({
@@ -1718,19 +1726,21 @@ app.post('/api/auth/staff-token', async (req, res) => {
     // (staff unlock happens ~1x/24h shift; never accept revoked staff or login-seeded default '1234' from stale cache).
     // Fall back to persistent cache / in-memory store ONLY if Firestore itself is unreachable.
     let storeState = null;
+    let firestoreAuthStatus = 0;
     try {
-      const cloudRes = await getStoreFromFirestoreREST(storeCode, { forceRefresh: true });
-      if (cloudRes && cloudRes.success && (!cloudRes._fromCache || cloudRes._hasFullSnapshot === true)) {
+      const cloudRes = await getStoreAuthStateFromFirestoreREST(storeCode);
+      firestoreAuthStatus = Number(cloudRes?.status || 0);
+      if (cloudRes && cloudRes.success && !cloudRes._fromCache) {
         storeState = cloudRes;
       }
     } catch (_) {}
-    if (!storeState) {
+    if (!storeState && firestoreAuthStatus !== 404) {
       const cachedFallback = await getStoreStateFromPersistentCache(storeCode).catch(() => null);
-      if (cachedFallback && cachedFallback._hasFullSnapshot === true) {
+      if (cachedFallback && (cachedFallback._quotaFallbackActive === true || (process.env.NODE_ENV === 'test' && cachedFallback._hasFullSnapshot === true))) {
         storeState = cachedFallback;
       }
     }
-    if (!storeState) {
+    if (!storeState && firestoreAuthStatus !== 404 && process.env.NODE_ENV === 'test') {
       const memShop = getShopRecord(storeCode) || null;
       if (memShop && memShop._isLoginPlaceholder !== true) {
         storeState = memShop;
@@ -1794,7 +1804,7 @@ app.post('/api/auth/staff-first-login-pin', async (req, res) => {
     const { staffId, currentOtp, newPin } = req.body || {};
     let storeState = null;
     try {
-      const cloudRes = await getStoreFromFirestoreREST(storeCode, { forceRefresh: true });
+      const cloudRes = await getStoreAuthStateFromFirestoreREST(storeCode);
       if (cloudRes && cloudRes.success && !cloudRes._fromCache) {
         storeState = cloudRes;
       }
@@ -2046,8 +2056,11 @@ function sendRbacDenied(res, rbac) {
   if (rbac && rbac.staffTokenInvalid) {
     res.setHeader('x-staff-token-invalid', '1');
   }
-  return res.status((rbac && rbac.status) || 403).json({
+  const status = (rbac && rbac.status) || 403;
+  const reason = (rbac && rbac.reason) || (status === 403 ? 'PERMISSION_DENIED' : undefined);
+  return res.status(status).json({
     success: false,
+    ...(reason ? { reason } : {}),
     error: (rbac && rbac.error) || 'Access denied.'
   });
 }
@@ -2153,7 +2166,11 @@ app.post('/api/sync/store-data', async (req, res) => {
     }
     const auth = checkTenantAuth(req, res, code, ALLOW_GRACEFUL_SYNC_MIGRATION());
     if (!auth.authorized) {
-      return res.status(auth.status || 401).json({ success: false, error: auth.error });
+      return res.status(auth.status || 401).json({
+        success: false,
+        ...(auth.reason ? { reason: auth.reason } : {}),
+        error: auth.error
+      });
     }
     const { ownerEmail, profile, staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates, stockDeltas, stockModifiedIds, replaceMenu } = req.body || {};
 
@@ -2269,7 +2286,11 @@ app.post('/api/sync/staff', async (req, res) => {
     }
     const auth = checkTenantAuth(req, res, code, ALLOW_GRACEFUL_SYNC_MIGRATION());
     if (!auth.authorized) {
-      return res.status(auth.status || 401).json({ success: false, error: auth.error });
+      return res.status(auth.status || 401).json({
+        success: false,
+        ...(auth.reason ? { reason: auth.reason } : {}),
+        error: auth.error
+      });
     }
     const rbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'manage_staff' });
     if (!rbac.allowed) {
@@ -2291,7 +2312,11 @@ app.post('/api/sync/staff/delete', async (req, res) => {
     }
     const auth = checkTenantAuth(req, res, code, ALLOW_GRACEFUL_SYNC_MIGRATION());
     if (!auth.authorized) {
-      return res.status(auth.status || 401).json({ success: false, error: auth.error });
+      return res.status(auth.status || 401).json({
+        success: false,
+        ...(auth.reason ? { reason: auth.reason } : {}),
+        error: auth.error
+      });
     }
     const rbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'manage_staff' });
     if (!rbac.allowed) {

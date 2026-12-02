@@ -323,11 +323,19 @@ async function runTests() {
 
   const serverStaffTokIdx = serverSrc.indexOf("'/api/auth/staff-token'");
   const serverStaffTokBlock = serverSrc.slice(serverStaffTokIdx, serverStaffTokIdx + 2400);
-  assert.ok(serverStaffTokBlock.includes('getStoreFromFirestoreREST(storeCode, { forceRefresh: true })'), 'CRITICAL-1: server.js /api/auth/staff-token must verify PIN against authoritative Firestore');
+  assert.ok(
+    serverStaffTokBlock.includes('getStoreAuthStateFromFirestoreREST(storeCode)') ||
+    serverStaffTokBlock.includes('getStoreFromFirestoreREST(storeCode, { forceRefresh: true })'),
+    'CRITICAL-1: server.js /api/auth/staff-token must verify PIN against authoritative Firestore'
+  );
 
   const netStaffTokIdx = netlifySrc.indexOf("'/auth/staff-token'");
   const netStaffTokBlock = netlifySrc.slice(netStaffTokIdx, netStaffTokIdx + 2400);
-  assert.ok(netStaffTokBlock.includes('getStoreFromFirestoreREST(storeCode, { forceRefresh: true })'), 'CRITICAL-1: netlify/functions/api.js /auth/staff-token must verify PIN against authoritative Firestore');
+  assert.ok(
+    netStaffTokBlock.includes('getStoreAuthStateFromFirestoreREST(storeCode)') ||
+    netStaffTokBlock.includes('getStoreFromFirestoreREST(storeCode, { forceRefresh: true })'),
+    'CRITICAL-1: netlify/functions/api.js /auth/staff-token must verify PIN against authoritative Firestore'
+  );
   console.log('  ✅ PASS: Express & Netlify ?since= and authoritative staff-token parity verified.');
 
   // -------------------------------------------------------------------------

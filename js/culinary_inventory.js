@@ -57,27 +57,70 @@
     const DEFAULT_LOCAL_RECIPES = [];
     const DEFAULT_LOCAL_SUB_RECIPES = [];
 
-    function canManageInventoryRemote() {
+    function _decodeJwtRoleSafe(rawTok) {
+        if (!rawTok || typeof rawTok !== 'string') return '';
         try {
-            if (typeof window !== 'undefined' && window.IS_DEMO_MODE === true) return false;
+            const parts = rawTok.trim().split('.');
+            if (parts.length !== 3) return '';
+            const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+            const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+            const payload = JSON.parse(atob(padded));
+            return payload && payload.role ? String(payload.role).trim().toLowerCase() : '';
+        } catch (_) {
+            return '';
+        }
+    }
+
+    function _hasAllowedInventoryRole(allowedRoles) {
+        try {
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+            if (typeof window !== 'undefined' && (window.IS_DEMO_MODE === true || window.isTerminalLocked === true || window._isDefaultBootStaffFallback === true)) return false;
+            if (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true') return false;
             const authMode = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_auth_mode') : '') || '';
             if (authMode === 'demo') return false;
             const tok = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_auth_token') : null) ||
                         (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_auth_token') : null);
             if (!tok) return false;
-            const activeStaffRaw = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_active_staff') : null) ||
-                                   (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_active_staff') : null);
-            if (activeStaffRaw) {
-                const st = JSON.parse(activeStaffRaw);
-                const roleLower = String(st?.role || '').trim().toLowerCase();
-                if (roleLower && !['owner', 'admin', 'manager', 'superadmin'].includes(roleLower)) {
-                    return false;
+
+            const staffTok = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_staff_token') : null) ||
+                             (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_staff_token') : null);
+            const signedStaffRole = _decodeJwtRoleSafe(staffTok);
+            if (signedStaffRole && !allowedRoles.includes(signedStaffRole)) {
+                return false;
+            }
+
+            const shopTokRole = _decodeJwtRoleSafe(tok);
+            if (shopTokRole && !allowedRoles.includes(shopTokRole)) {
+                return false;
+            }
+
+            let activeRole = '';
+            const activeStaffObj = (typeof window !== 'undefined' && window.currentStaff) || (typeof currentStaff !== 'undefined' ? currentStaff : null);
+            if (activeStaffObj && activeStaffObj.role) {
+                activeRole = String(activeStaffObj.role).trim().toLowerCase();
+            } else {
+                const activeStaffRaw = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_active_staff') : null) ||
+                                       (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_active_staff') : null);
+                if (activeStaffRaw) {
+                    const st = JSON.parse(activeStaffRaw);
+                    activeRole = String(st?.role || '').trim().toLowerCase();
                 }
+            }
+            if (activeRole && !allowedRoles.includes(activeRole)) {
+                return false;
             }
             return true;
         } catch (_) {
             return false;
         }
+    }
+
+    function canManageInventoryRemote() {
+        return _hasAllowedInventoryRole(['owner', 'admin', 'manager', 'superadmin']);
+    }
+
+    function canDeductPosInventoryRemote() {
+        return _hasAllowedInventoryRole(['owner', 'admin', 'manager', 'cashier', 'superadmin']);
     }
 
     function hydrateLocalInventoryFallback() {
@@ -3128,13 +3171,17 @@
                 renderRtrTrackerTab(contentArea);
             }
 
-            // Sync with backend engine
-            await fetch('/api/inventory/pos-deduct', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ order })
-            });
-            loadAllInventoryData();
+            // Sync with backend engine only when terminal is unlocked & authorized (prevents 401/403 bursts)
+            if (canDeductPosInventoryRemote()) {
+                await fetch('/api/inventory/pos-deduct', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ order })
+                });
+            }
+            if (canManageInventoryRemote()) {
+                loadAllInventoryData();
+            }
         } catch (e) {
             console.warn('[Culinary Inventory] POS live deduction notice:', e);
         }

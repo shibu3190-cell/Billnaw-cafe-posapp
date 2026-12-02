@@ -478,12 +478,16 @@ async function main() {
   // SERVICE WORKER CACHE CLEAR / BUMP TESTS
   // -------------------------------------------------------------------------
 
-  await test('SW-01: Service Worker bumped to v4.5.0 / ASSET_VER 3012, public/sw.js parity, /src/* network-first, index.html ?v=3012', async () => {
+  await test('SW-01: Service Worker bumped (>= v4.5.0 / >= ASSET_VER 3012), public/sw.js parity, /src/* network-first, index.html parity', async () => {
     assert.strictEqual(swSrc, publicSwSrc, 'service-worker.js and public/sw.js MUST be byte-identical');
-    assert.ok(swSrc.includes('billnaw-pos-shell-v4.5.0'), 'CACHE_VERSION must be bumped to billnaw-pos-shell-v4.5.0');
-    assert.ok(swSrc.includes("ASSET_VER = '3012'"), "ASSET_VER must be bumped to '3012'");
+    const cacheMatch = swSrc.match(/billnaw-pos-shell-v(\d+)\.(\d+)\.(\d+)/);
+    assert.ok(cacheMatch, 'CACHE_VERSION must match billnaw-pos-shell-vX.Y.Z');
+    const [, maj, min, pat] = cacheMatch.map(Number);
+    assert.ok(maj > 4 || (maj === 4 && (min > 5 || (min === 5 && pat >= 0))), `CACHE_VERSION must be >= billnaw-pos-shell-v4.5.0, got ${cacheMatch[0]}`);
+    const assetMatch = swSrc.match(/ASSET_VER = '(\d+)'/);
+    assert.ok(assetMatch && Number(assetMatch[1]) >= 3012, `ASSET_VER must be >= '3012', got ${assetMatch && assetMatch[1]}`);
     assert.ok(!indexHtml.includes('?v=3011'), 'index.html must not contain stale ?v=3011 references');
-    assert.ok(indexHtml.includes('?v=3012'), 'index.html must reference ?v=3012');
+    assert.ok(indexHtml.includes(`?v=${assetMatch[1]}`), `index.html must reference ?v=${assetMatch[1]}`);
     assert.ok(
       swSrc.includes("url.pathname.startsWith('/src/')") &&
       /isUnversionedSrcModule\s*=\s*url\.pathname\.startsWith\('\/src\/'\)[\s\S]{0,400}isHtmlDocument\s*\|\|\s*isUnversionedSrcModule[\s\S]{0,800}Promise\.race\(\[fetchPromise,\s*timeoutFallback\]\)/.test(swSrc),

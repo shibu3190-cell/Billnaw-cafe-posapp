@@ -370,7 +370,16 @@ export function issueStaffSessionTokenForStore({
   const tokenRank = ROLE_HIERARCHY_RANK[tokenRole] || 0;
 
   const rawStaffList = Array.isArray(storeState.staff) ? storeState.staff : [];
-  const activeStaffList = rawStaffList.filter(isStaffRecordActive);
+  const deletedStaffIdSet = new Set(
+    (Array.isArray(storeState.deletedStaffIds) ? storeState.deletedStaffIds : [])
+      .map(id => String(id ?? '').trim())
+      .filter(Boolean)
+  );
+  const activeStaffList = rawStaffList.filter(s => {
+    if (!isStaffRecordActive(s)) return false;
+    const sid = String(s?.id ?? s?.staffId ?? '').trim();
+    return !sid || !deletedStaffIdSet.has(sid);
+  });
   const profile = (storeState.profile && typeof storeState.profile === 'object') ? storeState.profile : {};
 
   // Compute store-wide custom Admin PIN presence so one unconfigured Admin record never re-enables '1234'
@@ -543,6 +552,14 @@ export function completeStaffFirstLoginPinForStore({
   }
 
   const rawStaffList = Array.isArray(storeState.staff) ? storeState.staff : [];
+  const deletedStaffIdSet = new Set(
+    (Array.isArray(storeState.deletedStaffIds) ? storeState.deletedStaffIds : [])
+      .map(id => String(id ?? '').trim())
+      .filter(Boolean)
+  );
+  if (deletedStaffIdSet.has(safeStaffId)) {
+    return { ok: false, status: 403, error: 'Staff account has been removed.' };
+  }
   const profile = (storeState.profile && typeof storeState.profile === 'object') ? storeState.profile : {};
   const targetIdx = rawStaffList.findIndex(s => s && String(s.id ?? s.staffId ?? '') === safeStaffId);
   if (targetIdx === -1) {
@@ -719,6 +736,7 @@ export function verifyEndpointAccess({ authResult, eventOrReq, requiredPermissio
     return {
       allowed: false,
       status: 403,
+      reason: 'PERMISSION_DENIED',
       error: `Access denied: Role [${tokenRole}] is not authorized to perform [${requiredPermission}].`
     };
   }
@@ -756,6 +774,7 @@ export function verifyEndpointAccess({ authResult, eventOrReq, requiredPermissio
       return {
         allowed: false,
         status: 403,
+        reason: 'PERMISSION_DENIED',
         error: `Access denied: Signed staff role [${signedRole}] cannot exceed shop token role [${tokenRole}].`
       };
     }
@@ -766,6 +785,7 @@ export function verifyEndpointAccess({ authResult, eventOrReq, requiredPermissio
       return {
         allowed: false,
         status: 403,
+        reason: 'PERMISSION_DENIED',
         error: `Access denied: Staff role [${signedRole}] is not authorized to perform [${requiredPermission}].`
       };
     }
@@ -798,6 +818,7 @@ export function verifyEndpointAccess({ authResult, eventOrReq, requiredPermissio
       return {
         allowed: false,
         status: 403,
+        reason: 'PERMISSION_DENIED',
         error: `Access denied: Requested staff role [${normStaffRole}] cannot exceed token role [${tokenRole}].`
       };
     }
@@ -806,6 +827,7 @@ export function verifyEndpointAccess({ authResult, eventOrReq, requiredPermissio
       return {
         allowed: false,
         status: 403,
+        reason: 'PERMISSION_DENIED',
         error: `Access denied: Role [${normStaffRole}] is not authorized to perform [${requiredPermission}].`
       };
     }
@@ -1305,6 +1327,7 @@ export function verifyTenantAuthorization({ token, targetStoreCode, allowGracefu
       return {
         authorized: false,
         status: 403,
+        reason: 'TENANT_MISMATCH',
         error: `Cross-tenant access forbidden: token for store [${tokenStore || 'NONE'}] cannot access store [${normTargetStore}].`
       };
     }
@@ -1330,6 +1353,7 @@ export function verifyTenantAuthorization({ token, targetStoreCode, allowGracefu
       return {
         authorized: false,
         status: 403,
+        reason: 'TENANT_MISMATCH',
         error: `Cross-tenant access forbidden: session for store [${sessionStoreCode || 'NONE'}] cannot access store [${normTargetStore}].`
       };
     }
@@ -3291,6 +3315,7 @@ export function enforceTenantRbac(reqOrEvent, {
     return {
       authorized: false,
       status: 403,
+      reason: 'TENANT_MISMATCH',
       error: 'Authenticated credential lacks a valid tenant storeCode.',
       staffTokenInvalid: false
     };
@@ -3307,6 +3332,7 @@ export function enforceTenantRbac(reqOrEvent, {
     return {
       authorized: false,
       status: storeRes.status,
+      ...(storeRes.status === 403 ? { reason: 'TENANT_MISMATCH' } : {}),
       error: storeRes.error,
       staffTokenInvalid: false
     };
@@ -3339,6 +3365,7 @@ export function enforceTenantRbac(reqOrEvent, {
       return {
         authorized: false,
         status: 403,
+        reason: 'PERMISSION_DENIED',
         error: `Access denied: Signed staff role [${signedRole}] cannot exceed shop token role [${primaryRole}].`,
         staffTokenInvalid: false
       };
@@ -3373,6 +3400,7 @@ export function enforceTenantRbac(reqOrEvent, {
       return {
         authorized: false,
         status: 403,
+        reason: 'PERMISSION_DENIED',
         error: `Role '${effectiveRole}' lacks required permission (${permList.join(' or ')}).`,
         staffTokenInvalid: false
       };

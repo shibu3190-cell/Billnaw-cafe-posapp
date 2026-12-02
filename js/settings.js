@@ -609,12 +609,65 @@ function setCustomGeminiKey(key) {
 window.getCustomGeminiKey = getCustomGeminiKey;
 window.setCustomGeminiKey = setCustomGeminiKey;
 
-async function refreshAiQuotaDisplay() {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-    if (typeof window !== 'undefined' && (window.isTerminalLocked || localStorage.getItem('billnaw_terminal_locked') === 'true')) return;
+function _decodeSettingsJwtSafe(rawTok) {
+    if (!rawTok || typeof rawTok !== 'string') return null;
+    try {
+        const parts = rawTok.trim().split('.');
+        if (parts.length !== 3) return null;
+        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+        return JSON.parse(atob(padded));
+    } catch (_) {
+        return null;
+    }
+}
+
+function _canFetchAiQuotaRemote() {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+    if (typeof window !== 'undefined' && (window.IS_DEMO_MODE === true || window.isTerminalLocked === true || window._isDefaultBootStaffFallback === true)) return false;
+    if (typeof localStorage !== 'undefined') {
+        if (localStorage.getItem('billnaw_auth_mode') === 'demo') return false;
+        if (localStorage.getItem('billnaw_terminal_locked') === 'true') return false;
+    }
     const authToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token')) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token')) || '';
-    const staffToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token')) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token')) || '';
-    if (!staffToken && !authToken) return;
+    if (!authToken) return false;
+    const allowedQuotaRoles = ['owner', 'admin', 'manager', 'cashier', 'superadmin'];
+    const shopClaims = _decodeSettingsJwtSafe(authToken);
+    if (shopClaims && shopClaims.role && !allowedQuotaRoles.includes(String(shopClaims.role).trim().toLowerCase())) {
+        return false;
+    }
+    const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
+    const isPinElevated = pinAuthUntil > Date.now();
+    const elevatedToken = (isPinElevated && typeof sessionStorage !== 'undefined') ? (sessionStorage.getItem('billnaw_elevated_staff_token') || '') : '';
+    const staffToken = elevatedToken || (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token')) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token')) || '';
+    const staffClaims = _decodeSettingsJwtSafe(staffToken);
+    if (staffClaims && staffClaims.role) {
+        const sr = String(staffClaims.role).trim().toLowerCase();
+        if (!allowedQuotaRoles.includes(sr) && !(staffClaims.elevatedMenu === true || isPinElevated)) {
+            return false;
+        }
+    }
+    const activeStaffObj = (typeof currentStaff !== 'undefined' && currentStaff) ? currentStaff : (typeof window !== 'undefined' ? window.currentStaff : null);
+    let activeRole = activeStaffObj && activeStaffObj.role ? String(activeStaffObj.role).trim().toLowerCase() : '';
+    if (!activeRole && typeof localStorage !== 'undefined') {
+        try {
+            const rawSt = localStorage.getItem('billnaw_active_staff') || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_active_staff') : '');
+            if (rawSt) activeRole = String(JSON.parse(rawSt)?.role || '').trim().toLowerCase();
+        } catch (_) {}
+    }
+    if (activeRole && !allowedQuotaRoles.includes(activeRole) && !isPinElevated) {
+        return false;
+    }
+    return true;
+}
+
+async function refreshAiQuotaDisplay() {
+    if (!_canFetchAiQuotaRemote()) return;
+    const authToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token')) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token')) || '';
+    const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
+    const elevatedToken = (pinAuthUntil > Date.now() && typeof sessionStorage !== 'undefined') ? (sessionStorage.getItem('billnaw_elevated_staff_token') || '') : '';
+    const staffToken = elevatedToken || (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token')) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token')) || '';
+    if (!authToken) return;
     try {
         const customKey = getCustomGeminiKey();
         const activeShopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (typeof shopProfile !== 'undefined' && shopProfile.storeCode) || (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_store_code') : null) || '';
@@ -762,10 +815,12 @@ async function openClientQuotaModal() {
     modal.style.display = 'flex';
 
     try {
-        if (typeof window !== 'undefined' && (window.isTerminalLocked || localStorage.getItem('billnaw_terminal_locked') === 'true')) return;
+        if (!_canFetchAiQuotaRemote()) return;
         const authToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token')) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token')) || '';
-        const staffToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token')) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token')) || '';
-        if (!staffToken && !authToken) return;
+        const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
+        const elevatedToken = (pinAuthUntil > Date.now() && typeof sessionStorage !== 'undefined') ? (sessionStorage.getItem('billnaw_elevated_staff_token') || '') : '';
+        const staffToken = elevatedToken || (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token')) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token')) || '';
+        if (!authToken) return;
         const headers = {};
         if (localKey) headers['x-gemini-api-key'] = localKey;
         if (activeShopId) headers['x-shop-id'] = activeShopId;

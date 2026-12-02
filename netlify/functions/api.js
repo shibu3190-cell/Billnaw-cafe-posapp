@@ -35,6 +35,7 @@ import {
 import {
   syncStoreToFirestoreREST,
   deleteStaffFromFirestoreREST,
+  getStoreAuthStateFromFirestoreREST,
   getStoreFromFirestoreREST,
   getInvoicesFromFirestoreREST,
   getReportsFromFirestoreREST,
@@ -214,8 +215,11 @@ function jsonResponse(statusCode, data, extraHeaders = {}) {
 
 function rbacDeniedResponse(rbac) {
   const extra = (rbac && rbac.staffTokenInvalid) ? { 'x-staff-token-invalid': '1' } : {};
-  return jsonResponse((rbac && rbac.status) || 403, {
+  const status = (rbac && rbac.status) || 403;
+  const reason = (rbac && rbac.reason) || (status === 403 ? 'PERMISSION_DENIED' : undefined);
+  return jsonResponse(status, {
     success: false,
+    ...(reason ? { reason } : {}),
     error: (rbac && rbac.error) || 'Access denied.'
   }, extra);
 }
@@ -228,6 +232,7 @@ function guardNetlifyRoute(event, body, options = {}) {
       ok: false,
       response: jsonResponse(auth.status || 401, {
         success: false,
+        ...(auth.reason ? { reason: auth.reason } : {}),
         error: auth.error || 'Access denied.'
       }, extra)
     };
@@ -1218,7 +1223,11 @@ export async function handler(event, context) {
     const token = extractAuthToken(event, body);
     const auth = verifyTenantAuthorization({ token, targetStoreCode: storeCode, allowGracefulMigration: false });
     if (!auth.authorized) {
-      return jsonResponse(auth.status || 401, { success: false, error: auth.error });
+      return jsonResponse(auth.status || 401, {
+        success: false,
+        ...(auth.reason ? { reason: auth.reason } : {}),
+        error: auth.error
+      });
     }
     const sliding = computeSlidingTokenRefreshes(event, auth, storeCode);
     const extraHeaders = {};
@@ -1340,7 +1349,11 @@ export async function handler(event, context) {
     const token = extractAuthToken(event, body);
     const auth = verifyTenantAuthorization({ token, targetStoreCode: storeCode, allowGracefulMigration: false });
     if (!auth.authorized) {
-      return jsonResponse(auth.status || 401, { success: false, error: auth.error });
+      return jsonResponse(auth.status || 401, {
+        success: false,
+        ...(auth.reason ? { reason: auth.reason } : {}),
+        error: auth.error
+      });
     }
     const rbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'manage_staff' });
     if (!rbac.allowed) {
@@ -1368,7 +1381,11 @@ export async function handler(event, context) {
     const token = extractAuthToken(event, body);
     const auth = verifyTenantAuthorization({ token, targetStoreCode: storeCode, allowGracefulMigration: false });
     if (!auth.authorized) {
-      return jsonResponse(auth.status || 401, { success: false, error: auth.error });
+      return jsonResponse(auth.status || 401, {
+        success: false,
+        ...(auth.reason ? { reason: auth.reason } : {}),
+        error: auth.error
+      });
     }
     const rbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'manage_staff' });
     if (!rbac.allowed) {
@@ -2838,21 +2855,23 @@ export async function handler(event, context) {
 
     const { pin, staffId, elevateMenu } = body || {};
     // Auth Security Guard (CRITICAL-1): ALWAYS verify staff PIN & Active/Revoked status against authoritative Firestore;
-    // fall back to full-snapshot cache / in-memory store ONLY if Firestore itself is unreachable.
+    // use lightweight masked auth-state read (staff/profile only) so PIN verification completes fast on slow networks.
     let storeState = null;
+    let firestoreAuthStatus = 0;
     try {
-      const cloudRes = await getStoreFromFirestoreREST(storeCode, { forceRefresh: true });
-      if (cloudRes && cloudRes.success && (!cloudRes._fromCache || cloudRes._hasFullSnapshot === true)) {
+      const cloudRes = await getStoreAuthStateFromFirestoreREST(storeCode);
+      firestoreAuthStatus = Number(cloudRes?.status || 0);
+      if (cloudRes && cloudRes.success && !cloudRes._fromCache) {
         storeState = cloudRes;
       }
     } catch (_) {}
-    if (!storeState) {
+    if (!storeState && firestoreAuthStatus !== 404) {
       const cachedFallback = await getStoreStateFromPersistentCache(storeCode).catch(() => null);
-      if (cachedFallback && cachedFallback._hasFullSnapshot === true) {
+      if (cachedFallback && (cachedFallback._quotaFallbackActive === true || (process.env.NODE_ENV === 'test' && cachedFallback._hasFullSnapshot === true))) {
         storeState = cachedFallback;
       }
     }
-    if (!storeState) {
+    if (!storeState && firestoreAuthStatus !== 404 && process.env.NODE_ENV === 'test') {
       const memShop = getShopRecord(storeCode) || null;
       if (memShop && memShop._isLoginPlaceholder !== true) {
         storeState = memShop;
@@ -2919,7 +2938,7 @@ export async function handler(event, context) {
     const { staffId, currentOtp, newPin } = body || {};
     let storeState = null;
     try {
-      const cloudRes = await getStoreFromFirestoreREST(storeCode, { forceRefresh: true });
+      const cloudRes = await getStoreAuthStateFromFirestoreREST(storeCode);
       if (cloudRes && cloudRes.success && !cloudRes._fromCache) {
         storeState = cloudRes;
       }

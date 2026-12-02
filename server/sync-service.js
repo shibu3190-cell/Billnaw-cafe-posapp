@@ -2119,6 +2119,109 @@ export async function deleteStaffFromFirestoreREST(storeCode, staffId, remaining
   });
 }
 
+/**
+ * Lightweight masked Firestore REST read for authoritative staff PIN & Active/Revoked verification.
+ * Downloads ONLY staff/profile/deletedStaffIds/ownerEmail/storeCode (skipping menu, tables, history,
+ * customers, and inventory_stock) so /api/auth/staff-token completes fast on mobile & serverless cold starts.
+ */
+export async function getStoreAuthStateFromFirestoreREST(storeCode) {
+  const cleanCode = (typeof storeCode === 'string') ? storeCode.trim() : '';
+  if (!cleanCode || !/^[A-Za-z0-9_-]{3,64}$/.test(cleanCode)) {
+    return { success: false, error: 'Tenant isolation error: valid storeCode required.' };
+  }
+  if (!CONFIG?.firebase?.projectId || !CONFIG?.firebase?.firestoreDatabaseId) {
+    return { success: false, error: 'Firebase configuration missing on server' };
+  }
+  const collection = getStoreCollectionName(cleanCode);
+  const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
+  const maskParams = ['staff', 'profile', 'deletedStaffIds', 'ownerEmail', 'storeCode', 'updatedAt']
+    .map(f => `mask.fieldPaths=${encodeURIComponent(f)}`)
+    .join('&');
+  const url = `${base}/${collection}/${encodeURIComponent(cleanCode)}?${maskParams}`;
+
+  const _applyDeletedTombstones = (staffArr, deletedArr) => {
+    const list = Array.isArray(staffArr) ? staffArr : [];
+    const delSet = new Set((Array.isArray(deletedArr) ? deletedArr : []).map(id => String(id ?? '').trim()).filter(Boolean));
+    if (delSet.size === 0) return list;
+    return list.filter(s => {
+      const sid = String(s?.id ?? s?.staffId ?? '').trim();
+      return !sid || !delSet.has(sid);
+    });
+  };
+
+  try {
+    const [res, cached] = await Promise.all([
+      fetchWithTimeout(url).catch(() => null),
+      getStoreStateFromPersistentCache(cleanCode).catch(() => null)
+    ]);
+
+    if (!res || !res.ok) {
+      const status = res?.status || 502;
+      if (status !== 404 && cached && cached._quotaFallbackActive === true) {
+        const delIds = Array.isArray(cached.deletedStaffIds) ? cached.deletedStaffIds : [];
+        return sanitizeStaffForTenant(cleanCode, {
+          success: true,
+          storeCode: cleanCode,
+          ownerEmail: cached.ownerEmail || cached.profile?.ownerEmail || null,
+          profile: cached.profile || null,
+          staff: _applyDeletedTombstones(cached.staff, delIds),
+          deletedStaffIds: delIds,
+          updatedAt: cached.updatedAt || null,
+          _fromCache: false,
+          _quotaFallbackActive: true,
+          _maskedAuthState: true
+        });
+      }
+      const errText = (res && typeof res.text === 'function') ? await res.text().catch(() => '') : '';
+      return { success: false, status, error: errText || 'Firestore auth-state fetch failed' };
+    }
+
+    const rawDoc = await res.json();
+    const fields = rawDoc?.fields || {};
+    const fsProfile = fields.profile ? firestoreValueToJson(fields.profile) : null;
+    const fsOwnerEmail = (fields.ownerEmail ? firestoreValueToJson(fields.ownerEmail) : null) || fsProfile?.ownerEmail || fsProfile?.email || null;
+    const fsStaff = fields.staff ? firestoreValueToJson(fields.staff) : [];
+    const fsDeletedStaffIds = fields.deletedStaffIds ? firestoreValueToJson(fields.deletedStaffIds) : [];
+    const fsUpdatedAt = fields.updatedAt ? firestoreValueToJson(fields.updatedAt) : null;
+
+    const cTime = Date.parse(cached?.updatedAt || 0) || 0;
+    const fTime = Date.parse(fsUpdatedAt || 0) || 0;
+    const useCacheOverlay = Boolean(
+      cached && (
+        cached._quotaFallbackActive === true ||
+        (cTime > fTime && (Array.isArray(cached.staff) || (cached.profile && typeof cached.profile === 'object')))
+      )
+    );
+
+    const resolvedProfile = useCacheOverlay && cached.profile ? cached.profile : fsProfile;
+    const resolvedStaffRaw = useCacheOverlay && Array.isArray(cached.staff) ? cached.staff : (Array.isArray(fsStaff) ? fsStaff : []);
+    const resolvedDeletedIds = Array.from(new Set([
+      ...(Array.isArray(fsDeletedStaffIds) ? fsDeletedStaffIds : []),
+      ...(useCacheOverlay && Array.isArray(cached.deletedStaffIds) ? cached.deletedStaffIds : [])
+    ].map(id => String(id ?? '').trim()).filter(Boolean)));
+
+    // Fail closed on empty/uninitialized skeleton docs (no profile and no staff) so default '1234' is never enabled
+    const hasProfileData = Boolean(resolvedProfile && typeof resolvedProfile === 'object' && Object.keys(resolvedProfile).length > 0);
+    if (!hasProfileData && resolvedStaffRaw.length === 0) {
+      return { success: false, status: 404, error: 'Store auth state is uninitialized.' };
+    }
+
+    return sanitizeStaffForTenant(cleanCode, {
+      success: true,
+      storeCode: cleanCode,
+      ownerEmail: (useCacheOverlay ? (cached.ownerEmail || resolvedProfile?.ownerEmail) : null) || fsOwnerEmail,
+      profile: resolvedProfile,
+      staff: _applyDeletedTombstones(resolvedStaffRaw, resolvedDeletedIds),
+      deletedStaffIds: resolvedDeletedIds,
+      updatedAt: useCacheOverlay ? (cached.updatedAt || fsUpdatedAt) : fsUpdatedAt,
+      _fromCache: false,
+      _maskedAuthState: true
+    });
+  } catch (err) {
+    return { success: false, error: err?.message || 'Firestore auth-state fetch failed' };
+  }
+}
+
 export async function getStoreFromFirestoreREST(storeCode, options = {}) {
   const { fullHistory = false, since = null, forceRefresh = false } = (typeof options === 'object' && options !== null) ? options : {};
   const cleanCode = (typeof storeCode === 'string') ? storeCode.trim() : '';

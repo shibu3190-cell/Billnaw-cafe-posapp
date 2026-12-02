@@ -689,30 +689,83 @@ function requestSignedStaffToken(staff, rawPin, options = {}) {
     ).trim().toUpperCase();
     if (!storeCode) return Promise.resolve(null);
 
+    // Clear any stale previous staff member's base token BEFORE incrementing epoch and fetching
+    // so an aborted/slow fetch can never leave a previous lower-role token attached to requests.
+    if (!isElevate) {
+        try {
+            const existingBaseTok = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
+                || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
+                || '';
+            if (existingBaseTok) {
+                let clearExisting = true;
+                try {
+                    const parts = String(existingBaseTok).split('.');
+                    if (parts.length === 3 && staff && staff.id !== undefined) {
+                        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+                        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+                        const decoded = JSON.parse(atob(padded));
+                        const expectedRoleNorm = String(staff.role || '').trim().toLowerCase();
+                        const decodedRoleNorm = String(decoded?.role || '').trim().toLowerCase();
+                        const sameRole = !expectedRoleNorm || !decodedRoleNorm ||
+                            decodedRoleNorm === expectedRoleNorm ||
+                            ((expectedRoleNorm === 'admin' || expectedRoleNorm === 'owner') && (decodedRoleNorm === 'admin' || decodedRoleNorm === 'owner'));
+                        if (decoded && decoded.staffId !== undefined && String(decoded.staffId) === String(staff.id) &&
+                            sameRole &&
+                            String(decoded.storeCode || '').trim().toUpperCase() === storeCode) {
+                            clearExisting = false;
+                        }
+                    }
+                } catch (_) {}
+                if (clearExisting) {
+                    clearSignedStaffTokens('base');
+                }
+            }
+        } catch (_) {}
+    }
+
     const myEpoch = ++_staffTokenEpoch[lane];
     if (_staffTokenControllers[lane]) {
         try { _staffTokenControllers[lane].abort(); } catch (e) {}
     }
-    const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-    _staffTokenControllers[lane] = controller;
-    const timeoutMs = (options && Number(options.timeoutMs)) || 2500;
-    const timeoutId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
 
-    const inFlightPromise = (async () => {
+    const timeoutMs = (options && Number(options.timeoutMs)) || 8000;
+    const maxAttempts = (options && Number.isFinite(Number(options.maxAttempts))) ? Math.max(1, Number(options.maxAttempts)) : (isElevate ? 1 : 2);
+    let activeController = null;
+
+    let inFlightPromise = null;
+    inFlightPromise = (async () => {
         try {
-            const res = await fetch('/api/auth/staff-token', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    storeCode,
-                    pin: String(rawPin).trim(),
-                    staffId: staff && staff.id !== undefined ? staff.id : undefined,
-                    elevateMenu: isElevate
-                }),
-                signal: controller ? controller.signal : undefined
-            });
-            if (timeoutId) clearTimeout(timeoutId);
-            if (!res.ok) return null;
+            let res = null;
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                if (myEpoch !== _staffTokenEpoch[lane]) return null;
+                if (typeof window !== 'undefined' && window.isTerminalLocked) return null;
+                const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+                activeController = controller;
+                _staffTokenControllers[lane] = controller;
+                const timeoutId = controller ? setTimeout(() => { try { controller.abort(); } catch (_) {} }, timeoutMs) : null;
+                try {
+                    res = await fetch('/api/auth/staff-token', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            storeCode,
+                            pin: String(rawPin).trim(),
+                            staffId: staff && staff.id !== undefined ? staff.id : undefined,
+                            elevateMenu: isElevate
+                        }),
+                        signal: controller ? controller.signal : undefined
+                    });
+                    if (timeoutId) clearTimeout(timeoutId);
+                    break;
+                } catch (fetchErr) {
+                    if (timeoutId) clearTimeout(timeoutId);
+                    if (attempt >= maxAttempts || myEpoch !== _staffTokenEpoch[lane]) {
+                        return null;
+                    }
+                    await new Promise(r => setTimeout(r, 300));
+                }
+            }
+            if (!res || !res.ok) return null;
             const data = await res.json();
             if (!data || !data.success || !data.staffToken) return null;
 
@@ -744,8 +797,7 @@ function requestSignedStaffToken(staff, rawPin, options = {}) {
             // Offline-safe: local shift continues seamlessly without blocking POS checkout
             return null;
         } finally {
-            if (timeoutId) clearTimeout(timeoutId);
-            if (_staffTokenControllers[lane] === controller) {
+            if (_staffTokenControllers[lane] === activeController) {
                 _staffTokenControllers[lane] = null;
             }
             if (!isElevate && typeof window !== 'undefined' && window._staffTokenInFlightPromise === inFlightPromise) {
@@ -764,7 +816,10 @@ window.requestSignedStaffToken = requestSignedStaffToken;
 function unlockTerminal(staff, showWelcomeToast = true, options = {}) {
     isTerminalLocked = false;
     window.isTerminalLocked = false;
-    if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
+    if (typeof window !== 'undefined') {
+        window._isDefaultBootStaffFallback = false;
+        window._menuAdminPinAuthorizedUntil = 0;
+    }
     if (options && options.preserveStaffToken === true) {
         clearSignedStaffTokens('elevated');
     } else {
@@ -2082,6 +2137,7 @@ async function loginAsAdmin() {
             window.currentStaff = adminStaff;
             window.currentRole = 'admin';
             window.isTerminalLocked = false;
+            window._isDefaultBootStaffFallback = false;
         }
         isTerminalLocked = false;
 
