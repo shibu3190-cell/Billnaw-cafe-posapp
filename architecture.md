@@ -233,30 +233,38 @@ These items are **non-blocking** for current production operation but are tracke
 | **P2** | `subscribeInvoicesCloudListener` WA metadata parity | `js/core.js` (`subscribeInvoicesCloudListener`) | **RESOLVED** — Routes real-time `/invoices` subcollection updates through `_mergePeerOrderWhatsappMeta()`. |
 | **P3** | Strict Content Security Policy (CSP) header | `server.js`, `netlify.toml` | **OPEN (Non-Blocking)** — Add report-only then enforced CSP once inline `onclick` handlers are progressively migrated to delegated listeners. |
 | **P3** | Minor edge-case polish | `js/dashboard.js` (`openEditOrderModal`), `js/pos.js` (`extractNormalizedPhone`) | **RESOLVED** — `openEditOrderModal` uses `String(o.id) === String(id)`, and `extractNormalizedPhone` ignores unprefixed 2-digit table/flat prefixes (`"Table 12 9876543210"` -> `919876543210`) while preserving `+CC` and `91` prefixes. |
-| **P1** | Culinary Inventory serverless persistence gap | `server/inventory-service.js` | **OPEN (Next Priority)** — Uses in-memory `tenantInventoryStores = new Map()`, resetting on Netlify cold starts. Persist lazily to Firestore `/culinary/*` (Admin/Manager tab only; 0 Waiter reads). |
+| **P1** | Culinary Inventory serverless persistence gap | `server/inventory-service.js` | **OPEN (Next / Phase 1 Blocker)** — Uses in-memory `tenantInventoryStores = new Map()`, resetting on serverless/Cloud Run cold starts. Must persist lazily to Firestore `/shops/{code}/culinary/*` (Admin/Manager tab only; 0 Waiter reads). |
+| **P1** | Inline base64 image leak vs upload wipe + missing R2 | `netlify/functions/api.js` (`L1672-L1757`), `js/core.js` (`sanitizeMenuItemForStorage` `L5290`, `resizeAndCompressLogo` `L5319`) | **OPEN (Phase 3)** — `/food-images/upload` returns inline `data:image/;base64` while `sanitizeMenuItemForStorage()` strips >2,048 chars back to Unsplash; `profile.logo` (`<= 35.8 KB`) & SVG fallbacks still bloat root `/shops/{code}` doc. Fix by uploading UUID WebP images to Cloudflare R2 (`*.r2.dev`). |
 | **P2** | Root-doc dual-write bandwidth & cost | `server/sync-service.js`, `js/core.js` | **PLANNED** — Keep short-term dual-write safety, then phase out root `tables`/`history` patching after active shops exceed `v4.5.1` (~35% fewer writes, ~80% smaller mobile snapshots). |
-| **P2** | Monolithic client/server module sizes | `js/core.js` (9,796L), `js/pos.js` (5,443L), `index.html` (6,049L), `netlify/functions/api.js` (3,572L) | **PLANNED (Incremental)** — First lazy-load heavy Admin scripts (`js/culinary_inventory.js`, `js/dashboard.js`, `js/marketing_inventory.js`) on Floor Server phones; later extract `js/core.js` domains & deduplicate Express/Netlify routes. |
+| **P2** | Cross-origin APK `/api/*` + SW `cors` cache + Chart mismatch | `js/core.js` (`isSameOriginApiUrl` `L112`), `service-worker.js` (`L263`), `js/dashboard.js` (`L1250`) | **OPEN (Phases 3–4)** — `isSameOriginApiUrl()` drops auth headers if `/api/*` is cross-origin (APK `https://localhost`); `service-worker.js` requires `type === 'cors'` for R2 offline caching; `js/dashboard.js` requests `chart.umd.min.js?v=3012` instead of `3013`. |
+| **P2** | Monolithic client/server module sizes | `js/core.js` (9,796L), `js/pos.js` (5,443L), `index.html` (6,049L), `netlify/functions/api.js` (3,898L) | **PLANNED (Incremental)** — Lazy-load heavy Admin scripts (`js/culinary_inventory.js`, `js/dashboard.js`, `js/marketing_inventory.js`) on Floor Server phones; gradually split `js/core.js` domains. |
 
 ---
 
-## 9. Production Hosting, Shop-Wise Costing & Evolution Decisions (`2026-12-02`)
+## 9. Cloud Run, Cloudflare Pages + R2 Migration & Multi-App Hub Plan (`2026-12-02`)
 
-Aligned architectural decisions recorded from `/grill-me` review (`c1c20be`):
+Aligned architectural decisions recorded from the **4-Agent Audit + `/grill-me` review** (superseding the earlier Netlify-retention note):
 
-### 9.1 Infrastructure & Cloudflare Decision
-- **Netlify + Firebase Blaze Now**: Stay on Netlify (upgrade from Free 300-credit hard-pause cap to **Personal `\$9/mo`** or **Pro `\$20/mo`** so deploys/traffic never pause live customer shops) + Cloud Firestore **Blaze** with GCP Budget Alerts.
-- **Cloudflare Later (`>20–30` Active Shops)**: Do **not** migrate to Cloudflare Workers immediately. Real-time multi-device sync (`onSnapshot`) connects straight to Firestore, and moving `netlify/functions/api.js` to Cloudflare Workers requires replacing Nodemailer Gmail SMTP with an HTTP email API and running Workers Paid (`\$5/mo`, since Workers Free's 10ms CPU limit is tight for cold-start crypto/sync). Re-evaluate Cloudflare Pages + Workers Paid once scale passes 20–30 active shops.
+### 9.1 Agreed Target Architecture (Zero-Rewrite Backend + \$0 Bandwidth Edge)
+- **Web & PWA Hosting (`Cloudflare Pages` — `*.pages.dev`)**: Unlimited free static bandwidth + global edge caching controlled via root `_headers` (copied from `netlify.toml`, strict `no-store`/`no-cache` on `service-worker.js`, `sw.js`, `index.html`, `/src/*`) and clean `dist/` publish output (never expose `server/`, `database/`, or `netlify/`).
+- **Backend API (`Google Cloud Run` running Express `server.js`) + CF Pages Function Proxy**: Rather than rewriting 3,898 lines of `netlify/functions/api.js` (`nodemailer` SMTP port 587, `@netlify/blobs`, `/tmp` `fs`, `@google/genai`, RS256/HS256 crypto) for Cloudflare Workers, run existing Express [server.js](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/server.js) directly on **Cloud Run** (under Firebase Blaze / GCP) with an explicit CORS allowlist, fronted by a thin Cloudflare Pages Function (`functions/api/[[path]].js`) so web browsers remain 100% same-origin (`/api/*`).
+- **APK & Media Object Storage (`Cloudflare R2` — `*.r2.dev`)**: Dedicated public bucket (`\$0.00` egress up to 10 GB storage) for release APKs (`/apks/<app>/v<ver>.apk`), resized WebP dish photos (`/stores/{code}/menu/{uuid}.webp`), and shop logos uploaded strictly through authenticated magic-byte server validation (replacing inline base64 strings). Private invoices and reports stay strictly inside Firestore.
+- **Firebase Blaze (`Auth, Firestore`)**: Existing production database `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda` stays untouched. Note: neither Firebase Storage SDK nor FCM (`firebase-messaging`) is initialized in runtime JS today (alerts run on `onSnapshot` + Web Audio + `BroadcastChannel`).
+- **Legacy Netlify Router (`301` + `/api/*` Bridge)**: Active shops currently run Chrome PWA only (no distributed APKs yet). Netlify executes an immediate off-peak **`301` redirect** on web navigations (`/* -> https://<project>.pages.dev/:splat`), keeping `/api/* -> https://<cloud-run-url>/api/:splat` (`200`, `force = true`) above the `301` so lingering cached SW tabs never downgrade `POST` to `GET`, with Netlify auto-builds locked at `0` credits. *(Shops complete a 1-time Email + OTP login on `*.pages.dev` because browser `localStorage`/IndexedDB are origin-bound; cloud Firestore data remains intact.)*
+- **Multi-App Hub Isolation (`Phase 5`)**: Deploy each PWA as its own isolated Cloudflare Pages project (`*.pages.dev` prevents `CafePOS_DB`/`localStorage`/`sw.js` collisions) backed by its own **Named Firestore Database** per new app + `appId` JWT claim enforcement in `server/auth-service.js` and `firestore.rules`.
 
-### 9.2 Estimated Shop-Wise Monthly Costing
-*(Baseline per active mid-busy shop: ~5 devices, ~120 settled orders/day, ~350–400 sync writes/day, single-region Firestore + `onSnapshot`.)*
+### 9.2 Estimated Monthly Costing Comparison (Cloud Run + CF Pages + R2 vs. Netlify)
+*(Baseline per active shop: 5 devices, ~120 orders/day, ~550 API reqs/day with active `onSnapshot` + R2 media URLs removing base64 root-doc bloat.)*
 
-| Scale | Firestore Reads / Writes per Day | Firestore Blaze Monthly Cost | Netlify Monthly Plan / Credits | Combined Cost / Shop |
-|---|---|---|---|---|
-| **1 Shop** | ~3K–4.5K reads / ~1.2K–2K writes | **\$0/mo** *(under 50K R / 20K W daily free quota)* | **Personal `\$9/mo`** *(1,000 credits; Free 300 credits risks deploy pauses)* | ~\$9/mo total *(Firestore \$0)* |
-| **10 Shops** | ~35K–45K reads / ~15K–20K writes | **\$0–\$2/mo** total *(near 20K/day write quota)* | **Pro `\$20/mo`** *(3,000 credits, 30-day observability)* | **~\$2.00–\$2.20/shop/mo** |
-| **50 Shops** | ~175K–225K reads / ~75K–100K writes | **~\$3.50–\$5.50/mo** total *(~\$0.07–\$0.11/shop)* | **Pro `\$20/mo`** *(3,000 credits covers ~30–60+ shops depending on deploy cadence)* | **~\$0.47–\$0.51/shop/mo** |
+| Scale Scenario | Previous Plan (`Netlify + Blaze`) | Target Plan (`Cloud Run + CF Pages + R2 + Blaze`) | Notes |
+|---|---|---|---|
+| **1–5 Shops** | **\$9.00/mo** *(Netlify Personal + \$0 Blaze)* | **~\$0–\$2/mo** total | Cloud Run free tier + \$0 Pages/R2/Blaze |
+| **20 Shops** | **\$12.42–\$23.42/mo** | **~\$3.50–\$5.50/mo** total | Removes Netlify 1,000-credit ceiling |
+| **50 Shops + 80 GB APKs** | **\$33.32+/mo** *(exceeds Pro 3,000-credit cap)* | **~\$8.50–\$18.50/mo** total | **\$0.00 R2 egress** for APKs & photos; drops to ~\$8.50/mo after root dual-write retirement |
 
-### 9.3 Immediate Architecture Execution Order
-1. **Live Production Stability (`c1c20be` / `v4.5.1`)**: Masked `/api/auth/staff-token` (`8s` timeout + 1 retry), `reconcileExistingShopCloudSync()` role & boot fallback guard + `403` `reason` loop breaker, locked/Waiter gating on `/api/inventory/*` & `/api/ai/quota`, legacy `ownerEmail` OTP discovery (`PRO-*`, `SHOP_*`), and pre-hydration 10-day snapshot filtering.
-2. **Next Sprint — Culinary Firestore Persistence**: Replace volatile in-memory `tenantInventoryStores` (`Map`) in `server/inventory-service.js` with Firestore persistence lazy-fetched only when Admin/Manager opens Culinary Inventory (0 Waiter reads).
-3. **Follow-Up — Low-RAM Waiter Lazy Loading & Root-Doc Phase-Out**: Lazy-load Culinary/Dashboard/Marketing JS only for Admin/Manager/Cashier, then retire root-doc `tables`/`history` dual writes after shops roll onto `>= v4.5.1`.
+### 9.3 5-Phase Gated Execution Order
+1. **Phase 1 — Cloud Run + Cloudflare Pages + Firebase Domains**: Persist Culinary Inventory (`server/inventory-service.js`) to Firestore, add CORS + `dist/` build script + `_headers` + `functions/api/[[path]].js` proxy, add `<project>.pages.dev` to Firebase Authorized Domains & GCP API Key referrers.
+2. **Phase 2 — Zero-Downtime Netlify `301` & Build Lock**: Update `netlify.toml` (`/api/* -> Cloud Run 200` above `/* -> 301`), lock Netlify continuous builds, verify off-peak shop Email+OTP cutover.
+3. **Phase 3 — Cloudflare R2 (`*.r2.dev`) Media & APK Offload**: Add R2 CORS + S3 upload in `server.js`, eliminate base64 dish/logo leaks, fix `service-worker.js` (`cors` R2 image caching) & `chart.umd.min.js?v=3013`.
+4. **Phase 4 — Capacitor Android (`webDir: "dist"`)**: Patch `isSameOriginApiUrl()` + `BILLNAW_API_ORIGIN` for `https://localhost`, install `@capacitor/*` + `npx cap add android`, add `*.pages.dev` to `allowNavigation`, ship signed release `.apk` to R2.
+5. **Phase 5 — Multi-App Hub**: Launch catalog Hub on dedicated `*.pages.dev` origin pointing to R2 APKs (with SHA-256) and per-app isolated Pages projects + Named Firestore DBs + `appId` JWT claims.

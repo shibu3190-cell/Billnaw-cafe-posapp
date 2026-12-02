@@ -35,6 +35,10 @@ Security guarantees (enforced identically by `firestore.rules` and `database/fir
 2. Staff terminals obtain short-lived RS256 Firebase Custom Tokens minted after device validation (`GET /api/auth/firebase-token`).
 3. Settled `invoices/{invId}` documents disallow client `DELETE` operations.
 
+### 1.1 Media Offload & Multi-App Hub Isolation (Approved Migration Plan `2026-12-02`)
+- **Cloudflare R2 (`*.r2.dev`) Public Media Offload (Phase 3):** Currently `/api/food-images/upload` returns inline `data:image/` strings while `sanitizeMenuItemForStorage()` strips >2,048 chars back to Unsplash, and `profile.logo` (`<= 35.8 KB`) still sits inside `/shops/{storeCode}`. Under the migration plan, authenticated server uploads store WebP dish images & logos in R2 under non-guessable UUID keys (`/stores/{storeCode}/menu/{uuid}.webp`) and save only short `https://` URLs in Firestore—keeping private `/invoices` and `/reports` strictly inside Firestore.
+- **Multi-App Hub Isolation (Phase 5):** Existing POS database `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda` stays strictly isolated to Billnaw POS (`appId: "pos"`). Each future app under Firebase project `abhi-pro-cafe-pos` gets its own **Named Firestore Database** plus `appId` JWT claim checks in `server/auth-service.js` and `firestore.rules` to prevent cross-app tenant/token replay.
+
 ---
 
 ## 2. DETAILED DOCUMENT SCHEMAS

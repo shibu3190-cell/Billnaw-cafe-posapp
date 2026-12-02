@@ -160,3 +160,7 @@ Run these checks before committing to `main` or deploying to existing customer c
 4. **Live Browser & Multi-Device Smoke Check**:
    - Test on both desktop (`1280x820`) and mobile (`390x844`, Slow 3G + 4x CPU throttle via `scratch/test_slow_device_browser_cdp.cjs`).
    - Verify 2-device flow: Floor Server adds item after KOT -> Cashier sees yellow `ITEM ADDED` + toast -> Cashier settles with/without phone -> Invoice opens on top in Total Orders Log -> WhatsApp button sends cleanly.
+5. **Cloud Run + Cloudflare Pages / R2 Cutover Gates (Migration Rollout)**:
+   - Confirm `GET /api/health` (`200`) on Cloud Run and `GET /api/version` (`200`) via Cloudflare Pages proxy `functions/api/[[path]].js`, plus `Cache-Control: no-cache, no-store, must-revalidate` on `/service-worker.js`.
+   - Confirm `netlify.toml` keeps `/api/* -> Cloud Run 200` above `/* -> 301` (`*.pages.dev`) so cached Netlify PWA tabs never drop `POST` bodies, and Netlify continuous builds are locked at `0` credits.
+   - Verify R2 UUID dish/logo uploads persist across reload without inline base64 growth in Firestore `/shops/{code}`, and test Capacitor `https://localhost` (`webDir: "dist"`) auth/sync headers cleanly before APK release.

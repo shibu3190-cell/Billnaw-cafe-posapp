@@ -448,10 +448,21 @@ Previously, the reports section offered a confusing toggle between cards and tab
 - **Fix #3 — Locked & Waiter API Gating (`js/culinary_inventory.js`, `js/settings.js`)**: Prevents locked terminals and Floor Servers from firing `/api/inventory/*` or `/api/ai/quota` requests; restricts Cashiers to `/api/inventory/pos-deduct` without triggering the 8 admin inventory `GET`s.
 - **Fix #4 — Legacy Custom-Prefix OTP Shop Discovery (`server/sync-service.js`, `server/auth-service.js`, `netlify/functions/api.js`, `server.js`)**: Added `findExistingStoreByOwnerEmailREST()` across `shops`/`cafes`/`clients` (plus `SHOP_<LOCALPART>` candidates) enforcing collection routing parity, authoritative `ownerEmail` immutability, oldest-`createTime` precedence, and fail-closed `503` on transient lookup failures (`PRO-CAFESK-0441`, `SHOP_ABHIJITMODAK`).
 - **Fix #5 — Pre-Hydration 10-Day Snapshot Filtering (`js/core.js`)**: Extracts `_isRecordWithinRetentionDays()`, records `billnaw_last_bill_no` before filtering >10-day root history/expenses during `handleRemoteFirestoreUpdate()`, eliminating repeated `[CacheEviction]` log spam and redundant IDB writes.
-- **Agreed Architecture & Costing Decisions (from `/grill-me`)**:
-  - Stay on Netlify (Personal `\$9`/Pro `\$20` to remove 300-credit hard-pause risk) + Firebase Blaze; defer Cloudflare Workers Paid (`\$5/mo`) until `>20–30` active shops (~`\$0.47–\$0.51/shop/mo` at 50 shops on Netlify Pro + Blaze).
-  - Roadmap Priority: (1) Persist in-memory `server/inventory-service.js` Culinary state lazily to Firestore (Admin/Manager only), (2) lazy-load heavy Admin scripts (`js/culinary_inventory.js` 242.9 KB, `js/dashboard.js` 129.2 KB, `js/marketing_inventory.js`) on Waiter phones, (3) phase out dual-written root `tables`/`history` once shops pass `v4.5.1`.
 - **Verification**: `scratch/test_prod_fixes_1_2_3_5.cjs` (**14/14 PASS**), `scratch/test_fix4_legacy_otp_discovery.cjs` (**6/6 PASS**), full **57-suite `npm test` PASS** (`0` failures), live Netlify deploy `6b101f0592e70341a6bf6eab` verified with `0` `403`/`401`/`5xx` post-deploy.
+
+---
+
+## 20. ☁️ Cloud Run + Cloudflare Pages / R2 Migration & Multi-App Hub Plan (`2026-12-02`)
+
+- **Superseding Architecture Decision (4-Agent Audit + `/grill-me`)**:
+  - **Client Reality Verified**: No `android/` folder or `@capacitor/*` packages exist in this repository yet (`capacitor.config.json` uses `webDir: "."`); active customers currently use Chrome PWA only (zero live distributed APKs).
+  - **Target Split Stack**: Move Web/PWA static shell to **Cloudflare Pages** (`*.pages.dev`, clean `dist/` output, root `_headers`), run existing Node 22 Express [server.js](server.js) unchanged on **Google Cloud Run** (preserves `nodemailer` SMTP 587, `@google/genai`, RS256/HS256 crypto, and avoids Cloudflare Workers `10ms` CPU / `@netlify/blobs` breakage) behind a same-origin Cloudflare Pages proxy (`functions/api/[[path]].js`), offload APK installers + dish photos + shop logos to **Cloudflare R2** (`*.r2.dev`, `$0.00` egress) via authenticated UUID uploads, keep Firebase Blaze Auth/Firestore untouched, and isolate future apps in a **Multi-App Hub** via **1 Pages project per app + 1 Named Firestore Database per app + `appId` JWT claims**.
+  - **Critical Codebase Catches Recorded Before Coding**:
+    1. `js/core.js:112` (`isSameOriginApiUrl`) strips auth/tenant/staff headers on cross-origin `/api/*` — must patch + configure `BILLNAW_API_ORIGIN` before shipping `webDir: "dist"` Capacitor APKs.
+    2. `netlify/functions/api.js:1742` echoes `data:image/;base64` while `js/core.js:5290` (`sanitizeMenuItemForStorage`) strips `> 2,048` chars back to Unsplash (wiping uploaded dish photos on reload), and `shopProfile.logo` (`<= 35.8 KB`) + SVG fallbacks still bloat root `/shops/{code}` — fixed by Phase 3 R2 uploads.
+    3. `server/inventory-service.js` (`Map`) must persist Culinary Inventory lazily to Firestore `/shops/{code}/culinary/*` (Admin/Manager only) alongside Cloud Run deployment (`server.js` also needs an explicit CORS allowlist).
+    4. `service-worker.js:263` only caches `type === 'basic'` (update to cache R2 `cors` images); `js/dashboard.js:1250` requests `chart.umd.min.js?v=3012` instead of `3013`; runtime Firebase Storage SDK and FCM (`firebase-messaging`) are not currently wired in JS.
+    5. Netlify cutover puts `GET /* -> 301` (`*.pages.dev`) **below** `/api/* -> Cloud Run 200` in `netlify.toml` and locks auto-builds (`0` credits) so cached Chrome PWA tabs finish in-flight `POST` requests while shops log in once via Email+OTP on `*.pages.dev`.
 
 
 

@@ -162,7 +162,7 @@ The global `GEMINI_API_KEY` powers AI Menu OCR scanning and image synthesis.
 
 ---
 
-## 6. Summary of Backend API Endpoints (Express `server.js` & Netlify Functions `netlify/functions/api.js`)
+## 6. Summary of Backend API Endpoints (Express `server.js` — Target Cloud Run + Cloudflare Pages Proxy / Legacy Netlify Functions)
 
 - `GET /api/version` & `GET /api/health` — Application version, build timestamp, and server health.
 - `POST /api/auth/send-otp`, `POST /api/auth/verify-otp`, `POST /api/auth/login`, `POST /api/auth/signup` — Shop Email/OTP + Password authentication with legacy custom-prefix store discovery (`PRO-*`, `SHOP_*`) and `clients/_auth/users/{email}` persistence.

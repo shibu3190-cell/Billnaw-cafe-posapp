@@ -161,19 +161,22 @@ async function printKotTicket(kot) { ... }
 
 ---
 
-## 3. PRODUCTION BACKEND API (DUAL EXPRESS `server.js` + NETLIFY FUNCTIONS `netlify/functions/api.js`)
+## 3. PRODUCTION & TARGET MIGRATION BACKEND API (`server.js` on Cloud Run + Cloudflare Pages Proxy / Legacy Netlify Functions)
 
-Production runs an identical REST surface across Express (`server.js`) and serverless Netlify Functions (`netlify/functions/api.js`) backed by modular services in `server/`:
+Production currently runs the shared REST surface across Express (`server.js`) and Netlify Functions (`netlify/functions/api.js`) backed by modular services in `server/`. Under the approved **Cloud Run + Cloudflare Pages + R2** migration plan, Express (`server.js`) deploys directly to Google Cloud Run fronted by a same-origin Cloudflare Pages Function (`functions/api/[[path]].js`), while Netlify proxies `/api/* -> Cloud Run 200` above a web `301 -> *.pages.dev`:
 
-| Endpoint | Service Module | Request / Query | Purpose & Production Behavior (`v4.5.1`) |
+| Endpoint | Service Module | Request / Query | Purpose & Production / Migration Behavior (`v4.5.1`) |
 |---|---|---|---|
-| `POST /api/auth/send-otp` | `server/auth-service.js` | `{ email, purpose }` | Generates 6-digit OTP and dispatches email via Gmail SMTP (`SMTP_USER`, `SMTP_PASS`). |
+| `POST /api/auth/send-otp` | `server/auth-service.js` | `{ email, purpose }` | Generates 6-digit OTP and dispatches email via Gmail SMTP (`SMTP_USER`, `SMTP_PASS`) — preserved natively on Cloud Run. |
 | `POST /api/auth/verify-otp` | `server/auth-service.js` | `{ email, otp }` | Constant-time OTP verification; discovers legacy shops via `clients/_auth/users`, `shops`/`cafes` owner queries (`findExistingStoreByOwnerEmailREST`), and `SHOP_<LOCALPART>` candidates; issues owner/terminal credentials. |
 | `POST /api/auth/staff-token` | `server/auth-service.js` | `{ storeCode, staffId, pin, deviceId }` | Verifies salted SHA-256 PIN against `staff/{id}` using masked Firestore read (zero heavy menu/history pull); issues terminal session + enforces `24h` shift lock (`staffSessions/{id}`). |
-| `GET /api/auth/firebase-token` | `server/auth-service.js` | Bearer terminal token | Mints RS256 Firebase Custom Token scoped to `storeCode` / `cafe_id` for direct Firestore `onSnapshot` listeners. |
+| `GET /api/auth/firebase-token` | `server/auth-service.js` | Bearer terminal token | Mints RS256 Firebase Custom Token scoped to `storeCode` / `cafe_id` (plus planned `appId` claim for Multi-App Hub) for direct Firestore `onSnapshot` listeners. |
 | `GET /api/sync/store-data` | `server/sync-service.js` | `?storeCode=...&since=<ts>` | Delta-aware pull returning `tables`, `invoices`, `reports`, `inventory_stock`, `menu`, and config; returns `403` with explicit `reason` (`device_revoked`, `store_not_found`, `device_mismatch`) for immediate eviction instead of retry loops. |
 | `POST /api/sync/store-data` | `server/sync-service.js` | Store sync payload | Batched cloud push across subcollections and root metadata (phasing out root `tables`/`history` arrays after `v4.5.1` adoption). |
 | `GET/POST /api/sync/invoices` & `/api/sync/reports` | `server/sync-service.js` | Date / delta query | Subcollection ledger and daily Z-report sync (`reports/{date}`). |
-| `GET/POST /api/inventory/*` | `server/inventory-service.js` | Culinary materials, recipes, POs | Currently stored in in-memory `tenantInventoryStores` `Map` (ephemeral across Netlify cold starts); **next planned sprint** migrates persistence to `/shops/{code}/culinary/*` (lazy-loaded on Admin Culinary tab only). |
+| `GET/POST /api/inventory/*` | `server/inventory-service.js` | Culinary materials, recipes, POs | Currently uses in-memory `tenantInventoryStores` `Map`; **Phase 1 blocker** migrates persistence to `/shops/{code}/culinary/*` (lazy-loaded on Admin Culinary tab only) for Cloud Run scale-to-zero durability. |
+| `POST /api/food-images/upload` & `/save` | `server.js` + R2 S3 SDK | `{ dishId, base64Data, mimeType }` | Currently echoes inline `data:image/` on Netlify (`api.js:1742`) which `sanitizeMenuItemForStorage` strips on reload; **Phase 3** uploads validated JPEG/PNG/WebP to Cloudflare R2 (`stores/{code}/menu/{uuid}.{ext}`) and returns permanent `*.r2.dev` URLs. |
 | `POST /api/ai/*` | `server/quota-service.js` | `{ storeCode, image, prompt }` | Gemini Vision OCR menu extraction with Firestore `quota/menu_scans` enforcement, `/tmp` fallback, bounded 500-entry TTL cache, and customer BYOK key support. |
 | `GET/POST /api/subscription/*` | `server/subscription-service.js` | `{ storeCode }` | Plan/entitlement checks with Firestore + `/tmp` disk fallback + bounded 500-entry TTL memory cache. |
+
+> **Capacitor APK Client Note (`isSameOriginApiUrl`):** In `js/core.js:112`, `billnawFetch()` only injects auth/tenant/staff headers when requests match `window.location.origin`. Phase 4 patches `isSameOriginApiUrl` + `BILLNAW_API_ORIGIN` alongside explicit CORS allowlisting in `server.js` before shipping bundled `https://localhost` Android APKs.

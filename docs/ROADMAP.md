@@ -46,16 +46,22 @@
 
 ---
 
-## MILESTONE 6: PRODUCTION SCALE, PERSISTENCE & INCREMENTAL MODULARIZATION (APPROVED 2026-12-02)
-Locked via `/grill-me` architectural review on `c1c20be`:
+## MILESTONE 6: CLOUD RUN + CLOUDFLARE PAGES/R2 MIGRATION, PERSISTENCE & MULTI-APP HUB (APPROVED 2026-12-02)
+Locked via 4-Agent Audit + `/grill-me` review (`9f0df4b` -> target migration):
 
-1. **Hosting & Scaling Path (Confirmed):**
-   - [ ] Upgrade Netlify from Free (`300 credits/mo` hard-pause cap) to Personal (`$9/mo`, `1,000` credits) or Pro (`$20/mo`, `3,000` credits, 30-day observability) paired with Firebase Blaze (~$0–$5/mo at low shop counts under daily free quotas of `50K` reads / `20K` writes).
-   - [ ] Defer Cloudflare Workers Paid (`$5/mo`, `10M` req/mo, `$0` egress) + Cloudflare Pages migration until exceeding **20–30 active shops** or approaching Netlify credit ceilings.
-2. **Next Feature Sprint — Culinary Inventory Firestore Persistence (Approved Next):**
-   - [ ] Replace ephemeral in-memory `tenantInventoryStores = new Map()` in `server/inventory-service.js` with Firestore persistence under `/shops/{code}/culinary/*` (or subcollection docs for `materials`, `recipes`, `purchase_orders`, `stock_logs`).
-   - [ ] Lazy-fetch Culinary data **only** when Admin/Manager opens the Culinary tab (`0` extra reads on Waiter / Cashier / Kitchen phones).
-3. **Low-RAM Android & Firestore Cost Optimization (Incremental):**
-   - [ ] Phase 6A: Lazy-load heavy Admin-only scripts (`js/culinary_inventory.js`, `js/dashboard.js`, `js/marketing_inventory.js`) so Waiter/Cashier phones do not download or parse them at boot.
-   - [ ] Phase 6B: Phase out dual-write of full `tables` and `history` arrays on the root `/shops/{code}` document once all active terminals run `v4.5.1+` (~80% snapshot payload reduction on mobile & ~35% write reduction).
-   - [ ] Phase 6C: Incrementally split `js/core.js` (sync engine, cache/IDB helpers, realtime listeners) and consolidate duplicated routes between `server.js` and `netlify/functions/api.js`.
+1. **Phase 1 — Cloud Run (`server.js`) + Culinary Firestore Persistence + Cloudflare Pages (`*.pages.dev`):**
+   - [ ] Persist volatile `tenantInventoryStores` (`Map`) in `server/inventory-service.js` to `/shops/{code}/culinary/*` (lazy-fetched for Admin/Manager only; `0` Waiter reads) so Cloud Run scale-to-zero never drops recipes/materials/POs.
+   - [ ] Add explicit CORS allowlist in `server.js`, create `dist/` client-only build (`npm run build:pages`), add Cloudflare `_headers` (ported from `netlify.toml`), `_redirects`, and same-origin API proxy `functions/api/[[path]].js` -> Cloud Run.
+   - [ ] Register `<project>.pages.dev` in Firebase Authorized Domains and GCP API Key HTTP referrers.
+2. **Phase 2 — Zero-Downtime Netlify `301` & Build Lock (Off-Peak Cutover):**
+   - [ ] Update `netlify.toml` keeping `/api/* -> Cloud Run 200` above `/* -> https://<project>.pages.dev/:splat 301` (preserving in-flight `POST` bodies from cached Chrome PWA tabs) and lock Netlify auto-builds (`0` credits).
+   - [ ] Complete 1-time Email+OTP login on `*.pages.dev` for active PWA shops (cloud Firestore state untouched).
+3. **Phase 3 — Cloudflare R2 (`*.r2.dev`, `\$0.00` Egress) Media & APK Offload + Low-RAM Fixes:**
+   - [ ] Provision `billnaw-public-media` R2 bucket with CORS (`GET`/`HEAD`) and authenticated server S3 upload (`/api/food-images/upload`, `/save`, store logo) using non-guessable UUID WebP keys—fixing inline `data:image/` bloat & `sanitizeMenuItemForStorage` reload wipes.
+   - [ ] Allow `networkResponse.type === 'cors'` in `service-worker.js` for R2 images, fix `chart.umd.min.js?v=3012 -> 3013` in `js/dashboard.js`, lazy-load Admin JS (`culinary_inventory.js`, `dashboard.js`, `marketing_inventory.js`) on Waiter phones, and retire root `tables`/`history` dual writes after `v4.5.1+`.
+4. **Phase 4 — Capacitor Android (`webDir: "dist"`) Release APK:**
+   - [ ] Patch `isSameOriginApiUrl()` in `js/core.js` + `BILLNAW_API_ORIGIN` resolver so `https://localhost` bundled APKs send auth/staff/tenant headers cleanly.
+   - [ ] Install `@capacitor/*`, run `npx cap add android`, update `capacitor.config.json` (`webDir: "dist"`, `*.pages.dev` in `allowNavigation`), build signed release `.apk`, and host APK + `latest.json` (SHA-256) on R2.
+5. **Phase 5 — Multi-App Hub Under One Firebase Project (`abhi-pro-cafe-pos`):**
+   - [ ] Isolate every PWA on its own Cloudflare Pages project (`*.pages.dev` origin prevents `CafePOS_DB`/`localStorage`/`sw.js` collisions).
+   - [ ] Isolate each new app in its own Named Firestore Database + enforce `appId` JWT claim checks in `server/auth-service.js` and `firestore.rules`.
