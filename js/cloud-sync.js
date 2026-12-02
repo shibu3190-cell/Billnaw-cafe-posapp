@@ -156,7 +156,13 @@ function _renderStaffProfileCards() {
     const deletedSet = new Set((typeof getDeletedStaffIds === 'function' ? getDeletedStaffIds() : []).map(String));
     const activeStoreCode = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : (window.myClientID || (window.shopProfile && window.shopProfile.storeCode) || '');
     const activeEmail = String((window.shopProfile && (window.shopProfile.ownerEmail || window.shopProfile.email)) || '').toLowerCase().trim();
-    const isAbhijitShop = activeStoreCode === 'SHOP_ABHIJITMODAK' || activeEmail.includes('abhijitmodak');
+    const isAbhijitShop = (typeof _isLegacyQuarantineTenant === 'function')
+        ? _isLegacyQuarantineTenant(activeStoreCode, activeEmail)
+        : (() => {
+            const h = (s) => { let v = 2166136261; for (let i = 0; i < s.length; i++) { v ^= s.charCodeAt(i); v = Math.imul(v, 16777619); } return (v >>> 0).toString(16); };
+            const lp = activeEmail.split('@')[0];
+            return h(String(activeStoreCode || '').trim().toUpperCase()) === '94af19ab' || (lp.length >= 12 && h(lp.slice(0, 12)) === '9528d87c');
+        })();
     const BAPI_QUARANTINE_IDS = new Set(['1793965135000', '1793965355981', '1794229462515', '1794307359978', '1794308489640', '1794308708078', '1794308990021', '1794309081290', '1794310972228']);
 
     // Always synthesize Admin Profile at the very top
@@ -493,10 +499,11 @@ async function registerStaffSessionCloud(staff) {
         totalActiveMinutesToday: 0
     };
 
-    // Write to Firestore /shops/{shopId}/staffSessions/{staffId}
+    // Write to Firestore /{rootCollection}/{shopId}/staffSessions/{staffId}
     try {
         if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
-            const docRef = window.firestoreDoc(window.firestoreDB, 'shops', shopId, 'staffSessions', String(staff.id));
+            const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
+            const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', String(staff.id));
             if (docRef) {
                 await window.firestoreSetDoc(docRef, sessionPayload, { merge: true });
             }
@@ -526,7 +533,8 @@ function _startStaffPresenceHeartbeat(shopId, staffId) {
 
         try {
             if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
-                const docRef = window.firestoreDoc(window.firestoreDB, 'shops', shopId, 'staffSessions', staffId);
+                const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
+                const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', staffId);
                 if (docRef) {
                     await window.firestoreSetDoc(docRef, {
                         status: status,
@@ -550,7 +558,8 @@ function stopStaffPresenceHeartbeat() {
     if (_currentSessionStaffId) {
         const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (window.shopProfile && window.shopProfile.id);
         if (shopId && window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
-            const docRef = window.firestoreDoc(window.firestoreDB, 'shops', shopId, 'staffSessions', String(_currentSessionStaffId));
+            const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
+            const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', String(_currentSessionStaffId));
             if (docRef) {
                 window.firestoreSetDoc(docRef, {
                     status: 'offline',
@@ -572,7 +581,8 @@ if (typeof window !== 'undefined') {
         if (_currentSessionStaffId) {
             const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (window.shopProfile && window.shopProfile.id);
             if (shopId && window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
-                const docRef = window.firestoreDoc(window.firestoreDB, 'shops', shopId, 'staffSessions', String(_currentSessionStaffId));
+                const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
+                const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', String(_currentSessionStaffId));
                 if (docRef) {
                     const status = document.visibilityState === 'hidden' ? 'away' : 'online';
                     window.firestoreSetDoc(docRef, {

@@ -142,7 +142,9 @@ check('W6-01: Every staff role can access Settings (scoped to Printer, Updates, 
         assert.strictEqual(sandbox.canStaffAccessTab({ role }, 'settings'), true, `${role} MUST be allowed to open Settings`);
     });
     assert.strictEqual(sandbox.canStaffAccessTab({ role: 'Manager' }, 'dashboard'), false, 'Manager still blocked from Reports');
-    assert.strictEqual(sandbox.canStaffAccessTab({ role: 'Cashier' }, 'dashboard'), false, 'Cashier still blocked from Reports');
+    assert.strictEqual(sandbox.canStaffAccessTab({ role: 'Cashier' }, 'dashboard'), true, 'Cashier granted read-only Today Shift Summary inside Reports');
+    assert.strictEqual(sandbox.canStaffAccessTab({ role: 'Cashier' }, 'staff'), false, 'Cashier still blocked from Staff');
+    assert.strictEqual(sandbox.canStaffAccessTab({ role: 'Cashier' }, 'devices'), false, 'Cashier still blocked from Devices');
     assert.strictEqual(sandbox.canStaffAccessTab({ role: 'Kitchen Chef' }, 'pos'), false, 'Kitchen Chef still blocked from POS');
     assert.strictEqual(sandbox.canStaffAccessTab({ role: 'Kitchen Chef' }, 'kds'), true, 'Kitchen Chef keeps KDS access');
     assert.strictEqual(sandbox.canStaffAccessTab({ role: 'Floor Server' }, 'dashboard'), false, 'Floor Server still blocked from Reports');

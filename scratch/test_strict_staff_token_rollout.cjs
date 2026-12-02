@@ -361,15 +361,15 @@ async function run() {
     assert.ok(cloudSyncSrc.includes('openFirstLoginPinModal(targetStaff, enteredPin)'), 'confirmStaffProfilePin must pass enteredPin');
   });
 
-  await test('ST-6: PWA cache version bumped cleanly to v4.4.1 / ?v=3011 with sw parity', () => {
+  await test('ST-6: PWA cache version bumped cleanly to v4.5.0 / ?v=3012 with sw parity', () => {
     const sw = fs.readFileSync(path.join(ROOT, 'service-worker.js'), 'utf8');
     const pubSw = fs.readFileSync(path.join(ROOT, 'public', 'sw.js'), 'utf8');
     const idx = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
     assert.strictEqual(sw, pubSw, 'service-worker.js and public/sw.js must remain byte-identical');
-    assert.ok(sw.includes('billnaw-pos-shell-v4.4.1'), 'CACHE_VERSION must be bumped to v4.4.1');
-    assert.ok(sw.includes("ASSET_VER = '3011'"), 'ASSET_VER must be bumped to 3011');
-    assert.ok(idx.includes('?v=3011'), 'index.html must reference ?v=3011');
-    assert.ok(!idx.includes('?v=3010'), 'index.html must not leave stale ?v=3010 refs');
+    assert.ok(sw.includes('billnaw-pos-shell-v4.5.0'), 'CACHE_VERSION must be bumped to v4.5.0');
+    assert.ok(sw.includes("ASSET_VER = '3012'"), 'ASSET_VER must be bumped to 3012');
+    assert.ok(idx.includes('?v=3012'), 'index.html must reference ?v=3012');
+    assert.ok(!idx.includes('?v=3011'), 'index.html must not leave stale ?v=3011 refs');
   });
 
   const failed = results.filter(r => !r.pass);

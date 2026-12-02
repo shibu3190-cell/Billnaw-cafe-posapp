@@ -152,12 +152,41 @@ async function initFirebaseFromBackend() {
 
     let _firebaseTokenHydrationInFlight = null;
     let _firebaseTokenHydrationLastAttemptAt = 0;
-    let _firebaseTokenBackendReady = true;
+    let _firebaseTokenBackoffMs = 5000;
+    let _firebaseTokenBackoffUntil = 0;
+    let _firebaseTokenRefreshTimer = null;
+    function clearFirebaseTokenRefreshTimer() {
+        if (_firebaseTokenRefreshTimer) {
+            clearTimeout(_firebaseTokenRefreshTimer);
+            _firebaseTokenRefreshTimer = null;
+        }
+    }
+    window.clearFirebaseTokenRefreshTimer = clearFirebaseTokenRefreshTimer;
+    function _recordFirebaseTokenBackoff() {
+        _firebaseTokenBackoffUntil = Date.now() + _firebaseTokenBackoffMs;
+        _firebaseTokenBackoffMs = Math.min(_firebaseTokenBackoffMs * 2, 1800000); // up to 30m cap
+    }
+    function scheduleFirebaseTokenRefresh() {
+        clearFirebaseTokenRefreshTimer();
+        _firebaseTokenRefreshTimer = setTimeout(() => {
+            _firebaseTokenRefreshTimer = null;
+            hydrateFirebaseAuthSessionFromBackend(true).catch(() => false);
+        }, 50 * 60 * 1000);
+        if (typeof _firebaseTokenRefreshTimer?.unref === 'function') {
+            _firebaseTokenRefreshTimer.unref();
+        }
+    }
     async function hydrateFirebaseAuthSessionFromBackend(force = false) {
         if (!auth || typeof signInWithCustomToken !== 'function') return false;
-        if (window._billnawLoggingOut) return false;
-        if (auth.currentUser) return true;
-        if (!_firebaseTokenBackendReady && !force) return false;
+        if (window._billnawLoggingOut) {
+            clearFirebaseTokenRefreshTimer();
+            return false;
+        }
+        if (auth.currentUser && !force) {
+            scheduleFirebaseTokenRefresh();
+            return true;
+        }
+        if (!force && Date.now() < _firebaseTokenBackoffUntil) return false;
         if (_firebaseTokenHydrationInFlight) return _firebaseTokenHydrationInFlight;
         const nowMs = Date.now();
         if (!force && (nowMs - _firebaseTokenHydrationLastAttemptAt) < 15000) return false;
@@ -169,24 +198,36 @@ async function initFirebaseFromBackend() {
         _firebaseTokenHydrationLastAttemptAt = nowMs;
         _firebaseTokenHydrationInFlight = (async () => {
             try {
-                const storeCode = localStorage.getItem('billnaw_store_code') || sessionStorage.getItem('billnaw_store_code') || '';
+                const requestStoreCode = localStorage.getItem('billnaw_store_code') || sessionStorage.getItem('billnaw_store_code') || '';
                 const headers = { 'Authorization': `Bearer ${activeToken}` };
-                if (storeCode) headers['x-store-code'] = storeCode;
+                if (requestStoreCode) headers['x-store-code'] = requestStoreCode;
                 const res = await fetch('/api/auth/firebase-token', { method: 'GET', headers });
-                if (!res || !res.ok) return false;
+                if (!res || !res.ok) {
+                    _recordFirebaseTokenBackoff();
+                    return false;
+                }
                 const data = await res.json();
                 if (data && data.firebaseAuthReady === false) {
-                    _firebaseTokenBackendReady = false;
+                    _recordFirebaseTokenBackoff();
+                    return false;
+                }
+                const currentStoreAfterFetch = localStorage.getItem('billnaw_store_code') || sessionStorage.getItem('billnaw_store_code') || '';
+                if (requestStoreCode && currentStoreAfterFetch && currentStoreAfterFetch !== requestStoreCode) {
                     return false;
                 }
                 if (window._billnawLoggingOut || !(localStorage.getItem('billnaw_auth_token') || sessionStorage.getItem('billnaw_auth_token'))) {
+                    clearFirebaseTokenRefreshTimer();
                     return false;
                 }
                 if (data && data.firebaseAuthReady && data.customToken && isGoogleFirebaseCustomToken(data.customToken)) {
                     await signInWithCustomToken(auth, data.customToken);
+                    _firebaseTokenBackoffMs = 5000;
+                    _firebaseTokenBackoffUntil = 0;
+                    scheduleFirebaseTokenRefresh();
                     return true;
                 }
             } catch (err) {
+                _recordFirebaseTokenBackoff();
                 console.debug('[Firebase Auth] RS256 custom token hydration skipped:', err?.message || err);
             } finally {
                 _firebaseTokenHydrationInFlight = null;
@@ -210,6 +251,9 @@ async function initFirebaseFromBackend() {
                 if (user) {
                     console.log("⚡ Firebase Auth: Active session for", user.email || user.uid);
                     window.currentAuthUser = user;
+                    _firebaseTokenBackoffMs = 5000;
+                    _firebaseTokenBackoffUntil = 0;
+                    scheduleFirebaseTokenRefresh();
                     if (typeof updateCloudStoreTopbar === 'function') {
                         updateCloudStoreTopbar(user.email, true);
                     }

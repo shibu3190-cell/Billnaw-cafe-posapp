@@ -49,12 +49,21 @@ const indexHtml = read('index.html');
 
 // Load ThermalPrinterBridge for live bytecode execution tests
 const bridgeCode = pbjs
-  .replace(/import\s+\{[^}]+\}\s+from\s+['"][^'"]+['"];?/g, 'const successResult = (d) => ({ data: d, error: null }); const errorResult = (c, m) => ({ data: null, error: { code: c, message: m } });')
+  .replace(/import\s+\{[^}]+\}\s+from\s+['"][^'"]+['"];?/g, '')
   .replace(/export\s+const\s+/g, 'const ')
   .replace(/export\s+async\s+function\s+/g, 'async function ')
   .replace(/export\s+function\s+/g, 'function ')
   .replace(/export\s+default\s+[\s\S]*$/g, '');
-const loadBridge = new Function(`${bridgeCode}; return { ThermalPrinterBridge };`);
+const loadBridge = new Function(`
+  const successResult = (d) => ({ data: d, error: null });
+  const errorResult = (c, m) => ({ data: null, error: { code: c, message: m } });
+  const resolveTenantRoot = (code) => {
+    const clean = String(code || '').trim().toUpperCase();
+    return clean.startsWith('SHOP_') ? 'shops' : (clean.startsWith('CAFE_') ? 'cafes' : 'clients');
+  };
+  ${bridgeCode};
+  return { ThermalPrinterBridge };
+`);
 const { ThermalPrinterBridge } = loadBridge();
 
 console.log('\n====================================================');

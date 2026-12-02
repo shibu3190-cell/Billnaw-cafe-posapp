@@ -629,6 +629,11 @@ function syncTableUI() {
             if (cashInput && typeof onCashTenderedChange === 'function') {
                 onCashTenderedChange(cashInput.value);
             }
+        } else {
+            openCheckoutEl.style.display = 'none';
+            if (typeof showToast === 'function') {
+                showToast('Table was settled on another device.', 'info');
+            }
         }
     }
 }
@@ -663,26 +668,21 @@ function bookTable() {
     if (!tInfo) return;
     const currentTableName = (typeof getTableName === 'function') ? getTableName(activeTable) : `Table ${activeTable}`;
 
-    // If table has items, booking/sending KOT updates delta and marks status to 'kot'
+    // If table has items, never pre-stamp printed KOT flags — route through sendToKitchen() so KOT prints/dispatches first
     if (Array.isArray(tInfo.items) && tInfo.items.length > 0) {
         const delta = (typeof computeKotDelta === 'function') ? computeKotDelta(activeTable) : { hasNewItems: true };
         if (delta.hasNewItems) {
-            if (typeof markTableKotItemsPrinted === 'function') {
-                markTableKotItemsPrinted(activeTable);
-            } else {
-                tInfo.kotPrintedMap = tInfo.kotPrintedMap || {};
-                tInfo.items.forEach(item => {
-                    item.qtyKotPrinted = Number(item.qty || item.quantity || 0);
-                    const q = item.qtyKotPrinted;
-                    if (item.id !== undefined) tInfo.kotPrintedMap[String(item.id)] = q;
-                    if (item.name) tInfo.kotPrintedMap[item.name] = q;
-                });
-                tInfo.status = 'kot';
+            if (tInfo.status !== 'kot' && tInfo.status !== 'ready_for_billing' && tInfo.status !== 'served') {
+                tInfo.status = 'saved';
+            }
+            if (typeof sendToKitchen === 'function') {
+                sendToKitchen();
+                return;
             }
             persistTables();
             syncTableUI();
             if (typeof updateCartUI === 'function') updateCartUI();
-            if (typeof showToast === 'function') showToast(`Table ${currentTableName} KOT sent to Kitchen!`, 'success');
+            if (typeof showToast === 'function') showToast(`Table ${currentTableName} saved — send KOT when ready.`, 'info');
             return;
         } else {
             if (typeof showToast === 'function') showToast("KOT already sent for all items.", "info");
@@ -778,6 +778,10 @@ function addToCart(itemId, event) {
     if(!tInfo.savedTime) tInfo.savedTime = Date.now();
     tInfo.updatedAt = Date.now();
     tInfo.clearedAt = null;
+    if (Array.isArray(tInfo.removedItemIds) && menuItem.id !== undefined && menuItem.id !== null) {
+        const addedIdStr = String(menuItem.id);
+        tInfo.removedItemIds = tInfo.removedItemIds.filter(r => String(r) !== addedIdStr);
+    }
     if (typeof _syncTableAddonStateAfterMutation === 'function') {
         _syncTableAddonStateAfterMutation(activeTable, tInfo, menuItem.name, true);
     }
@@ -818,6 +822,12 @@ function modifyQty(itemId, delta, event) {
         const isDishRemoved = item.qty <= 0;
         if (isDishRemoved) {
             tInfo.items = tInfo.items.filter(i => String(i.id) !== String(itemId));
+            const removedIdStr = (item.id !== undefined && item.id !== null) ? String(item.id).trim() : '';
+            if (removedIdStr && removedIdStr !== '__proto__' && removedIdStr !== 'constructor' && removedIdStr !== 'prototype') {
+                const prevRemoved = Array.isArray(tInfo.removedItemIds) ? tInfo.removedItemIds.map(String) : [];
+                if (!prevRemoved.includes(removedIdStr)) prevRemoved.push(removedIdStr);
+                tInfo.removedItemIds = prevRemoved.slice(-50);
+            }
             if (tInfo.kotPrintedMap && typeof tInfo.kotPrintedMap === 'object') {
                 delete tInfo.kotPrintedMap[String(item.id)];
                 if (item.name) delete tInfo.kotPrintedMap[item.name];
@@ -1348,7 +1358,11 @@ function updateCartUI() {
                 const itemImg = item.image || item.image_url || (menuItem && (menuItem.image || menuItem.image_url)) || (typeof getGourmetFoodImage === 'function' ? getGourmetFoodImage(item.name, item.category || (menuItem && menuItem.category)) : '') || '';
                 const fallbackSrc = typeof generateFallbackImage === 'function' ? generateFallbackImage(item.name, item.category || (menuItem && menuItem.category) || '') : 'assets/default-food.png';
                 const finalThumbSrc = itemImg || fallbackSrc;
-                const thumbHtml = `<img src="${finalThumbSrc}" alt="${escapeHtml(item.name)}" class="cart-item-thumb" loading="lazy" data-fallback-src="${fallbackSrc}" onerror="this.onerror=null; this.src=this.dataset.fallbackSrc || 'assets/default-food.png';">`;
+                const safeItemIdAttr = escapeHtml(String(item.id));
+                const safeItemJsArg = JSON.stringify(item.id).replace(/"/g, '&quot;');
+                const finalThumbAttr = escapeHtml(String(finalThumbSrc || ''));
+                const fallbackAttr = escapeHtml(String(fallbackSrc || ''));
+                const thumbHtml = `<img src="${finalThumbAttr}" alt="${escapeHtml(item.name)}" class="cart-item-thumb" loading="lazy" data-fallback-src="${fallbackAttr}" onerror="this.onerror=null; this.src=this.dataset.fallbackSrc || 'assets/default-food.png';">`;
 
                 const printedQty = Number(item.qtyKotPrinted || 0);
                 const orderedQty = Number(item.qty || 0);
@@ -1363,7 +1377,7 @@ function updateCartUI() {
                     }
                 }
 
-                return `<div class="cart-item" data-cart-item-id="${item.id}">
+                return `<div class="cart-item" data-cart-item-id="${safeItemIdAttr}">
                     ${thumbHtml}
                     <div class="cart-item-info">
                         <div class="cart-item-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}${kotBadgeHtml}</div>
@@ -1372,9 +1386,9 @@ function updateCartUI() {
                     <div class="cart-item-right">
                         <span class="cart-item-price">₹ ${itemTotal.toFixed(2)}</span>
                         <div class="qty-pill">
-                            <button type="button" onclick="modifyQty(${item.id}, -1, event)" aria-label="Decrease quantity">-</button>
-                            <span>${item.qty}</span>
-                            <button type="button" onclick="modifyQty(${item.id}, 1, event)" aria-label="Increase quantity">+</button>
+                            <button type="button" onclick="modifyQty(${safeItemJsArg}, -1, event)" aria-label="Decrease quantity">-</button>
+                            <span>${Number(item.qty) || 0}</span>
+                            <button type="button" onclick="modifyQty(${safeItemJsArg}, 1, event)" aria-label="Increase quantity">+</button>
                         </div>
                     </div>
                 </div>`;
@@ -1775,23 +1789,49 @@ function _syncTableAddonStateAfterMutation(tableId, tInfo, itemName, isIncrease)
 }
 
 function markTableKotItemsPrinted(tableId) {
+    const dispatchedItems = (arguments.length > 1) ? arguments[1] : null;
     const tInfo = (typeof tablesInfo !== 'undefined') ? tablesInfo[tableId] : null;
     if (!tInfo || !Array.isArray(tInfo.items)) return;
     tInfo.kotPrintedMap = (tInfo.kotPrintedMap && typeof tInfo.kotPrintedMap === 'object') ? tInfo.kotPrintedMap : {};
-    tInfo.items.forEach(item => {
-        item.qtyKotPrinted = Number(item.qty || item.quantity || 0);
-        const ordered = item.qtyKotPrinted;
-        if (item.id !== undefined && item.id !== null) {
-            tInfo.kotPrintedMap[String(item.id)] = ordered;
-        }
-        if (item.name) {
-            tInfo.kotPrintedMap[item.name] = ordered;
-        }
-    });
+    if (Array.isArray(dispatchedItems) && dispatchedItems.length > 0) {
+        dispatchedItems.forEach(dItem => {
+            if (!dItem || typeof dItem !== 'object') return;
+            const addQty = Number(dItem.qty ?? dItem.quantity ?? 0) || 0;
+            if (addQty <= 0) return;
+            const targetItem = tInfo.items.find(it => it && (
+                (dItem.id !== undefined && it.id !== undefined && String(it.id) === String(dItem.id)) ||
+                (dItem.name && it.name && it.name === dItem.name)
+            ));
+            if (!targetItem) return;
+            const maxQty = Number(targetItem.qty ?? targetItem.quantity ?? 0) || 0;
+            const prevPrinted = Number(targetItem.qtyKotPrinted || 0) || 0;
+            const nextPrinted = Math.min(maxQty, prevPrinted + addQty);
+            targetItem.qtyKotPrinted = nextPrinted;
+            if (targetItem.id !== undefined && targetItem.id !== null) {
+                tInfo.kotPrintedMap[String(targetItem.id)] = nextPrinted;
+            }
+            if (targetItem.name) {
+                tInfo.kotPrintedMap[targetItem.name] = nextPrinted;
+            }
+        });
+    } else {
+        tInfo.items.forEach(item => {
+            item.qtyKotPrinted = Number(item.qty || item.quantity || 0);
+            const ordered = item.qtyKotPrinted;
+            if (item.id !== undefined && item.id !== null) {
+                tInfo.kotPrintedMap[String(item.id)] = ordered;
+            }
+            if (item.name) {
+                tInfo.kotPrintedMap[item.name] = ordered;
+            }
+        });
+    }
     tInfo.status = 'kot';
-    tInfo.addonAddedAt = null;
-    tInfo.addonAddedBy = '';
-    tInfo.lastAddonItemName = '';
+    if (typeof hasUnprintedAddonItems !== 'function' || !hasUnprintedAddonItems(tInfo).hasAddon) {
+        tInfo.addonAddedAt = null;
+        tInfo.addonAddedBy = '';
+        tInfo.lastAddonItemName = '';
+    }
     tInfo.updatedAt = Date.now();
 }
 window.markTableKotItemsPrinted = markTableKotItemsPrinted;
@@ -1852,32 +1892,56 @@ window.computeKotDelta = computeKotDelta;
 let _pendingKotRelayPayload = null;
 let _pendingKotRollbackState = null;
 
+function _commitDispatchedKotState({ targetTable, newKot, currentTableName, notes, kotNo }) {
+    if (typeof getNextUnifiedKotNumber === 'function' && Number.isFinite(Number(kotNo))) {
+        getNextUnifiedKotNumber(Number(kotNo));
+    }
+    try {
+        const raw = localStorage.getItem('billnaw_active_kots');
+        const list = raw ? JSON.parse(raw) : [];
+        const filtered = Array.isArray(list) ? list.filter(k => k && k.kot_id !== newKot.kot_id) : [];
+        filtered.unshift(newKot);
+        localStorage.setItem('billnaw_active_kots', JSON.stringify(filtered.slice(0, 100)));
+    } catch (storageErr) {
+        console.warn('[POS KOT] Failed to save active KOT to local storage:', storageErr);
+        if (typeof showToast === 'function') {
+            showToast("⚠️ Warning: Kitchen ticket could not be cached locally.", "warning");
+        }
+    }
+    if (typeof markTableKotItemsPrinted === 'function') {
+        markTableKotItemsPrinted(targetTable, Array.isArray(newKot?.items) ? newKot.items : null);
+    }
+    if (typeof persistTables === 'function') persistTables();
+    if (typeof syncTableUI === 'function') syncTableUI();
+    if (typeof updateCartUI === 'function') updateCartUI();
+}
+
 function promptKotRelayFallback(kotPayload) {
     _pendingKotRelayPayload = kotPayload;
     const modal = document.getElementById('kotRelayFallbackModal');
     if (modal) {
         modal.style.display = 'flex';
+        if (!modal.dataset.backdropBound) {
+            modal.dataset.backdropBound = '1';
+            modal.addEventListener('click', (ev) => {
+                if (ev.target === modal) cancelKotRelayFallback();
+            });
+        }
     }
 }
 
 function _restorePendingKotRollback(snap, toastMsg) {
     if (!snap) return;
     try {
-        const tbl = (typeof tablesInfo !== 'undefined') ? tablesInfo[snap.activeTable] : null;
-        if (tbl) {
-            tbl.items = snap.items;
-            tbl.kotPrintedMap = snap.kotPrintedMap;
-            tbl.status = snap.status || 'saved';
-            tbl.updatedAt = Date.now();
-        }
-        const rawK = localStorage.getItem('billnaw_active_kots');
-        if (rawK && snap.kotId) {
-            const list = JSON.parse(rawK);
-            if (Array.isArray(list)) {
-                localStorage.setItem('billnaw_active_kots', JSON.stringify(list.filter(k => k && k.kot_id !== snap.kotId)));
+        if (snap.kotId) {
+            const rawK = localStorage.getItem('billnaw_active_kots');
+            if (rawK) {
+                const list = JSON.parse(rawK);
+                if (Array.isArray(list)) {
+                    localStorage.setItem('billnaw_active_kots', JSON.stringify(list.filter(k => k && k.kot_id !== snap.kotId)));
+                }
             }
         }
-        if (typeof persistTables === 'function') persistTables();
         if (typeof syncTableUI === 'function') syncTableUI();
         if (typeof updateCartUI === 'function') updateCartUI();
         if (window.kotUIInstance && typeof window.kotUIInstance.loadKots === 'function') window.kotUIInstance.loadKots();
@@ -1898,7 +1962,7 @@ async function confirmKotRelayFallback() {
     const cloudEnqueue = window.enqueueCloudKotPrintJob || (window.ThermalPrinterBridge && window.ThermalPrinterBridge.enqueueCloudKotPrintJob);
     if (typeof cloudEnqueue !== 'function') {
         _restorePendingKotRollback(rollbackSnap, null);
-        if (typeof showToast === 'function') showToast("Cloud relay unavailable — KOT rolled back for retry.", 'error');
+        if (typeof showToast === 'function') showToast("Cloud relay unavailable — items kept pending for retry.", 'error');
         return;
     }
     try {
@@ -1909,9 +1973,13 @@ async function confirmKotRelayFallback() {
         }
         if (rollbackSnap && rollbackSnap.deferredDispatch) {
             const d = rollbackSnap.deferredDispatch;
-            if (typeof persistTables === 'function') persistTables();
-            if (typeof syncTableUI === 'function') syncTableUI();
-            if (typeof updateCartUI === 'function') updateCartUI();
+            _commitDispatchedKotState({
+                targetTable: d.activeTable,
+                newKot: d.newKot,
+                currentTableName: d.currentTableName,
+                notes: d.notes,
+                kotNo: d.kotNo
+            });
             if (window.kotUIInstance && typeof window.kotUIInstance.handleDispatchKot === 'function') {
                 await window.kotUIInstance.handleDispatchKot(d.currentTableName, d.newKot.items, d.notes || '', d.newKot);
             } else {
@@ -1919,7 +1987,8 @@ async function confirmKotRelayFallback() {
                 if (typeof playKdsAudioChime === 'function') playKdsAudioChime();
             }
             if (typeof posMeshChannel !== 'undefined' && posMeshChannel && typeof posMeshChannel.postMessage === 'function') {
-                try { posMeshChannel.postMessage({ type: 'KOT_DISPATCHED', kot: d.newKot, kotNo: d.kotNo }); } catch(_) {}
+                const sc = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+                try { posMeshChannel.postMessage({ type: 'KOT_DISPATCHED', storeCode: sc || '', kot: d.newKot, kotNo: d.kotNo }); } catch(_) {}
             }
         }
     } catch (err) {
@@ -1955,7 +2024,7 @@ function sendToKitchen() {
         return;
     }
 
-    if (tInfo.status !== 'kot') {
+    if (tInfo.status !== 'kot' && tInfo.status !== 'ready_for_billing' && tInfo.status !== 'served') {
         tInfo.status = 'saved';
     }
     syncTableUI(); 
@@ -2446,14 +2515,14 @@ function onCheckoutTableSelect(newTableNo) {
         toggleCheckoutTablePicker(false);
         if (typeof showToast === 'function') showToast(`Switched checkout to ${toName}`, 'info');
     } else {
-        // Target is vacant, current has no items: switch active table and close checkout modal
+        // Target is vacant, current has no items: close checkout modal first so syncTableUI never thinks active table vanished remotely
+        const modal = document.getElementById('checkoutModal');
+        if (modal) modal.style.display = 'none';
+        toggleCheckoutTablePicker(false);
         activeTable = newTableNo;
         window.activeTable = newTableNo;
         syncTableUI();
         updateCartUI();
-        toggleCheckoutTablePicker(false);
-        const modal = document.getElementById('checkoutModal');
-        if (modal) modal.style.display = 'none';
         if (typeof showToast === 'function') showToast(`Selected ${toName}`, 'info');
     }
 }
@@ -2916,22 +2985,28 @@ async function confirmCheckout() {
         }
         selectedCustomerForOrder = null;
 
-        let stockModified = false;
+        const useAtomicCheckoutPacket = (typeof persistCheckoutPacket === 'function');
         const stockUpdates = {};
-        tInfo.items.forEach(cartItem => { 
-            const mItem = menuItems.find(m => m.id === cartItem.id); 
-            if (mItem && mItem.trackStock) { 
-                mItem.stockQty -= cartItem.qty; 
-                if (mItem.stockQty < 0) mItem.stockQty = 0; 
-                mItem.stock = mItem.stockQty;
-                mItem.updatedAt = Date.now();
-                stockUpdates[String(mItem.id)] = mItem.stockQty;
+        const stockDeltas = {};
+        const stockUpdatedAt = Date.now();
+        let stockModified = false;
+        tInfo.items.forEach(cartItem => {
+            const mItem = menuItems.find(m => m && String(m.id) === String(cartItem.id));
+            if (mItem && mItem.trackStock) {
+                const qtySold = Number(cartItem.qty ?? cartItem.quantity ?? 0) || 0;
+                const newStock = Math.max(0, (Number(mItem.stockQty) || 0) - qtySold);
+                mItem.stockQty = newStock;
+                mItem.stock = newStock;
+                mItem.updatedAt = stockUpdatedAt;
+                const idKey = String(mItem.id);
+                stockUpdates[idKey] = newStock;
+                stockDeltas[idKey] = { delta: -qtySold, fallbackQty: newStock };
                 stockModified = true;
-            } 
+            }
         });
         if (stockModified) {
             if (typeof persistMenuStockDelta === 'function') {
-                persistMenuStockDelta(stockUpdates);
+                persistMenuStockDelta(stockUpdates, { skipSync: useAtomicCheckoutPacket });
             } else if (typeof idb !== 'undefined' && idb.set) {
                 idb.set('cafe_menu', menuItems);
             }
@@ -2953,11 +3028,12 @@ async function confirmCheckout() {
             _tablePersistDebounceTimer = null;
         }
         const settledAtTs = Date.now();
-        tablesInfo[activeTable] = { items: [], status: 'empty', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, clearedAt: settledAtTs, updatedAt: settledAtTs }; 
-        persistTables();
+        tablesInfo[activeTable] = { items: [], status: 'empty', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, clearedAt: settledAtTs, updatedAt: settledAtTs, lastOrderId: newOrder.id }; 
+        persistTables({ skipSync: useAtomicCheckoutPacket });
         if (cModal) cModal.style.display = 'none'; 
 
         // Mark any active KOT for this settled table as SERVED and clear from KDS
+        let updatedKotListForPacket = null;
         try {
             const currentTName = typeof getTableName === 'function' ? getTableName(activeTable) : `Table ${activeTable}`;
             const rawKots = localStorage.getItem('billnaw_active_kots');
@@ -2979,6 +3055,7 @@ async function confirmCheckout() {
                     }
                 });
                 if (changed) {
+                    updatedKotListForPacket = kotList;
                     localStorage.setItem('billnaw_active_kots', JSON.stringify(kotList));
                     window.dispatchEvent(new CustomEvent('billnaw:kot-status-changed', { detail: { table: currentTName, status: 'SERVED' } }));
                 }
@@ -3004,9 +3081,27 @@ async function confirmCheckout() {
         showToast(isOfflineNow
             ? `✅ Bill #${generatedBillNo} saved locally (Offline — will auto-sync).`
             : "✅ Payment recorded & Table cleared.");
-        // Persist bill to local offline ledger + IndexedDB + cloud sync BEFORE opening WhatsApp
-        // so low-RAM Android tab suspension during external WhatsApp handoff can never lose a paid bill.
-        persistHistoryFirebase(newOrder);
+        // Persist atomic checkout packet (table clear + bill + stockDeltas + kots) BEFORE opening WhatsApp
+        // or thermal print dialog so low-RAM Android tab suspension never drops table clear or stock deduction.
+        let checkoutSyncPromise = null;
+        if (useAtomicCheckoutPacket) {
+            checkoutSyncPromise = persistCheckoutPacket({
+                tableId: activeTable,
+                tableData: { ...tablesInfo[activeTable], status: 'cleared', lastOrderId: newOrder.id },
+                newOrder,
+                stockDeltas: stockModified ? stockDeltas : undefined,
+                kots: updatedKotListForPacket || undefined
+            });
+            persistHistoryFirebase(newOrder, { skipBackendSync: true });
+        } else {
+            checkoutSyncPromise = persistHistoryFirebase(newOrder);
+        }
+        if (checkoutSyncPromise && typeof checkoutSyncPromise.then === 'function') {
+            await Promise.race([
+                checkoutSyncPromise.catch(() => false),
+                new Promise(resolve => setTimeout(resolve, 1200))
+            ]);
+        }
         let waOpenedOnCheckout = false;
         if (resolvedCustomerPhone && typeof openWhatsAppBillLink === 'function' && typeof formatOrderBillWhatsAppText === 'function') {
             const waOpenRes = openWhatsAppBillLink(resolvedCustomerPhone, formatOrderBillWhatsAppText(newOrder), generatedBillNo);
@@ -4141,8 +4236,10 @@ function peekNextKotNumber() {
 }
 window.peekNextKotNumber = peekNextKotNumber;
 
-function getNextUnifiedKotNumber() {
-    const nextKot = peekNextKotNumber();
+function getNextUnifiedKotNumber(reservedKotNo = null) {
+    const peeked = peekNextKotNumber();
+    const resNum = Number(reservedKotNo);
+    const nextKot = (Number.isFinite(resNum) && resNum > 0) ? Math.max(peeked, Math.floor(resNum)) : peeked;
     try {
         localStorage.setItem('billnaw_last_kot_no', String(nextKot));
         if (typeof shopProfile !== 'undefined' && shopProfile) {
@@ -4156,6 +4253,13 @@ function getNextUnifiedKotNumber() {
     return nextKot;
 }
 window.getNextUnifiedKotNumber = getNextUnifiedKotNumber;
+
+function _resolveKotRelayMode() {
+    const explicit = (typeof localStorage !== 'undefined') ? localStorage.getItem('billnaw_kot_relay_mode') : null;
+    if (explicit) return explicit;
+    const isAuthLiveShop = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'authenticated');
+    return isAuthLiveShop ? 'ASK_ON_FAILURE' : 'LOCAL_ONLY';
+}
 
 /**
  * Non-Blocking Kitchen Order Ticket (KOT) Generator
@@ -4211,7 +4315,7 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
     }
     if (window.ThermalPrinterBridge && typeof window.ThermalPrinterBridge.routePrintJob === 'function') {
         try {
-            const relayModePref = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_kot_relay_mode') : null) || 'ASK_ON_FAILURE';
+            const relayModePref = _resolveKotRelayMode();
             const canUseCloudRelay = Boolean(
                 relayModePref !== 'LOCAL_ONLY' &&
                 (typeof promptKotRelayFallback === 'function' || typeof window.enqueueCloudKotPrintJob === 'function' || typeof window.ThermalPrinterBridge.enqueueCloudKotPrintJob === 'function')
@@ -4229,7 +4333,7 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
 
             // If routeResult indicates failure to print (e.g. printer disconnected or out of range)
             if (routeResult && !routeResult.success) {
-                const relayMode = localStorage.getItem('billnaw_kot_relay_mode') || 'ASK_ON_FAILURE';
+                const relayMode = _resolveKotRelayMode();
                 if (relayMode === 'ASK_ON_FAILURE' && typeof promptKotRelayFallback === 'function') {
                     if (typeof document !== 'undefined' && document.body && document.body.classList) document.body.classList.remove('printing-kot');
                     promptKotRelayFallback(kotJobPayload);
@@ -4237,7 +4341,7 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
                 }
 
                 const cloudEnqueue = window.enqueueCloudKotPrintJob || (window.ThermalPrinterBridge && window.ThermalPrinterBridge.enqueueCloudKotPrintJob);
-                if (typeof cloudEnqueue === 'function') {
+                if (relayMode !== 'LOCAL_ONLY' && typeof cloudEnqueue === 'function') {
                     try {
                         const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || shopProfile?.id || 'default_shop';
                         const enqueueRes = await cloudEnqueue(kotJobPayload, { shopId });
@@ -4270,7 +4374,7 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
         ? (window.posPrinters?.printer1?.characteristic || printCharacteristic || window.posPrinters?.printer2?.characteristic)
         : (window.posPrinters?.printer2?.characteristic || window.posPrinters?.printer1?.characteristic || printCharacteristic);
     if (!targetKotChar) {
-        const relayMode = localStorage.getItem('billnaw_kot_relay_mode') || 'ASK_ON_FAILURE';
+        const relayMode = _resolveKotRelayMode();
         if (relayMode === 'ASK_ON_FAILURE' && typeof promptKotRelayFallback === 'function') {
             if (typeof document !== 'undefined' && document.body && document.body.classList) document.body.classList.remove('printing-kot');
             promptKotRelayFallback(kotJobPayload);
@@ -4279,7 +4383,7 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
 
         // No local printer connection: Attempt Distributed Cloud Print Relay fallback
         const cloudEnqueue = window.enqueueCloudKotPrintJob || (window.ThermalPrinterBridge && window.ThermalPrinterBridge.enqueueCloudKotPrintJob);
-        if (typeof cloudEnqueue === 'function') {
+        if (relayMode !== 'LOCAL_ONLY' && typeof cloudEnqueue === 'function') {
             try {
                 const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || shopProfile?.id || 'default_shop';
                 const enqueueRes = await cloudEnqueue(kotJobPayload, { shopId });
@@ -4307,7 +4411,8 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
         const kotItems = document.getElementById('printKotItems');
         if (kotItems) kotItems.innerHTML = itemsHtml;
         await executeHtmlPrint('print-kot');
-        return;
+        if (typeof document !== 'undefined' && document.body && document.body.classList) document.body.classList.remove('printing-kot');
+        return { success: true, method: 'BROWSER_DIALOG' };
     }
 
     const ESC = '\x1B'; const GS = '\x1D'; const INIT = ESC + '@'; const ALIGN_CENTER = ESC + 'a\x01'; const ALIGN_LEFT = ESC + 'a\x00'; const BOLD_ON = ESC + 'E\x01'; const BOLD_OFF = ESC + 'E\x00'; const DOUBLE_SIZE = GS + '!\x11'; const NORMAL_SIZE = GS + '!\x00'; const FEED_AND_CUT = '\x0A\x0A\x0A\x0A' + GS + 'V\x42\x00'; 
@@ -4360,6 +4465,7 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
             }
         }
         showToast("❌ KOT Print Failed."); 
+        return { success: false, data: { failed: true } };
     }
 }
 window.sendKotToPrinter = sendKotToPrinter;
@@ -4762,7 +4868,6 @@ async function printKitchenTicket() {
     }
 
     const btn = document.querySelector('#kotModal .btn-warning'); 
-    let didAttemptExecution = false;
     try {
         let tInfo = (typeof tablesInfo !== 'undefined') ? tablesInfo[activeTable] : null;
         const currentTableName = (typeof getTableName === 'function') ? getTableName(activeTable) : String(activeTable || 1);
@@ -4778,7 +4883,6 @@ async function printKitchenTicket() {
             return;
         }
 
-        didAttemptExecution = true;
         if (btn) {
             btn.disabled = true; 
             btn.innerHTML = (window.posPrinters?.printer2?.characteristic || window.posPrinters?.printer1?.characteristic || printCharacteristic)
@@ -4786,7 +4890,7 @@ async function printKitchenTicket() {
                 : '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px; vertical-align: middle;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg><span>Generating KOT...</span>';
         }
 
-        const kotNo = (typeof getNextUnifiedKotNumber === 'function') ? getNextUnifiedKotNumber() : 1;
+        const kotNo = (typeof peekNextKotNumber === 'function') ? peekNextKotNumber() : 1;
         const rawDev = (typeof getOrCreateDeviceId === 'function')
             ? getOrCreateDeviceId()
             : (typeof localStorage !== 'undefined' ? (localStorage.getItem('billnaw_device_id') || '') : '');
@@ -4798,20 +4902,6 @@ async function printKitchenTicket() {
             ? delta.deltaItems.map(it => ({ ...it }))
             : (tInfo?.items || []).map(it => ({ ...it }));
 
-        // Capture rollback state before marking printed in case Print Relay prompt is cancelled
-        _pendingKotRollbackState = tInfo ? {
-            activeTable,
-            kotId,
-            items: JSON.parse(JSON.stringify(tInfo.items || [])),
-            kotPrintedMap: JSON.parse(JSON.stringify(tInfo.kotPrintedMap || {})),
-            status: tInfo.status || 'saved'
-        } : null;
-
-        // Stamp qtyKotPrinted & kotPrintedMap synchronously BEFORE awaiting printer/dialog to prevent snapshot race
-        if (typeof markTableKotItemsPrinted === 'function') {
-            markTableKotItemsPrinted(activeTable);
-        }
-
         const newKot = {
             kot_id: kotId,
             kotNumber: kotNo,
@@ -4821,6 +4911,7 @@ async function printKitchenTicket() {
             table_id: currentTableName,
             tableNo: currentTableName,
             items: kotItemsToDispatch.map(it => ({
+                id: it.id,
                 name: it.name,
                 quantity: it.qty || it.quantity || 1,
                 notes: it.notes || '',
@@ -4831,43 +4922,44 @@ async function printKitchenTicket() {
             updated_at: new Date().toISOString()
         };
 
-        // Always persist to billnaw_active_kots immediately (deduplicated by kot_id)
-        try {
-            const raw = localStorage.getItem('billnaw_active_kots');
-            const list = raw ? JSON.parse(raw) : [];
-            const filtered = Array.isArray(list) ? list.filter(k => k && k.kot_id !== kotId) : [];
-            filtered.unshift(newKot);
-            localStorage.setItem('billnaw_active_kots', JSON.stringify(filtered.slice(0, 100)));
-        } catch (storageErr) {
-            console.warn('[POS KOT] Failed to save active KOT to local storage:', storageErr);
-            if (typeof showToast === 'function') {
-                showToast("⚠️ Warning: Kitchen ticket could not be cached locally.", "warning");
+        // Store deferred commit state WITHOUT pre-stamping kotPrintedMap or billnaw_active_kots before print/relay confirms
+        _pendingKotRollbackState = {
+            activeTable,
+            kotId,
+            deferredDispatch: {
+                activeTable,
+                currentTableName,
+                newKot,
+                kotNo,
+                notes: (tablesInfo[activeTable]?.notes || '')
             }
-        }
+        };
 
         const kotSendRes = await sendKotToPrinter(currentTableName, kotItemsToDispatch, { isAddon: delta.isAddon, kotHeader, kotNumber: kotNo, kotNo: kotNo, kotId: kotId, kotDisplayNo: kotDisplayNo });
         if (kotSendRes && kotSendRes.prompted) {
-            if (_pendingKotRollbackState) {
-                _pendingKotRollbackState.deferredDispatch = {
-                    currentTableName,
-                    newKot,
-                    kotNo,
-                    notes: (tablesInfo[activeTable]?.notes || '')
-                };
-            }
             const kotModal = document.getElementById('kotModal');
             if (kotModal) kotModal.style.display = 'none';
             return;
         }
         _pendingKotRollbackState = null;
 
-        // Re-verify qtyKotPrinted & kotPrintedMap on live tablesInfo[activeTable] after printer/dialog resolves
-        if (typeof markTableKotItemsPrinted === 'function') {
-            markTableKotItemsPrinted(activeTable);
+        if (kotSendRes && (kotSendRes.success === false || (kotSendRes.data && (kotSendRes.data.cancelled || kotSendRes.data.failed)))) {
+            if (kotSendRes.data && kotSendRes.data.cancelled && typeof showToast === 'function') {
+                showToast('KOT print cancelled — items remain pending for next KOT.', 'info');
+            }
+            const kotModal = document.getElementById('kotModal');
+            if (kotModal) kotModal.style.display = 'none';
+            return;
         }
-        persistTables();
-        syncTableUI();
-        if (typeof updateCartUI === 'function') updateCartUI();
+
+        // Confirmed print / dispatch: now persist billnaw_active_kots & stamp qtyKotPrinted / kotPrintedMap
+        _commitDispatchedKotState({
+            targetTable: activeTable,
+            newKot,
+            currentTableName,
+            notes: (tablesInfo[activeTable]?.notes || ''),
+            kotNo
+        });
 
         if (window.kotUIInstance && typeof window.kotUIInstance.handleDispatchKot === 'function') {
             await window.kotUIInstance.handleDispatchKot(currentTableName, newKot.items, (tablesInfo[activeTable]?.notes || ''), newKot);
@@ -4878,7 +4970,8 @@ async function printKitchenTicket() {
 
         // Broadcast to multi-terminal mesh
         if (typeof posMeshChannel !== 'undefined' && posMeshChannel && typeof posMeshChannel.postMessage === 'function') {
-            try { posMeshChannel.postMessage({ type: 'KOT_DISPATCHED', kot: newKot, kotNo: kotNo }); } catch(e) {
+            const sc = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+            try { posMeshChannel.postMessage({ type: 'KOT_DISPATCHED', storeCode: sc || '', kot: newKot, kotNo: kotNo }); } catch(e) {
                 console.warn('[POS KOT] posMeshChannel dispatch warning:', e);
             }
         }
@@ -4894,22 +4987,11 @@ async function printKitchenTicket() {
             btn.disabled = false; 
             btn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px; vertical-align: middle;"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg><span class="btn-text">Print KOT</span>'; 
         }
-        if (!didAttemptExecution) {
-            if (typeof _isKotDispatchInFlight !== 'undefined') _isKotDispatchInFlight = false;
-            if (typeof window !== 'undefined') {
-                window._isKotDispatchInFlight = false;
-                window._kotDispatchStartedAt = 0;
-                window.dispatchEvent(new CustomEvent('billnaw:kot-dispatched'));
-            }
-        } else {
-            setTimeout(() => {
-                if (typeof _isKotDispatchInFlight !== 'undefined') _isKotDispatchInFlight = false;
-                if (typeof window !== 'undefined') {
-                    window._isKotDispatchInFlight = false;
-                    window._kotDispatchStartedAt = 0;
-                    window.dispatchEvent(new CustomEvent('billnaw:kot-dispatched'));
-                }
-            }, 800);
+        if (typeof _isKotDispatchInFlight !== 'undefined') _isKotDispatchInFlight = false;
+        if (typeof window !== 'undefined') {
+            window._isKotDispatchInFlight = false;
+            window._kotDispatchStartedAt = 0;
+            window.dispatchEvent(new CustomEvent('billnaw:kot-dispatched'));
         }
     }
 }
@@ -5737,22 +5819,25 @@ function renderCatalogTile(item) {
         ? `<div class="stock-badge low">${item.stockQty} left</div>` 
         : (item.trackStock && item.stockQty > 5 ? `<div class="stock-badge">${item.stockQty} left</div>` : '');
 
+    const safeItemJsArg = JSON.stringify(item.id).replace(/"/g, '&quot;');
+    const safeThumbAttr = escapeHtml(String(thumbSrc || ''));
+    const safeFallbackAttr = escapeHtml(String(fallbackSrc || ''));
     return `
-    <div class="menu-card clean-item-card" onclick="addToCart(${item.id}, event)">
+    <div class="menu-card clean-item-card" onclick="addToCart(${safeItemJsArg}, event)">
         <div class="card-img-wrapper">
-            <img src="${thumbSrc}" class="card-img" alt="${escapeHtml(item.name)}" loading="lazy" data-fallback-src="${fallbackSrc}" onerror="this.onerror=null; this.src=this.dataset.fallbackSrc || 'assets/default-food.png';">
+            <img src="${safeThumbAttr}" class="card-img" alt="${escapeHtml(item.name)}" loading="lazy" data-fallback-src="${safeFallbackAttr}" onerror="this.onerror=null; this.src=this.dataset.fallbackSrc || 'assets/default-food.png';">
             ${popularBadge}
             ${stockBadge}
         </div>
         <div class="card-content">
             <div class="card-top-row">
                 <span class="cat-label">${escapeHtml(item.category || 'General')}</span>
-                ${item.trackStock && item.stockQty > 0 ? `<span class="stock-pill">+${item.stockQty}pc</span>` : ''}
+                ${item.trackStock && item.stockQty > 0 ? `<span class="stock-pill">+${Number(item.stockQty) || 0}pc</span>` : ''}
             </div>
             <div class="name">${escapeHtml(item.name)}</div>
             <div class="card-bottom-row">
                 <div class="card-price-col">
-                    <span class="price">₹ ${item.price}</span>
+                    <span class="price">₹ ${Number(item.price) || 0}</span>
                 </div>
             </div>
         </div>
@@ -5792,16 +5877,20 @@ function renderPosSearchSuggestions(query, targetElementId = 'posSearchSuggestio
         container.style.display = 'block';
         return;
     }
+    const safeTargetIdJs = (typeof targetElementId === 'string') ? JSON.stringify(targetElementId).replace(/"/g, '&quot;') : '""';
     container.innerHTML = matches.map(item => {
         const thumbSrc = item.image || item.image_url || (typeof generateFallbackImage === 'function' ? generateFallbackImage(item.name, item.category) : 'assets/default-food.png');
         const fallbackSrc = typeof generateFallbackImage === 'function' ? generateFallbackImage(item.name, item.category || '') : 'assets/default-food.png';
-        return `<div class="pos-search-suggestion-item" onclick="addToCart(${item.id}, event); if(document.getElementById('${targetElementId}')) document.getElementById('${targetElementId}').style.display='none';" style="display: flex; align-items: center; gap: 10px; padding: 8px 12px; cursor: pointer; border-bottom: 1px solid var(--border-subtle);">
-            <img src="${thumbSrc}" class="suggestion-thumb" alt="${escapeHtml(item.name)}" loading="lazy" data-fallback-src="${fallbackSrc}" onerror="this.onerror=null; this.src=this.dataset.fallbackSrc || 'assets/default-food.png';" style="width: 32px; height: 32px; border-radius: 6px; object-fit: cover; flex-shrink: 0;">
+        const safeIdJs = JSON.stringify(item.id).replace(/"/g, '&quot;');
+        const safeThumb = escapeHtml(String(thumbSrc || ''));
+        const safeFallback = escapeHtml(String(fallbackSrc || ''));
+        return `<div class="pos-search-suggestion-item" onclick="addToCart(${safeIdJs}, event); if(${safeTargetIdJs} && document.getElementById(${safeTargetIdJs})) document.getElementById(${safeTargetIdJs}).style.display='none';" style="display: flex; align-items: center; gap: 10px; padding: 8px 12px; cursor: pointer; border-bottom: 1px solid var(--border-subtle);">
+            <img src="${safeThumb}" class="suggestion-thumb" alt="${escapeHtml(item.name)}" loading="lazy" data-fallback-src="${safeFallback}" onerror="this.onerror=null; this.src=this.dataset.fallbackSrc || 'assets/default-food.png';" style="width: 32px; height: 32px; border-radius: 6px; object-fit: cover; flex-shrink: 0;">
             <div style="flex: 1; min-width: 0;">
                 <div style="font-size: 13px; font-weight: 700; color: var(--text-dark); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(item.name)}</div>
                 <div style="font-size: 11px; color: var(--text-muted);">${escapeHtml(item.category || '')}</div>
             </div>
-            <div style="font-size: 13px; font-weight: 800; color: #143832;">₹ ${item.price}</div>
+            <div style="font-size: 13px; font-weight: 800; color: #143832;">₹ ${Number(item.price) || 0}</div>
         </div>`;
     }).join('');
     container.style.display = 'block';

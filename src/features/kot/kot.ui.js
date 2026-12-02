@@ -146,31 +146,33 @@ export class KotUI {
       const timerColor = elapsedMins > 15 ? '#DC2626' : (elapsedMins > 8 ? '#D97706' : '#059669');
       const timerText = elapsedMins <= 0 ? 'Just now' : `${elapsedMins}m ago`;
 
+      const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
       const itemsList = (kot.items || []).map(it => `
         <div class="kot-item-row">
-          <span class="kot-item-qty">${it.quantity || it.qty || 1}x</span>
-          <span class="kot-item-name">${it.name || it.item_name || 'Item'}</span>
-          ${it.notes ? `<span class="kot-item-note">(${it.notes})</span>` : ''}
+          <span class="kot-item-qty">${Number(it.quantity || it.qty || 1) || 1}x</span>
+          <span class="kot-item-name">${esc(it.name || it.item_name || 'Item')}</span>
+          ${it.notes ? `<span class="kot-item-note">(${esc(it.notes)})</span>` : ''}
         </div>
       `).join('');
 
-      const displayNo = kot.kotDisplayNo || `#${kot.kot_id}`;
+      const displayNo = esc(kot.kotDisplayNo || `#${kot.kot_id}`);
       const addonBadge = kot.isAddon ? `<span class="kot-addon-badge" style="font-size:10px; font-weight:800; padding:2px 6px; border-radius:6px; background:#FEF3C7; color:#B45309; border:1px solid #FDE68A;">ADD-ON</span>` : '';
+      const safeStatusCls = esc(String(kot.status || 'pending').toLowerCase().replace(/[^a-z0-9_-]/g, ''));
 
       return `
-        <div class="kot-card kot-status-${(kot.status || 'pending').toLowerCase()}" data-kot-id="${kot.kot_id}">
+        <div class="kot-card kot-status-${safeStatusCls}" data-kot-id="${esc(kot.kot_id)}">
           <div class="kot-card-header">
             <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
               <span class="kot-title">${displayNo}</span>
-              <span class="kot-table-badge">${kot.table_id}</span>
+              <span class="kot-table-badge">${esc(kot.table_id)}</span>
               ${addonBadge}
             </div>
-            <span class="kot-timer-pill" style="font-size: 11px; font-weight: 700; color: ${timerColor}; background: rgba(0,0,0,0.04); padding: 2px 6px; border-radius: 4px;">${timerText}</span>
+            <span class="kot-timer-pill" style="font-size: 11px; font-weight: 700; color: ${timerColor}; background: rgba(0,0,0,0.04); padding: 2px 6px; border-radius: 4px;">${esc(timerText)}</span>
           </div>
           <div class="kot-card-items">${itemsList}</div>
-          ${kot.special_instructions ? `<div class="kot-special-note" style="font-size: 11px; color: #B45309; background: #FFFBEB; padding: 4px 8px; border-radius: 6px; margin-bottom: 8px;">Note: ${kot.special_instructions}</div>` : ''}
+          ${kot.special_instructions ? `<div class="kot-special-note" style="font-size: 11px; color: #B45309; background: #FFFBEB; padding: 4px 8px; border-radius: 6px; margin-bottom: 8px;">Note: ${esc(kot.special_instructions)}</div>` : ''}
           <div class="kot-card-footer">
-            <span class="kot-status-badge">${kot.status}</span>
+            <span class="kot-status-badge">${esc(kot.status)}</span>
             <div class="kot-actions">
               ${kot.status === 'PENDING' ? `<button type="button" class="kot-action-btn btn-prep" data-action="prep">Prep</button>` : ''}
               ${kot.status === 'PREPARING' ? `<button type="button" class="kot-action-btn btn-ready" data-action="ready">Ready</button>` : ''}

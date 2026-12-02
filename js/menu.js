@@ -911,7 +911,11 @@ async function refreshAiMenuQuotaPill() {
                              '';
         const authToken = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_auth_token') : null) ||
                           (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_auth_token') : null);
-        if (!activeShopId || !authToken) return;
+        const isTerminalLockedNow = (typeof window !== 'undefined' && window.isTerminalLocked) ||
+            (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true');
+        const staffToken = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_staff_token') : null) ||
+                           (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_staff_token') : null);
+        if (!activeShopId || !authToken || isTerminalLockedNow || !staffToken) return;
         const now = Date.now();
         if (!force && activeShopId === _lastAiQuotaShopId && (now - _lastAiQuotaFetchAt) < 60000) {
             return;
@@ -1127,7 +1131,7 @@ function toggleStockUnlimited() {
     const itemName = activeAdjustingItem.name || 'Item';
     activeAdjustingItem.trackStock = false;
     activeAdjustingItem.updatedAt = Date.now();
-    persistMenu();
+    persistMenu({ stockModifiedIds: [] });
     renderMenuUI();
     if (typeof renderMenuCatalogUI === 'function') renderMenuCatalogUI();
     closeQuickAdjustStockModal();
@@ -1156,12 +1160,14 @@ function saveQuickStockAdjustment() {
     activeAdjustingItem.trackStock = true;
     activeAdjustingItem.stockQty = isNaN(newQty) ? 0 : Math.max(0, newQty);
     activeAdjustingItem.stock = activeAdjustingItem.stockQty;
-    activeAdjustingItem.updatedAt = Date.now();
+    const adjustTs = Date.now();
+    activeAdjustingItem.updatedAt = adjustTs;
+    activeAdjustingItem.stockUpdatedAt = adjustTs;
 
     const itemName = activeAdjustingItem.name || 'Item';
     const finalQty = activeAdjustingItem.stockQty;
 
-    persistMenu();
+    persistMenu({ stockModifiedIds: [String(activeAdjustingItem.id)] });
     renderMenuUI();
     if (typeof renderMenuCatalogUI === 'function') renderMenuCatalogUI();
     closeQuickAdjustStockModal();
@@ -1745,6 +1751,7 @@ window.closeAddMenuItemModal = closeAddMenuItemModal;
 function openAddMenuItemModal() {
     if (!_requireMenuPermission('add menu items', () => openAddMenuItemModal())) return;
     editingMenuItemId = null; 
+    if (typeof window !== 'undefined') window._editingInitialStockSnapshot = null;
     renderCategoryDropdown();
     document.getElementById('menuFormTitle').innerText = "Add New Menu Item"; 
     document.getElementById('addMenuBtn').innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px; vertical-align: middle;"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg><span>Save Item</span>';
@@ -1820,10 +1827,18 @@ function editMenuItem(id) {
         if (gstEl) gstEl.value = item.gstRate || 0;
         const trackStockEl = document.getElementById('newItemTrackStock');
         if (trackStockEl) trackStockEl.checked = item.trackStock || false; 
+        const initialStockVal = (item.stockQty !== undefined && item.stockQty !== null) ? Number(item.stockQty) : (item.stock !== undefined && item.stock !== null ? Number(item.stock) : 0);
+        if (typeof window !== 'undefined') {
+            window._editingInitialStockSnapshot = {
+                id: String(item.id),
+                trackStock: Boolean(item.trackStock),
+                stockQty: Number.isFinite(initialStockVal) ? initialStockVal : 0
+            };
+        }
         const stockEl = document.getElementById('newItemStock');
         if (stockEl) {
             stockEl.style.display = item.trackStock ? 'block' : 'none'; 
-            stockEl.value = item.stockQty || '';
+            stockEl.value = (item.stockQty !== undefined && item.stockQty !== null) ? String(item.stockQty) : (item.stock !== undefined && item.stock !== null ? String(item.stock) : '');
         }
 
         // Context fields
@@ -1923,22 +1938,38 @@ function addMenuItem(bypassRoleCheck = false) {
             approved: true
         };
 
+        let stockModifiedIdsForSave = null;
         if (editingMenuItemId) {
             let index = (Array.isArray(menuItems) ? menuItems : []).findIndex(i => String(i.id) === String(editingMenuItemId));
             if (index === -1) {
                 index = (Array.isArray(menuItems) ? menuItems : []).findIndex(i => i.name && i.name.trim().toLowerCase() === name.toLowerCase());
             }
             if(index > -1) { 
+                const existingItem = menuItems[index];
+                const editSnap = (typeof window !== 'undefined') ? window._editingInitialStockSnapshot : null;
+                const stockUnchangedInModal = Boolean(
+                    editSnap &&
+                    String(editSnap.id) === String(existingItem.id) &&
+                    Boolean(trackStock) === Boolean(editSnap.trackStock) &&
+                    Number(stockQty) === Number(editSnap.stockQty)
+                );
+                const liveQtyNow = (existingItem.stockQty !== undefined && existingItem.stockQty !== null)
+                    ? Number(existingItem.stockQty)
+                    : (existingItem.stock !== undefined && existingItem.stock !== null ? Number(existingItem.stock) : stockQty);
+                const preservedStockQty = stockUnchangedInModal && trackStock ? liveQtyNow : stockQty;
+                stockModifiedIdsForSave = stockUnchangedInModal ? [] : [String(existingItem.id || editingMenuItemId)];
                 menuItems[index] = {
-                    ...menuItems[index],
-                    id: menuItems[index].id || editingMenuItemId,
+                    ...existingItem,
+                    id: existingItem.id || editingMenuItemId,
                     name,
                     category,
                     price,
                     gstRate,
                     trackStock,
-                    stockQty,
-                    stock: stockQty,
+                    stockQty: preservedStockQty,
+                    stock: preservedStockQty,
+                    stockUpdatedAt: stockUnchangedInModal ? (Number(existingItem.stockUpdatedAt || 0) || 0) : now,
+                    ...(stockUnchangedInModal ? { _stockUnchanged: true } : {}),
                     cuisine,
                     servingStyle,
                     dietary,
@@ -1953,6 +1984,7 @@ function addMenuItem(bypassRoleCheck = false) {
                 savedDishId = menuItems[index].id;
             } else {
                 savedDishId = editingMenuItemId || now;
+                stockModifiedIdsForSave = trackStock ? [String(savedDishId)] : [];
                 menuItems.push({
                     id: savedDishId,
                     name,
@@ -1962,6 +1994,7 @@ function addMenuItem(bypassRoleCheck = false) {
                     trackStock,
                     stockQty,
                     stock: stockQty,
+                    stockUpdatedAt: trackStock ? now : 0,
                     cuisine,
                     servingStyle,
                     dietary,
@@ -2040,7 +2073,10 @@ function addMenuItem(bypassRoleCheck = false) {
             localStorage.setItem('billnaw_menu_customized', 'true');
         }
         window.menuItems = menuItems;
-        persistMenu(); 
+        persistMenu(Array.isArray(stockModifiedIdsForSave) ? { stockModifiedIds: stockModifiedIdsForSave } : { stockModifiedIds: (trackStock && savedDishId) ? [String(savedDishId)] : [] });
+        if (Array.isArray(menuItems)) {
+            menuItems.forEach(it => { if (it && it._stockUnchanged) delete it._stockUnchanged; });
+        }
         renderMenuUI(); 
         if (typeof renderMenuCatalogUI === 'function') renderMenuCatalogUI();
         if (window.culinaryInventory) {
@@ -2100,7 +2136,7 @@ function deleteMenuItem(id, bypassRoleCheck = false) {
             localStorage.setItem('billnaw_menu_customized', 'true');
         }
         window.menuItems = menuItems;
-        persistMenu(); 
+        persistMenu({ stockModifiedIds: [] });
         renderMenuUI(); 
         if (typeof renderMenuCatalogUI === 'function') renderMenuCatalogUI();
         showToast("Deleted."); 

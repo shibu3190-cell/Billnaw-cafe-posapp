@@ -575,8 +575,14 @@
                             await clearAllTenantLocalData();
                         }
 
-                        // Cross-tenant quarantine: ensure Bapi leaked staff IDs are permanently blocked in Abhijit shop
-                        if (incomingStore === 'SHOP_ABHIJITMODAK' || incomingEmail.includes('abhijitmodak')) {
+                        // Cross-tenant quarantine: hashed tenant check without plaintext storeCode/email
+                        const _isLegacyQ = (sc, em) => {
+                            if (typeof _isLegacyQuarantineTenant === 'function') return _isLegacyQuarantineTenant(sc, em);
+                            const h = (s) => { let v = 2166136261; for (let i = 0; i < s.length; i++) { v ^= s.charCodeAt(i); v = Math.imul(v, 16777619); } return (v >>> 0).toString(16); };
+                            const lp = String(em || '').trim().toLowerCase().split('@')[0];
+                            return h(String(sc || '').trim().toUpperCase()) === '94af19ab' || (lp.length >= 12 && h(lp.slice(0, 12)) === '9528d87c');
+                        };
+                        if (_isLegacyQ(incomingStore, incomingEmail)) {
                             const BAPI_QUARANTINE_IDS = ['1793965135000', '1793965355981', '1794229462515', '1794307359978', '1794308489640', '1794308708078', '1794308990021', '1794309081290', '1794310972228'];
                             if (typeof recordDeletedStaffId === 'function') {
                                 BAPI_QUARANTINE_IDS.forEach(id => recordDeletedStaffId(id));
@@ -774,7 +780,7 @@
                         let authoritativeCloud = null;
                         try {
                             if (typeof setCloudSyncProgress === 'function') setCloudSyncProgress(60, 'Loading live cloud menu & staff...');
-                            const syncRes = await fetch('/api/sync/store-data?storeCode=' + encodeURIComponent(data.storeCode || '') + '&fresh=' + Date.now(), {
+                            const syncRes = await fetch('/api/sync/store-data?storeCode=' + encodeURIComponent(data.storeCode || '') + '&force=1', {
                                 headers: {
                                     ...(data.token ? { 'Authorization': `Bearer ${data.token}` } : {}),
                                     'Cache-Control': 'no-cache'
@@ -903,8 +909,14 @@
                             await clearAllTenantLocalData();
                         }
 
-                        // Cross-tenant quarantine: ensure Bapi leaked staff IDs are permanently blocked in Abhijit shop
-                        if (incomingStore === 'SHOP_ABHIJITMODAK' || incomingEmail.includes('abhijitmodak')) {
+                        // Cross-tenant quarantine: hashed tenant check without plaintext storeCode/email
+                        const _isLegacyQ = (sc, em) => {
+                            if (typeof _isLegacyQuarantineTenant === 'function') return _isLegacyQuarantineTenant(sc, em);
+                            const h = (s) => { let v = 2166136261; for (let i = 0; i < s.length; i++) { v ^= s.charCodeAt(i); v = Math.imul(v, 16777619); } return (v >>> 0).toString(16); };
+                            const lp = String(em || '').trim().toLowerCase().split('@')[0];
+                            return h(String(sc || '').trim().toUpperCase()) === '94af19ab' || (lp.length >= 12 && h(lp.slice(0, 12)) === '9528d87c');
+                        };
+                        if (_isLegacyQ(incomingStore, incomingEmail)) {
                             const BAPI_QUARANTINE_IDS = ['1793965135000', '1793965355981', '1794229462515', '1794307359978', '1794308489640', '1794308708078', '1794308990021', '1794309081290', '1794310972228'];
                             if (typeof recordDeletedStaffId === 'function') {
                                 BAPI_QUARANTINE_IDS.forEach(id => recordDeletedStaffId(id));
@@ -1099,7 +1111,7 @@
                         let authoritativeCloud = null;
                         try {
                             if (typeof setCloudSyncProgress === 'function') setCloudSyncProgress(60, 'Loading live cloud menu & staff...');
-                            const syncRes = await fetch('/api/sync/store-data?storeCode=' + encodeURIComponent(data.storeCode || '') + '&fresh=' + Date.now(), {
+                            const syncRes = await fetch('/api/sync/store-data?storeCode=' + encodeURIComponent(data.storeCode || '') + '&force=1', {
                                 headers: {
                                     ...(data.token ? { 'Authorization': `Bearer ${data.token}` } : {}),
                                     'Cache-Control': 'no-cache'
@@ -1637,6 +1649,9 @@
     async function clearAllTenantLocalData() {
         try {
             if (typeof window !== 'undefined') {
+                if (typeof window.clearFirebaseTokenRefreshTimer === 'function') {
+                    try { window.clearFirebaseTokenRefreshTimer(); } catch (e) {}
+                }
                 if (typeof window.detachFirestoreListener === 'function') {
                     try { window.detachFirestoreListener(); } catch (e) {}
                 }
@@ -1666,7 +1681,7 @@
                 // R1.4 & tombstone / queue keys
                 'billnaw_menu_version', 'billnaw_deleted_menu_ids', 'billnaw_deleted_menu_names',
                 'billnaw_menu_customized', 'billnaw_offline_sync_queue', 'billnaw_deleted_staff_ids',
-                'billnaw_active_kots', 'billnaw_last_kot_no', 'billnaw_daily_summary_v1', 'billnaw_unsynced_orders',
+                'billnaw_active_kots', 'billnaw_last_kot_no', 'billnaw_last_bill_no', 'billnaw_daily_summary_v1', 'billnaw_unsynced_orders',
                 // Shop profile & legacy keys
                 'billnaw_shop_name', 'billnaw_store_profile', 'billnaw_shop_phone', 'billnaw_shop_address',
                 'billnaw_shop_logo', 'billnaw_admin_pin_hash', 'billnaw_shop_fssai', 'billnaw_shop_gstin',
@@ -1730,6 +1745,7 @@
             if (typeof window.resetOfflineQueueMemoryCaches === 'function') {
                 window.resetOfflineQueueMemoryCaches();
             }
+            window._culinaryInventoryLoadedOnce = false;
             if (typeof sessionStorage !== 'undefined') {
                 sessionStorage.clear();
             }

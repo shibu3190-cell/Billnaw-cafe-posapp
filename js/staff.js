@@ -1955,7 +1955,8 @@ async function saveStaffMember(data = null) {
         syncStaffRecordToCloud(savedStaff).catch(() => {});
     }
     if (typeof posMeshChannel !== 'undefined' && posMeshChannel && typeof posMeshChannel.postMessage === 'function') {
-        try { posMeshChannel.postMessage({ type: 'STAFF_UPDATED', staff: staffList }); } catch(e) {}
+        const sc = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+        try { posMeshChannel.postMessage({ type: 'STAFF_UPDATED', storeCode: sc || '', staff: staffList }); } catch(e) {}
     }
     return true;
 }
@@ -2045,7 +2046,8 @@ async function deleteStaffMember(id) {
             dispatchBackendStoreSync({ staff: staffList, replaceStaff: true, deletedStaffId: String(id) }, true);
         }
         if (typeof posMeshChannel !== 'undefined' && posMeshChannel && typeof posMeshChannel.postMessage === 'function') {
-            try { posMeshChannel.postMessage({ type: 'STAFF_UPDATED', staff: staffList, deletedStaffIds: (typeof getDeletedStaffIds === 'function' ? getDeletedStaffIds() : [String(id)]) }); } catch(e) {}
+            const sc = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+            try { posMeshChannel.postMessage({ type: 'STAFF_UPDATED', storeCode: sc || '', staff: staffList, deletedStaffIds: (typeof getDeletedStaffIds === 'function' ? getDeletedStaffIds() : [String(id)]) }); } catch(e) {}
         }
         showToast("Staff member removed.");
     }
@@ -2288,7 +2290,7 @@ function canStaffAccessTab(staff, tabId) {
     }
 
     if (normRole === ROLES.CASHIER) {
-        return ['pos', 'tables', 'customers', 'khata', 'menu'].includes(tabId);
+        return ['pos', 'tables', 'customers', 'khata', 'menu', 'dashboard'].includes(tabId);
     }
 
     if (normRole === ROLES.CHEF) {
@@ -2347,7 +2349,7 @@ function enforcePermissions() {
         const resetTile = document.getElementById('settingTileResetAllData');
         if (resetTile) resetTile.style.opacity = '0.5';
     } else if (normRole === ROLES.CASHIER) {
-        if (navReports) navReports.classList.add('locked');
+        if (navReports) navReports.classList.remove('locked');
         if (navSettings) navSettings.classList.remove('locked');
         if (navInventory) navInventory.classList.add('locked');
         if (navMenu) navMenu.classList.remove('locked');
@@ -2374,9 +2376,12 @@ function enforcePermissions() {
         if (navTables) navTables.classList.remove('locked');
     }
 
-    // Dynamic settings role enforcement + hide Admin-only topbar/popover/WhatsApp triggers for non-Admin staff
+    // Dynamic settings role enforcement + dashboard role scoping + hide Admin-only triggers
     if (typeof applySettingsRoleRestrictions === 'function') {
         applySettingsRoleRestrictions();
+    }
+    if (typeof applyDashboardRoleRestrictions === 'function') {
+        applyDashboardRoleRestrictions();
     }
     try {
         const isAdminRole = (normRole === ROLES.ADMIN);

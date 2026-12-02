@@ -27,7 +27,7 @@ import {
   checkFoodImageRateLimit
 } from './server/gemini-service.js';
 import { relayGoogleSheetsAction } from './server/sheets-service.js';
-import { getShopStatus, getPublicClientConfig, createShopExportBundle, validateShopImportBundle, syncStoreToFirestoreREST, getStoreFromFirestoreREST, deleteStaffFromFirestoreREST, getInvoicesFromFirestoreREST, getReportsFromFirestoreREST, getStoreStateFromPersistentCache, getFirestoreAuthHeaders } from './server/sync-service.js';
+import { getShopStatus, getPublicClientConfig, createShopExportBundle, validateShopImportBundle, syncStoreToFirestoreREST, getStoreFromFirestoreREST, deleteStaffFromFirestoreREST, getInvoicesFromFirestoreREST, getReportsFromFirestoreREST, resolveReportsForRole, sanitizeStoreDataForRole, filterInvoicesForRole, getStoreCollectionName, getStoreStateFromPersistentCache, getFirestoreAuthHeaders } from './server/sync-service.js';
 import { checkAiQuotaAndKey, recordSuccessfulAiUsage, getClientQuotaInfo, updateClientProfileData, releaseAiQuotaSlot, normalizeShopId, getClientProfileData, getCurrentYearMonth } from './server/quota-service.js';
 import { parseMenuFromText } from './server/menu-parser.js';
 import {
@@ -1491,7 +1491,8 @@ app.post('/api/devices/revoke', async (req, res) => {
 
     if (CONFIG?.firebase?.projectId && CONFIG?.firebase?.firestoreDatabaseId) {
       const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
-      const url = `${base}/cafes/${encodeURIComponent(code)}/devices/${encodeURIComponent(deviceId.trim())}?updateMask.fieldPaths=status&updateMask.fieldPaths=revokedAt`;
+      const rootCollection = getStoreCollectionName(code);
+      const url = `${base}/${rootCollection}/${encodeURIComponent(code)}/devices/${encodeURIComponent(deviceId.trim())}?updateMask.fieldPaths=status&updateMask.fieldPaths=revokedAt`;
       const fsAuth = await getFirestoreAuthHeaders();
       const patchRes = await fetch(url, {
         method: 'PATCH',
@@ -1535,7 +1536,8 @@ app.post('/api/devices/resume', async (req, res) => {
 
     if (CONFIG?.firebase?.projectId && CONFIG?.firebase?.firestoreDatabaseId) {
       const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
-      const url = `${base}/cafes/${encodeURIComponent(code)}/devices/${encodeURIComponent(deviceId.trim())}?updateMask.fieldPaths=status&updateMask.fieldPaths=resumedAt`;
+      const rootCollection = getStoreCollectionName(code);
+      const url = `${base}/${rootCollection}/${encodeURIComponent(code)}/devices/${encodeURIComponent(deviceId.trim())}?updateMask.fieldPaths=status&updateMask.fieldPaths=resumedAt`;
       const fsAuth = await getFirestoreAuthHeaders();
       const patchRes = await fetch(url, {
         method: 'PATCH',
@@ -2070,9 +2072,17 @@ app.get('/api/sync/store-data', async (req, res) => {
       const forceRate = checkRateLimit({ key: `sync_force_${String(storeCode).toUpperCase()}`, limit: 10, windowSeconds: 60 });
       if (!forceRate.allowed) forceRefresh = false;
     }
+    const fullReportsRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'view_reports' });
+    const settleRbacRead = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'settle_bills' });
     const result = await getStoreFromFirestoreREST(storeCode, { since, forceRefresh });
     const status = result.status || (result.success ? 200 : 500);
-    res.status(status).json(result);
+    const roleFiltered = result.success
+      ? sanitizeStoreDataForRole(result, {
+          hasFullReports: Boolean(fullReportsRbac.allowed),
+          hasSettleBills: Boolean(settleRbacRead.allowed)
+        })
+      : result;
+    res.status(status).json(roleFiltered);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message || 'Fetch failed' });
   }
@@ -2091,8 +2101,15 @@ app.get('/api/sync/invoices', async (req, res) => {
     if (!auth) return;
     const pageSize = parseInt(req.query.pageSize, 10) || 50;
     const pageToken = req.query.pageToken || null;
+    const fullReportsInvRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'view_reports' });
+    if (!fullReportsInvRbac.allowed && pageToken) {
+      return res.status(403).json({ success: false, error: 'Cashier invoice archive pagination is restricted to Admin/Manager.' });
+    }
     const result = await getInvoicesFromFirestoreREST(code, { pageSize, pageToken });
-    res.status(result.success ? 200 : (result.status >= 400 ? result.status : 500)).json(result);
+    const filteredInv = result.success
+      ? filterInvoicesForRole(result, { hasFullReports: Boolean(fullReportsInvRbac.allowed) })
+      : result;
+    res.status(filteredInv.success ? 200 : (filteredInv.status >= 400 ? filteredInv.status : 500)).json(filteredInv);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message || 'Failed to fetch invoices' });
   }
@@ -2106,13 +2123,22 @@ app.get('/api/sync/reports', async (req, res) => {
     }
     const auth = guardRoute(req, res, {
       targetStoreCode: code,
-      requiredPermission: 'view_reports'
+      allowedPermissions: ['view_reports', 'settle_bills']
     });
     if (!auth) return;
     const date = req.query.date || null;
+    const summaryScope = req.query.summaryScope || null;
     const pageSize = parseInt(req.query.pageSize, 10) || 30;
     const pageToken = req.query.pageToken || null;
-    const result = await getReportsFromFirestoreREST(code, { date, pageSize, pageToken });
+    const fullReportsRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'view_reports' });
+    const result = await resolveReportsForRole({
+      storeCode: code,
+      date,
+      summaryScope,
+      pageSize,
+      pageToken,
+      hasFullReports: Boolean(fullReportsRbac.allowed)
+    });
     res.status(result.success ? 200 : (result.status >= 400 ? result.status : 500)).json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message || 'Failed to fetch reports' });
@@ -2129,7 +2155,7 @@ app.post('/api/sync/store-data', async (req, res) => {
     if (!auth.authorized) {
       return res.status(auth.status || 401).json({ success: false, error: auth.error });
     }
-    const { ownerEmail, profile, staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates } = req.body || {};
+    const { ownerEmail, profile, staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates, stockDeltas, stockModifiedIds, replaceMenu } = req.body || {};
 
     if (staff !== undefined || replaceStaff !== undefined || deletedStaffId !== undefined || deletedStaffIds !== undefined) {
       const staffRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'manage_staff' });
@@ -2143,10 +2169,16 @@ app.post('/api/sync/store-data', async (req, res) => {
         return sendRbacDenied(res, menuRbac);
       }
     }
-    if (tables !== undefined || expenses !== undefined || customers !== undefined || dailyReport !== undefined) {
+    if (tables !== undefined || customers !== undefined) {
       const opsRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'take_orders' });
       if (!opsRbac.allowed) {
         return sendRbacDenied(res, opsRbac);
+      }
+    }
+    if (expenses !== undefined || dailyReport !== undefined) {
+      const reportWriteRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'view_reports' });
+      if (!reportWriteRbac.allowed) {
+        return sendRbacDenied(res, reportWriteRbac);
       }
     }
     if (kots !== undefined) {
@@ -2173,7 +2205,7 @@ app.post('/api/sync/store-data', async (req, res) => {
         return sendRbacDenied(res, khataRbac);
       }
     }
-    if (stockUpdates !== undefined) {
+    if (stockUpdates !== undefined || stockDeltas !== undefined) {
       const stockRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'settle_bills' });
       if (!stockRbac.allowed) {
         return sendRbacDenied(res, stockRbac);
@@ -2194,7 +2226,8 @@ app.post('/api/sync/store-data', async (req, res) => {
       expenses !== undefined ||
       khata !== undefined ||
       dailyReport !== undefined ||
-      stockUpdates !== undefined
+      stockUpdates !== undefined ||
+      stockDeltas !== undefined
     );
     if (!settingsRbac.allowed && !hasOperationalPayload && (ownerEmail !== undefined || profile !== undefined)) {
       return sendRbacDenied(res, settingsRbac);
@@ -2208,6 +2241,7 @@ app.post('/api/sync/store-data', async (req, res) => {
       ? { ...profile, ownerEmail: normalizedEmail || profile.ownerEmail }
       : undefined;
 
+    const menuStockRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'manage_menu' });
     const voidAndEditRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'void_invoice' });
     const supervisorEditRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'apply_discount' });
     const allowVoidAndEdit = Boolean(
@@ -2219,8 +2253,8 @@ app.post('/api/sync/store-data', async (req, res) => {
       ownerEmail: normalizedEmail || undefined,
       profile: safeProfile,
       allowVoidAndEdit,
-      staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates
-    });
+      staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates, stockDeltas, stockModifiedIds, replaceMenu
+    }, { canEditStock: Boolean(menuStockRbac.allowed) });
     res.status(result.success ? 200 : (result.status >= 400 ? result.status : 500)).json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message || 'Sync failed' });

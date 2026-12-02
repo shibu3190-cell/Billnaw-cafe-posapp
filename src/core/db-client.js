@@ -327,7 +327,7 @@ export function resolveTenantRoot(tenantId) {
   if (clean.startsWith('shop-') || clean.startsWith('shop_')) {
     return 'shops';
   }
-  if (clean.startsWith('client-') || clean === 'bongbhoj-terminal') {
+  if (clean.startsWith('client-') || clean.startsWith('client_') || clean === 'bongbhoj-terminal') {
     return 'clients';
   }
   if (clean.startsWith('cafe-') || clean.startsWith('cafe_')) {

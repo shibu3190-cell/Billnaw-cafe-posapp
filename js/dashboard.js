@@ -5,7 +5,16 @@
 let currentDashboardRange = 'today';
 let currentDashboardMetric = 'all';
 
+function _blockCashierDashboardAction(msg = 'Cashiers have read-only Today Shift Summary access.') {
+    if (typeof isCashierTodayOnlyMode === 'function' && isCashierTodayOnlyMode()) {
+        if (typeof showToast === 'function') showToast(msg, 'error');
+        return true;
+    }
+    return false;
+}
+
 function addExpense() {
+    if (_blockCashierDashboardAction('Permission denied: Cashiers cannot manage expenses.')) return;
     const nameEl = document.getElementById('quickExpenseNameInput') || document.getElementById('expenseName'); 
     const costEl = document.getElementById('quickExpenseCostInput') || document.getElementById('expenseCost'); 
     if (!nameEl || !costEl) {
@@ -46,6 +55,7 @@ function addExpense() {
 window.addExpense = addExpense;
 
 function editExpense(id) { 
+    if (_blockCashierDashboardAction('Permission denied: Cashiers cannot manage expenses.')) return;
     const exp = dailyExpenses.find(e => e.id === id); 
     if (!exp) return;
     const modal = document.getElementById('quickExpenseModal');
@@ -71,6 +81,7 @@ function editExpense(id) {
 window.editExpense = editExpense;
 
 function deleteExpense(id) { 
+    if (_blockCashierDashboardAction('Permission denied: Cashiers cannot manage expenses.')) return;
     if(confirm("Delete this expense?")) { 
         dailyExpenses = dailyExpenses.filter(e => e.id !== id); 
         persistExpensesFirebase(); 
@@ -91,6 +102,7 @@ function renderExpensesUI() {
 window.renderExpensesUI = renderExpensesUI;
 
 function openQuickExpenseModal() {
+    if (_blockCashierDashboardAction('Permission denied: Cashiers cannot manage expenses.')) return;
     const modal = document.getElementById('quickExpenseModal');
     if (modal) {
         const editId = document.getElementById('quickExpenseEditId');
@@ -122,6 +134,7 @@ function closeQuickExpenseModal() {
 window.closeQuickExpenseModal = closeQuickExpenseModal;
 
 function saveQuickExpense() {
+    if (_blockCashierDashboardAction('Permission denied: Cashiers cannot manage expenses.')) return;
     const editIdEl = document.getElementById('quickExpenseEditId');
     const editId = editIdEl && editIdEl.value ? parseInt(editIdEl.value, 10) : null;
     const name = (document.getElementById('quickExpenseNameInput') || document.getElementById('quickExpenseName'))?.value.trim();
@@ -228,7 +241,66 @@ function applyInteractiveCustomDateRange() {
 }
 window.applyInteractiveCustomDateRange = applyInteractiveCustomDateRange;
 
+function isCashierTodayOnlyMode() {
+    const active = (typeof currentStaff !== 'undefined' && currentStaff) ? currentStaff : (typeof window !== 'undefined' ? window.currentStaff : null);
+    if (!active || !active.role) return false;
+    const norm = (typeof normalizeRole === 'function') ? normalizeRole(active.role) : String(active.role || '').trim();
+    return String(norm || '').trim().toLowerCase() === 'cashier';
+}
+window.isCashierTodayOnlyMode = isCashierTodayOnlyMode;
+
+function applyDashboardRoleRestrictions() {
+    const cashierOnly = isCashierTodayOnlyMode();
+    if (typeof document === 'undefined') return cashierOnly;
+
+    ['fRange-yesterday', 'fRange-week', 'fRange-month', 'fRange-all', 'fRange-custom'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.style.display = cashierOnly ? 'none' : '';
+    });
+    const customWrap = document.getElementById('reportCustomDateWrap');
+    if (customWrap && cashierOnly) customWrap.style.display = 'none';
+
+    const monthInput = document.getElementById('reportDateSelect');
+    const monthWrap = monthInput?.closest('.dash-desktop-filter-item') || monthInput;
+    if (monthWrap) monthWrap.style.display = cashierOnly ? 'none' : '';
+
+    const exportBtn = document.getElementById('reportExportModalBtn');
+    if (exportBtn) exportBtn.style.display = cashierOnly ? 'none' : '';
+
+    const expCard = document.getElementById('kpiCard-expenses');
+    if (expCard) expCard.style.display = cashierOnly ? 'none' : '';
+
+    const profitCard = document.getElementById('kpiCard-profit');
+    if (profitCard) profitCard.style.display = cashierOnly ? 'none' : '';
+
+    const marginPill = document.querySelector('.donut-pill[data-donut="margin"]');
+    if (marginPill) marginPill.style.display = cashierOnly ? 'none' : '';
+
+    const labelSpan = document.getElementById('reportActiveRangeLabel');
+    if (cashierOnly) {
+        currentDashboardRange = 'today';
+        if (labelSpan) labelSpan.textContent = 'Today (Shift Summary)';
+        if (currentDonutDataset === 'margin') {
+            currentDonutDataset = 'payment';
+            document.querySelectorAll('.donut-pill').forEach(btn => {
+                if (btn.getAttribute('data-donut') === 'payment') btn.classList.add('active');
+                else btn.classList.remove('active');
+            });
+        }
+    } else if (labelSpan && labelSpan.textContent === 'Today (Shift Summary)') {
+        labelSpan.textContent = 'Today';
+    }
+    return cashierOnly;
+}
+window.applyDashboardRoleRestrictions = applyDashboardRoleRestrictions;
+
 function setDashboardDateRange(range, fromCalendar = false) {
+    if (isCashierTodayOnlyMode() && range !== 'today') {
+        range = 'today';
+        if (typeof showToast === 'function') {
+            showToast("Cashiers can view Today's Shift Summary only.", "info");
+        }
+    }
     currentDashboardRange = range;
     ['today', 'yesterday', 'week', 'month', 'all', 'custom'].forEach(r => {
         const btn = document.getElementById(`fRange-${r}`);
@@ -257,6 +329,12 @@ function setDashboardDateRange(range, fromCalendar = false) {
 window.setDashboardDateRange = setDashboardDateRange;
 
 function applyCustomDashboardDateRange() {
+    if (isCashierTodayOnlyMode()) {
+        currentDashboardRange = 'today';
+        if (typeof showToast === 'function') showToast("Cashiers can view Today's Shift Summary only.", "info");
+        renderDashboardAnalytics();
+        return;
+    }
     currentDashboardRange = 'custom';
     renderDashboardAnalytics();
 }
@@ -277,6 +355,12 @@ function closeReportDatePopover() {
 window.closeReportDatePopover = closeReportDatePopover;
 
 function selectReportDatePreset(range, label) {
+    if (isCashierTodayOnlyMode() && range !== 'today') {
+        if (typeof showToast === 'function') showToast("Cashiers can view Today's Shift Summary only.", "info");
+        closeReportDatePopover();
+        setDashboardDateRange('today');
+        return;
+    }
     const labelSpan = document.getElementById('reportActiveRangeLabel');
     if (labelSpan) labelSpan.textContent = label;
     setDashboardDateRange(range);
@@ -287,6 +371,10 @@ function selectReportDatePreset(range, label) {
 window.selectReportDatePreset = selectReportDatePreset;
 
 function openReportExportModal() {
+    if (isCashierTodayOnlyMode()) {
+        if (typeof showToast === 'function') showToast("Export & Z-Reports are restricted to Admin.", "error");
+        return;
+    }
     const modal = document.getElementById('reportExportModal');
     if (modal) modal.style.display = 'flex';
 }
@@ -463,10 +551,10 @@ function renderOrderHistoryCard(order) {
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path></svg>
                     <span>WhatsApp</span>
                 </button>
-                <button type="button" class="btn btn-outline" style="flex: 1; padding: 5px 8px; font-size: 11px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; gap: 4px;" onclick="openEditOrderModal(${orderIdArg});">
+                ${isCashierTodayOnlyMode() ? '' : `<button type="button" class="btn btn-outline" style="flex: 1; padding: 5px 8px; font-size: 11px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; gap: 4px;" onclick="openEditOrderModal(${orderIdArg});">
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path></svg>
                     <span>Edit</span>
-                </button>
+                </button>`}
                 <button type="button" class="btn btn-outline" style="padding: 5px 8px; font-size: 11px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center;" title="Print Receipt" onclick="reprintReceipt(${orderIdArg});">
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
                 </button>
@@ -494,16 +582,18 @@ function renderOrdersLogModalCards() {
     const customEnd = document.getElementById('reportCustomEndDate')?.value || '';
 
     const orders = Array.isArray(orderHistory) ? orderHistory : [];
+    const cashierOnlyRange = (typeof isCashierTodayOnlyMode === 'function' && isCashierTodayOnlyMode());
+    const activeRange = cashierOnlyRange ? 'today' : currentDashboardRange;
     
     // Filter matching top date selection (exclude voided tombstones)
     let filtered = orders.filter(o => {
         if (_isOrderVoidRecord(o)) return false;
         const fDate = getOrderFilterDate(o);
-        if (currentDashboardRange === 'today') return fDate === todayISO;
-        if (currentDashboardRange === 'yesterday') return fDate === yesterdayISO;
-        if (currentDashboardRange === 'week') return fDate >= weekAgoISO && fDate <= todayISO;
-        if (currentDashboardRange === 'month') return fDate.startsWith(selectedMonth);
-        if (currentDashboardRange === 'custom') {
+        if (activeRange === 'today') return fDate === todayISO;
+        if (activeRange === 'yesterday') return fDate === yesterdayISO;
+        if (activeRange === 'week') return fDate >= weekAgoISO && fDate <= todayISO;
+        if (activeRange === 'month') return fDate.startsWith(selectedMonth);
+        if (activeRange === 'custom') {
             if (customStart && customEnd) return fDate >= customStart && fDate <= customEnd;
             if (customStart) return fDate >= customStart;
             if (customEnd) return fDate <= customEnd;
@@ -584,6 +674,10 @@ let _isLoadingCloudInvoices = false;
  * @returns {Promise<{ success: boolean, count?: number, hasMore?: boolean, error?: string }>}
  */
 async function loadOlderInvoicesFromCloud(pageSize = 50) {
+    if (isCashierTodayOnlyMode()) {
+        if (typeof showToast === 'function') showToast("Historical invoice archive is restricted to Admin.", "info");
+        return { success: false, error: 'Restricted to Today Shift Summary' };
+    }
     if (_isLoadingCloudInvoices) return { success: false, error: 'Already loading' };
     const loadBtn = document.getElementById('ordersModalLoadMoreCloudBtn');
     const origBtnHtml = loadBtn ? loadBtn.innerHTML : '';
@@ -692,6 +786,10 @@ async function loadOlderInvoicesFromCloud(pageSize = 50) {
 window.loadOlderInvoicesFromCloud = loadOlderInvoicesFromCloud;
 
 function onDashboardMonthChanged() {
+    if (isCashierTodayOnlyMode()) {
+        setDashboardDateRange('today');
+        return;
+    }
     currentDashboardRange = 'month';
     ['today', 'yesterday', 'week', 'all', 'custom'].forEach(r => {
         const btn = document.getElementById(`fRange-${r}`);
@@ -861,6 +959,7 @@ function getFastDailySummary(dateISO) {
 window.getFastDailySummary = getFastDailySummary;
 
 async function renderDashboardAnalytics() {
+    applyDashboardRoleRestrictions();
     const todayISO = getLocalISODate();
     const d = new Date();
     d.setDate(d.getDate() - 1);
@@ -875,15 +974,18 @@ async function renderDashboardAnalytics() {
     const customEnd = document.getElementById('reportCustomEndDate')?.value || '';
     
     // 1. Date Range Filtering (excluding VOID / cancelled invoices from revenue & KPIs)
+    const cashierOnlyDash = (typeof isCashierTodayOnlyMode === 'function' && isCashierTodayOnlyMode());
+    const activeDashRange = cashierOnlyDash ? 'today' : currentDashboardRange;
+    if (cashierOnlyDash) currentDashboardRange = 'today';
     const _isVoidedOrder = (o) => Boolean(o && (String(o.status || '').toUpperCase() === 'VOID' || o.isVoided === true || o.voided === true || (o.void_audit && typeof o.void_audit === 'object') || (typeof isOrderVoided === 'function' && isOrderVoided(o))));
     let filteredOrders = orderHistory.filter(o => {
         if (_isVoidedOrder(o)) return false;
         const fDate = getOrderFilterDate(o);
-        if (currentDashboardRange === 'today') return fDate === todayISO;
-        if (currentDashboardRange === 'yesterday') return fDate === yesterdayISO;
-        if (currentDashboardRange === 'week') return fDate >= weekAgoISO && fDate <= todayISO;
-        if (currentDashboardRange === 'month') return fDate.startsWith(selectedMonth);
-        if (currentDashboardRange === 'custom') {
+        if (activeDashRange === 'today') return fDate === todayISO;
+        if (activeDashRange === 'yesterday') return fDate === yesterdayISO;
+        if (activeDashRange === 'week') return fDate >= weekAgoISO && fDate <= todayISO;
+        if (activeDashRange === 'month') return fDate.startsWith(selectedMonth);
+        if (activeDashRange === 'custom') {
             if (customStart && customEnd) return fDate >= customStart && fDate <= customEnd;
             if (customStart) return fDate >= customStart;
             if (customEnd) return fDate <= customEnd;
@@ -892,13 +994,13 @@ async function renderDashboardAnalytics() {
         return true;
     });
 
-    let filteredExpenses = dailyExpenses.filter(e => {
+    let filteredExpenses = cashierOnlyDash ? [] : dailyExpenses.filter(e => {
         const fDate = getExpenseFilterDate(e);
-        if (currentDashboardRange === 'today') return fDate === todayISO;
-        if (currentDashboardRange === 'yesterday') return fDate === yesterdayISO;
-        if (currentDashboardRange === 'week') return fDate >= weekAgoISO && fDate <= todayISO;
-        if (currentDashboardRange === 'month') return fDate.startsWith(selectedMonth);
-        if (currentDashboardRange === 'custom') {
+        if (activeDashRange === 'today') return fDate === todayISO;
+        if (activeDashRange === 'yesterday') return fDate === yesterdayISO;
+        if (activeDashRange === 'week') return fDate >= weekAgoISO && fDate <= todayISO;
+        if (activeDashRange === 'month') return fDate.startsWith(selectedMonth);
+        if (activeDashRange === 'custom') {
             if (customStart && customEnd) return fDate >= customStart && fDate <= customEnd;
             if (customStart) return fDate >= customStart;
             if (customEnd) return fDate <= customEnd;
@@ -910,11 +1012,11 @@ async function renderDashboardAnalytics() {
     // 2. Compute Aggregates
     if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
     const totalSales = filteredOrders.reduce((sum, o) => sum + (Number(o.amount) || 0), 0);
-    const totalExpenses = filteredExpenses.reduce((sum, e) => sum + (Number(e.cost) || 0), 0);
-    const netProfit = totalSales - totalExpenses;
+    const totalExpenses = cashierOnlyDash ? 0 : filteredExpenses.reduce((sum, e) => sum + (Number(e.cost) || 0), 0);
+    const netProfit = cashierOnlyDash ? 0 : (totalSales - totalExpenses);
     const orderCount = filteredOrders.length;
     const avgOrderVal = orderCount > 0 ? (totalSales / orderCount) : 0;
-    const profitMargin = totalSales > 0 ? ((netProfit / totalSales) * 100).toFixed(1) : 0;
+    const profitMargin = (!cashierOnlyDash && totalSales > 0) ? ((netProfit / totalSales) * 100).toFixed(1) : 0;
 
     // 3. Update KPI Card DOM
     const kpiSalesEl = document.getElementById('kpiGrossSales');
@@ -924,10 +1026,10 @@ async function renderDashboardAnalytics() {
     const kpiAvgEl = document.getElementById('kpiAvgOrderValue');
     
     if (kpiSalesEl) kpiSalesEl.innerText = `₹ ${totalSales.toFixed(2)}`;
-    if (kpiExpEl) kpiExpEl.innerText = `₹ ${totalExpenses.toFixed(2)}`;
+    if (kpiExpEl) kpiExpEl.innerText = cashierOnlyDash ? '--' : `₹ ${totalExpenses.toFixed(2)}`;
     if (kpiProfitEl) {
-        kpiProfitEl.innerText = `₹ ${netProfit.toFixed(2)}`;
-        kpiProfitEl.style.color = (netProfit < 0) ? 'var(--danger)' : 'var(--success)';
+        kpiProfitEl.innerText = cashierOnlyDash ? '--' : `₹ ${netProfit.toFixed(2)}`;
+        if (!cashierOnlyDash) kpiProfitEl.style.color = (netProfit < 0) ? 'var(--danger)' : 'var(--success)';
     }
     if (kpiOrdersEl) kpiOrdersEl.innerText = orderCount;
     if (kpiAvgEl) kpiAvgEl.innerText = `₹ ${avgOrderVal.toFixed(2)}`;
@@ -936,17 +1038,17 @@ async function renderDashboardAnalytics() {
     if (kpiGrossSub) kpiGrossSub.innerText = `From ${orderCount} transactions`;
 
     const kpiExpenseSub = document.getElementById('kpiExpenseSub');
-    if (kpiExpenseSub) kpiExpenseSub.innerText = `${filteredExpenses.length} expense entries`;
+    if (kpiExpenseSub) kpiExpenseSub.innerText = cashierOnlyDash ? 'Restricted' : `${filteredExpenses.length} expense entries`;
 
     const kpiProfitSub = document.getElementById('kpiProfitSub');
-    if (kpiProfitSub) kpiProfitSub.innerText = `${profitMargin}% operating margin`;
+    if (kpiProfitSub) kpiProfitSub.innerText = cashierOnlyDash ? 'Restricted' : `${profitMargin}% operating margin`;
 
     const kpiOrdersSub = document.getElementById('kpiOrdersSub');
     if (kpiOrdersSub) kpiOrdersSub.innerText = `Avg ticket ₹ ${avgOrderVal.toFixed(0)}`;
 
     if (document.getElementById('statSales')) document.getElementById('statSales').innerText = `₹ ${totalSales.toFixed(2)}`;
-    if (document.getElementById('statExpenses')) document.getElementById('statExpenses').innerText = `₹ ${totalExpenses.toFixed(2)}`;
-    if (document.getElementById('statProfit')) document.getElementById('statProfit').innerText = `₹ ${netProfit.toFixed(2)}`;
+    if (document.getElementById('statExpenses')) document.getElementById('statExpenses').innerText = cashierOnlyDash ? '--' : `₹ ${totalExpenses.toFixed(2)}`;
+    if (document.getElementById('statProfit')) document.getElementById('statProfit').innerText = cashierOnlyDash ? '--' : `₹ ${netProfit.toFixed(2)}`;
 
     // 4. Secondary Filters
     const payModeFilter = document.getElementById('dashPayModeFilter')?.value || 'all';
@@ -1058,18 +1160,18 @@ async function renderDashboardAnalytics() {
                                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path></svg>
                                         <span>Send on WhatsApp</span>
                                     </button>
-                                    <button type="button" class="action-dropdown-item" onclick="closeAllActionDropdowns(); openEditOrderModal(${rowOrderIdArg});">
+                                    ${isCashierTodayOnlyMode() ? '' : `<button type="button" class="action-dropdown-item" onclick="closeAllActionDropdowns(); openEditOrderModal(${rowOrderIdArg});">
                                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path></svg>
                                         <span>Edit Order</span>
-                                    </button>
+                                    </button>`}
                                     <button type="button" class="action-dropdown-item" onclick="closeAllActionDropdowns(); reprintReceipt(${rowOrderIdArg});">
                                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
                                         <span>Print Receipt</span>
                                     </button>
-                                    <button type="button" class="action-dropdown-item danger" onclick="closeAllActionDropdowns(); voidTransaction(${rowOrderIdArg});">
+                                    ${isCashierTodayOnlyMode() ? '' : `<button type="button" class="action-dropdown-item danger" onclick="closeAllActionDropdowns(); voidTransaction(${rowOrderIdArg});">
                                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
                                         <span>Void Order</span>
-                                    </button>
+                                    </button>`}
                                 </div>
                             </div>
                         </td>
@@ -1145,7 +1247,7 @@ async function ensureChartJsLoaded() {
     if (window.Chart) return true;
     if (typeof loadLazyScript !== 'function') return false;
     try {
-        await loadLazyScript('js/vendor/chart.umd.min.js?v=3010');
+        await loadLazyScript('js/vendor/chart.umd.min.js?v=3012');
         return Boolean(window.Chart);
     } catch (localErr) {
         try {
@@ -1500,6 +1602,7 @@ function renderStatements() {
 window.renderStatements = renderStatements;
 
 function exportFilteredSalesCSV() {
+    if (isCashierTodayOnlyMode()) return showToast("CSV export is restricted to Admin.", "error");
     if (orderHistory.length === 0) return showToast("No sales data available to export.");
 
     const todayISO = getLocalISODate();
@@ -1565,6 +1668,7 @@ function exportFilteredSalesCSV() {
 window.exportFilteredSalesCSV = exportFilteredSalesCSV;
 
 function exportExpensesCSV() {
+    if (_blockCashierDashboardAction('Expenses CSV export is restricted to Admin.')) return;
     if (dailyExpenses.length === 0) return showToast("No expenses recorded yet.");
 
     let csv = "Date,Time,Expense / Vendor Name,Category,Payment Mode,Cost (INR)\n";
@@ -1591,6 +1695,7 @@ window.exportExpensesCSV = exportExpensesCSV;
  * @returns {Promise<object>} The saved daily closing report
  */
 async function saveDailyClosingSummary(targetDate = null) {
+    if (_blockCashierDashboardAction('Daily closing summary writes are restricted to Admin/Manager.')) return null;
     const todayISO = targetDate || ((typeof getLocalISODate === 'function') ? getLocalISODate() : new Date().toISOString().slice(0, 10));
     const targetOrders = (Array.isArray(orderHistory) ? orderHistory : []).filter(o => {
         if (o && (String(o.status || '').toUpperCase() === 'VOID' || o.isVoided === true || o.voided === true || (o.void_audit && typeof o.void_audit === 'object') || (typeof isOrderVoided === 'function' && isOrderVoided(o)))) return false;
@@ -1698,6 +1803,7 @@ async function saveDailyClosingSummary(targetDate = null) {
 window.saveDailyClosingSummary = saveDailyClosingSummary;
 
 function printDailyZReport() {
+    if (_blockCashierDashboardAction('Z-Report printing is restricted to Admin/Manager.')) return;
     const todayISO = getLocalISODate();
     // Auto-persist daily closing summary to reports/{todayISO}
     saveDailyClosingSummary(todayISO).catch((err) => {
@@ -1723,7 +1829,7 @@ function printDailyZReport() {
 
     const zReportHtml = `
         <div style="text-align: center; font-family: monospace; font-size: 13px; line-height: 1.4; padding: 15px; width: 300px; margin: 0 auto;">
-            <div style="font-size: 16px; font-weight: bold;">${shopProfile.name || 'Royal Cafe'}</div>
+            <div style="font-size: 16px; font-weight: bold;">${escapeHtml(shopProfile.name || 'Royal Cafe')}</div>
             <div style="font-size: 11px;">DAILY CLOSE (Z-REPORT)</div>
             <div>Date: ${new Date().toLocaleDateString()} | ${new Date().toLocaleTimeString()}</div>
             <div style="border-bottom: 1px dashed #000; margin: 8px 0;"></div>

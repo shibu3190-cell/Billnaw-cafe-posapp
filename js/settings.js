@@ -611,12 +611,18 @@ window.setCustomGeminiKey = setCustomGeminiKey;
 
 async function refreshAiQuotaDisplay() {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (typeof window !== 'undefined' && (window.isTerminalLocked || localStorage.getItem('billnaw_terminal_locked') === 'true')) return;
+    const authToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token')) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token')) || '';
+    const staffToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token')) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token')) || '';
+    if (!staffToken && !authToken) return;
     try {
         const customKey = getCustomGeminiKey();
         const activeShopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (typeof shopProfile !== 'undefined' && shopProfile.storeCode) || (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_store_code') : null) || '';
         const headers = {};
         if (customKey) headers['x-gemini-api-key'] = customKey;
         if (activeShopId) headers['x-shop-id'] = activeShopId;
+        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+        if (staffToken) headers['x-staff-token'] = staffToken;
 
         const res = await fetch(`/api/ai/quota?clientId=${encodeURIComponent(activeShopId)}`, { headers });
         if (!res.ok) return;
@@ -756,9 +762,15 @@ async function openClientQuotaModal() {
     modal.style.display = 'flex';
 
     try {
+        if (typeof window !== 'undefined' && (window.isTerminalLocked || localStorage.getItem('billnaw_terminal_locked') === 'true')) return;
+        const authToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token')) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token')) || '';
+        const staffToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token')) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token')) || '';
+        if (!staffToken && !authToken) return;
         const headers = {};
         if (localKey) headers['x-gemini-api-key'] = localKey;
         if (activeShopId) headers['x-shop-id'] = activeShopId;
+        if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+        if (staffToken) headers['x-staff-token'] = staffToken;
 
         const res = await fetch(`/api/ai/quota?clientId=${encodeURIComponent(activeShopId)}`, { headers });
         if (res.ok) {
@@ -1805,6 +1817,16 @@ function switchTab(tabId) {
 }
 
 function switchTabDirect(tabId) {
+    // Enforce staff tab access even when invoked programmatically via switchTabDirect
+    const _activeStaffNav = (window && window.currentStaff) || (typeof currentStaff !== 'undefined' ? currentStaff : null);
+    const _accessCheckNav = (window && typeof window.canStaffAccessTab === 'function')
+        ? window.canStaffAccessTab
+        : (typeof canStaffAccessTab === 'function' ? canStaffAccessTab : null);
+    if (_activeStaffNav && _accessCheckNav && !_accessCheckNav(_activeStaffNav, tabId)) {
+        if (typeof showToast === 'function') showToast('Access restricted for your role.', 'error');
+        return;
+    }
+
     // Track navigation history for physical/gesture back button support
     if (!window._isNavigatingBack) {
         if (!window._appNavHistory) window._appNavHistory = ['pos'];

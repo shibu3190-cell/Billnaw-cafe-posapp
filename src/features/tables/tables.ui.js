@@ -74,19 +74,20 @@ export class TablesUI {
       return;
     }
 
+    const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     const cardsHtml = this.tables.map(table => {
       const statusClass = STATUS_BADGE_CLASSES[table.status] || 'badge-gray';
       const isSelected = table.id === this.selectedTableId ? 'table-card-selected' : '';
 
       return `
-        <div class="table-card ${statusClass} ${isSelected}" data-table-id="${table.id}">
+        <div class="table-card ${statusClass} ${isSelected}" data-table-id="${esc(table.id)}">
           <div class="table-header">
-            <span class="table-name">${table.name || table.id}</span>
-            <span class="table-badge ${statusClass}">${table.status}</span>
+            <span class="table-name">${esc(table.name || table.id)}</span>
+            <span class="table-badge ${statusClass}">${esc(table.status)}</span>
           </div>
           <div class="table-body">
-            <span class="table-capacity">Capacity: ${table.capacity || 4}</span>
-            ${table.guests_count ? `<span class="table-guests">Guests: ${table.guests_count}</span>` : ''}
+            <span class="table-capacity">Capacity: ${Number(table.capacity) || 4}</span>
+            ${table.guests_count ? `<span class="table-guests">Guests: ${Number(table.guests_count) || 0}</span>` : ''}
           </div>
         </div>
       `;

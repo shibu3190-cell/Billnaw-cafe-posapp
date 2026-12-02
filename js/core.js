@@ -1935,8 +1935,10 @@ window.setupTouchProtection = setupTouchProtection;
 const posMeshChannel = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('billnaw_pos_mesh') : null;
 
 function broadcastMeshEvent(eventData) {
-    if (posMeshChannel) {
-        try { posMeshChannel.postMessage(eventData); } catch(e) {}
+    if (posMeshChannel && eventData && typeof eventData === 'object') {
+        const sc = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+        const payload = eventData.storeCode !== undefined ? eventData : { ...eventData, storeCode: sc || '' };
+        try { posMeshChannel.postMessage(payload); } catch(e) {}
     }
 }
 window.broadcastMeshEvent = broadcastMeshEvent;
@@ -2267,6 +2269,105 @@ function sanitizeStaffRecordForCloud(staffRecord) {
     return clone;
 }
 
+function _fnv1aHex(str) {
+    const s = String(str || '');
+    let v = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+        v ^= s.charCodeAt(i);
+        v = Math.imul(v, 16777619);
+    }
+    return (v >>> 0).toString(16);
+}
+
+function _isLegacyQuarantineTenant(storeCode, email) {
+    const normCode = String(storeCode || '').trim().toUpperCase();
+    if (normCode && _fnv1aHex(normCode) === '94af19ab') return true;
+    const localEmail = String(email || '').trim().toLowerCase().split('@')[0];
+    return localEmail.length >= 12 && _fnv1aHex(localEmail.slice(0, 12)) === '9528d87c';
+}
+
+function _mergeTableItemsWithSkuGuard({ baseItems = [], otherItems = [], prevTable = null, remoteTable = null, useLocalAsBase = false, allowConcurrentUnion = false }) {
+    const prevKMap = (prevTable?.kotPrintedMap && typeof prevTable.kotPrintedMap === 'object' && !Array.isArray(prevTable.kotPrintedMap)) ? prevTable.kotPrintedMap : {};
+    const remKMap = (remoteTable?.kotPrintedMap && typeof remoteTable.kotPrintedMap === 'object' && !Array.isArray(remoteTable.kotPrintedMap)) ? remoteTable.kotPrintedMap : {};
+    const lookupMap = Object.create(null);
+    for (const [k, v] of Object.entries(prevKMap)) {
+        if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') lookupMap[k] = Number(v || 0);
+    }
+    for (const [k, v] of Object.entries(remKMap)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        const nVal = Number(v || 0);
+        if (nVal > (lookupMap[k] || 0)) lookupMap[k] = nVal;
+    }
+
+    const baseTableObj = useLocalAsBase ? prevTable : remoteTable;
+    const removedSet = new Set(
+        (Array.isArray(baseTableObj?.removedItemIds) ? baseTableObj.removedItemIds : []).map(r => String(r).trim()).filter(Boolean)
+    );
+    const combined = [...(Array.isArray(baseItems) ? baseItems : [])];
+    if (allowConcurrentUnion && Array.isArray(otherItems) && otherItems.length > 0 && Array.isArray(baseItems) && baseItems.length > 0) {
+        otherItems.forEach(oi => {
+            if (!oi || typeof oi !== 'object') return;
+            const oiIdStr = (oi.id !== undefined && oi.id !== null) ? String(oi.id) : '';
+            if (oiIdStr && removedSet.has(oiIdStr)) return;
+            const oiQty = Number(oi.qty ?? oi.quantity ?? 1);
+            if (!Number.isFinite(oiQty) || oiQty <= 0) return;
+            const exists = combined.some(bi => {
+                if (!bi || typeof bi !== 'object') return false;
+                if (oiIdStr && bi.id !== undefined && bi.id !== null && String(bi.id) === oiIdStr) return true;
+                return Boolean(bi.name && oi.name && bi.name === oi.name);
+            });
+            if (!exists) combined.push({ ...oi });
+        });
+    }
+
+    const prunedMap = {};
+    const mergedItems = combined.map(baseItem => {
+        if (!baseItem || typeof baseItem !== 'object') return baseItem;
+        const idStr = (baseItem.id !== undefined && baseItem.id !== null) ? String(baseItem.id) : '';
+        const peerItem = Array.isArray(otherItems)
+            ? otherItems.find(pi => pi && ((idStr && pi.id !== undefined && pi.id !== null && String(pi.id) === idStr) || (pi.name && baseItem.name && pi.name === baseItem.name)))
+            : null;
+        const pItem = useLocalAsBase ? baseItem : peerItem;
+        const rItem = useLocalAsBase ? peerItem : baseItem;
+        const qty = Number(baseItem.qty ?? baseItem.quantity ?? 1) || 0;
+        const maxPrinted = Math.max(
+            Number(baseItem.qtyKotPrinted || 0) || 0,
+            Number(peerItem?.qtyKotPrinted || 0) || 0,
+            idStr ? Number(lookupMap[idStr] || 0) : 0,
+            baseItem.name ? Number(lookupMap[baseItem.name] || 0) : 0
+        );
+        const clampedPrinted = Math.min(qty, maxPrinted);
+        if (clampedPrinted > 0) {
+            if (idStr) prunedMap[idStr] = Math.max(prunedMap[idStr] || 0, clampedPrinted);
+            if (baseItem.name) prunedMap[baseItem.name] = Math.max(prunedMap[baseItem.name] || 0, clampedPrinted);
+        }
+        let frozenPrice = Number(baseItem.price) || 0;
+        let frozenRate = Number(baseItem.rate ?? baseItem.price) || 0;
+        let frozenSnapAt = baseItem.priceSnapshotAt;
+        if (pItem && rItem) {
+            const pRate = Number(pItem.rate ?? pItem.price ?? 0);
+            const rRate = Number(rItem.rate ?? rItem.price ?? 0);
+            const pSnap = Number(pItem.priceSnapshotAt || 0);
+            const rSnap = Number(rItem.priceSnapshotAt || 0);
+            if ((pSnap > 0 && (rSnap === 0 || pSnap <= rSnap)) || (Number(pItem.qtyKotPrinted || 0) > 0 && Number(rItem.qtyKotPrinted || 0) === 0)) {
+                frozenPrice = pRate;
+                frozenRate = pRate;
+                frozenSnapAt = pItem.priceSnapshotAt || baseItem.priceSnapshotAt;
+            } else if (rSnap > 0) {
+                frozenPrice = rRate;
+                frozenRate = rRate;
+                frozenSnapAt = rItem.priceSnapshotAt || baseItem.priceSnapshotAt;
+            }
+        }
+        const nextItem = { ...baseItem, price: frozenPrice, rate: frozenRate };
+        if (frozenSnapAt !== undefined) nextItem.priceSnapshotAt = frozenSnapAt;
+        if (clampedPrinted > 0) nextItem.qtyKotPrinted = clampedPrinted;
+        return nextItem;
+    });
+
+    return { items: mergedItems, kotPrintedMap: prunedMap };
+}
+
 if (posMeshChannel) {
     posMeshChannel.onmessage = (event) => {
         const data = event?.data;
@@ -2340,6 +2441,10 @@ if (posMeshChannel) {
                 detail: { tableId: tId, status: tablesInfo[tId]?.status, tableData: tablesInfo[tId] }
             }));
         } else if (data.type === 'MENU_UPDATED' && Array.isArray(data.menu)) {
+            const activeMenuStore = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : (window.myClientID || '');
+            if (data.storeCode && activeMenuStore && String(data.storeCode).trim().toUpperCase() !== String(activeMenuStore).trim().toUpperCase()) {
+                return;
+            }
             const incomingVer = Number(data.version || 0);
             const localVer = Number(localStorage.getItem('billnaw_menu_version') || (shopProfile && shopProfile.menuVersion) || 0);
             if (incomingVer > 0 && localVer > 0 && incomingVer < localVer) {
@@ -2401,6 +2506,10 @@ if (posMeshChannel) {
                 window.culinaryInventory.syncMenuItems();
             }
         } else if (data.type === 'CATEGORIES_UPDATED' && Array.isArray(data.categories)) {
+            const activeCatStore = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : (window.myClientID || '');
+            if (data.storeCode && activeCatStore && String(data.storeCode).trim().toUpperCase() !== String(activeCatStore).trim().toUpperCase()) {
+                return;
+            }
             const incomingCatVer = Number(data.version || 0);
             const localCatVer = Number(localStorage.getItem('billnaw_menu_version') || (shopProfile && shopProfile.menuVersion) || 0);
             if (incomingCatVer > 0 && localCatVer > 0 && incomingCatVer < localCatVer) {
@@ -3321,7 +3430,9 @@ function handleRemoteFirestoreUpdate(data) {
             _changed.menu = true;
         }
     }
-    if (Array.isArray(data.categories) && data.categories.length > 0) {
+    const remoteCatsMenuVer = Number(data.menuVersion || 0);
+    const localCatsMenuVer = Number(localStorage.getItem('billnaw_menu_version') || (shopProfile && shopProfile.menuVersion) || 0);
+    if (Array.isArray(data.categories) && data.categories.length > 0 && !(remoteCatsMenuVer > 0 && localCatsMenuVer > 0 && remoteCatsMenuVer < localCatsMenuVer)) {
         const nextCatJson = JSON.stringify(data.categories);
         if (nextCatJson !== JSON.stringify(menuCategories || [])) {
             menuCategories = data.categories;
@@ -3365,7 +3476,6 @@ function handleRemoteFirestoreUpdate(data) {
         }
     }
     if (data.tables && typeof data.tables === 'object') {
-        const localTableCountBefore = (typeof tablesInfo === 'object' && tablesInfo) ? Object.keys(tablesInfo).length : 0;
         if (!tablesInfo || typeof tablesInfo !== 'object') tablesInfo = {};
 
         const newlyReadyTables = [];
@@ -3394,11 +3504,16 @@ function handleRemoteFirestoreUpdate(data) {
             const newStatus = tData.status;
             const prevItems = Array.isArray(prevTable?.items) ? prevTable.items : [];
             const remoteItems = Array.isArray(tData.items) ? tData.items : [];
+            const rTime = Math.max(_parseTableTs(tData.updatedAt), _parseTableTs(tData.savedTime), _parseTableTs(tData.clearedAt));
+            const lTime = Math.max(_parseTableTs(prevTable?.updatedAt), _parseTableTs(prevTable?.savedTime), _parseTableTs(prevTable?.clearedAt));
+            const isRemoteClear = (remoteItems.length === 0 && (newStatus === 'empty' || newStatus === 'vacant' || newStatus === 'cleared' || newStatus === 'available' || newStatus === 'billed' || !newStatus));
+            const hasExplicitRemoteClearSignal = Boolean(isRemoteClear && (newStatus === 'billed' || newStatus === 'cleared' || tData.lastOrderId || _parseTableTs(tData.clearedAt) > 0));
 
             // Guard against stale remote empty boot snapshots overwriting a locally active sibling table
-            if (prevTable && prevItems.length > 0 && remoteItems.length === 0 && (newStatus === 'empty' || newStatus === 'vacant' || !newStatus)) {
+            if (prevTable && prevItems.length > 0 && isRemoteClear) {
                 const remoteClearedTs = Math.max(_parseTableTs(tData.clearedAt), _parseTableTs(tData.updatedAt));
                 const localActiveTs = Math.max(_parseTableTs(prevTable.updatedAt), _parseTableTs(prevTable.savedTime));
+                const withinSkewClear = hasExplicitRemoteClearSignal && remoteClearedTs > 0 && (localActiveTs - remoteClearedTs) <= 60000;
                 const hasNewerCheckoutInHistory = remoteHistoryList.some(o => {
                     if (!o) return false;
                     const oTable = String(o.tableId || o.table_id || o.table || '').replace(/^Table\s+/i, '').trim();
@@ -3406,7 +3521,7 @@ function handleRemoteFirestoreUpdate(data) {
                     const oTs = Number(o.settled_at ? new Date(o.settled_at).getTime() : (o.created_at ? new Date(o.created_at).getTime() : (o.id || 0))) || 0;
                     return oTs >= localActiveTs;
                 });
-                if (!(newStatus === 'billed' || (remoteClearedTs > 0 && remoteClearedTs >= localActiveTs) || hasNewerCheckoutInHistory)) {
+                if (!(newStatus === 'billed' || newStatus === 'cleared' || withinSkewClear || (remoteClearedTs > 0 && remoteClearedTs >= localActiveTs) || hasNewerCheckoutInHistory)) {
                     continue;
                 }
             }
@@ -3420,17 +3535,20 @@ function handleRemoteFirestoreUpdate(data) {
                 }
             }
 
-            const rTime = Math.max(_parseTableTs(tData.updatedAt), _parseTableTs(tData.savedTime));
-            const lTime = Math.max(_parseTableTs(prevTable?.updatedAt), _parseTableTs(prevTable?.savedTime));
-            const useLocalAsBase = Boolean(prevTable && prevItems.length > 0 && lTime > 0 && (rTime === 0 || lTime > rTime));
-            const isRemoteClear = (remoteItems.length === 0 && (newStatus === 'empty' || newStatus === 'vacant' || newStatus === 'cleared' || newStatus === 'billed' || !newStatus));
+            const useLocalAsBase = Boolean(
+                !isRemoteClear &&
+                prevTable &&
+                prevItems.length > 0 &&
+                lTime > 0 &&
+                (rTime === 0 || lTime > rTime)
+            );
 
             // Non-mutating clone for merge (respecting LWW base table metadata)
             let mergedTable;
-            if (isRemoteClear && !useLocalAsBase) {
+            if (isRemoteClear) {
                 mergedTable = {
                     items: [],
-                    status: newStatus || 'empty',
+                    status: (newStatus === 'cleared' || newStatus === 'available') ? 'empty' : (newStatus || 'empty'),
                     savedTime: null,
                     lastReminder: null,
                     kotPrintedMap: {},
@@ -3439,6 +3557,7 @@ function handleRemoteFirestoreUpdate(data) {
                     lastAddonItemName: '',
                     readyForBillingTime: null,
                     readyForBillingBy: null,
+                    lastOrderId: tData.lastOrderId ?? null,
                     clearedAt: tData.clearedAt || tData.updatedAt || Date.now(),
                     updatedAt: tData.updatedAt || Date.now()
                 };
@@ -3454,64 +3573,21 @@ function handleRemoteFirestoreUpdate(data) {
                 if (pClear >= rClear) mergedTable.clearedAt = prevTable.clearedAt;
             }
 
-            // Preserve qtyKotPrinted, kotPrintedMap & frozen price snapshots across devices for running orders
-            if (remoteItems.length > 0 && newStatus !== 'empty' && newStatus !== 'billed') {
-                const lookupMap = Object.create(null);
-                const prevKMap = (prevTable?.kotPrintedMap && typeof prevTable.kotPrintedMap === 'object' && !Array.isArray(prevTable.kotPrintedMap)) ? prevTable.kotPrintedMap : {};
-                const remKMap = (tData.kotPrintedMap && typeof tData.kotPrintedMap === 'object' && !Array.isArray(tData.kotPrintedMap)) ? tData.kotPrintedMap : {};
-                for (const [k, v] of Object.entries(prevKMap)) {
-                    if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') lookupMap[k] = Number(v || 0);
-                }
-                for (const [k, v] of Object.entries(remKMap)) {
-                    if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') lookupMap[k] = Math.max(Number(lookupMap[k] || 0), Number(v || 0));
-                }
-                const prunedMap = {};
+            // Preserve qtyKotPrinted, kotPrintedMap, concurrent items within 60s skew & frozen price snapshots for running orders
+            if (remoteItems.length > 0 && newStatus !== 'empty' && newStatus !== 'cleared' && newStatus !== 'available' && newStatus !== 'billed') {
                 const baseItems = useLocalAsBase ? prevItems : remoteItems;
                 const otherItems = useLocalAsBase ? remoteItems : prevItems;
-
-                mergedTable.items = baseItems.map(baseItem => {
-                    if (!baseItem || typeof baseItem !== 'object') return baseItem;
-                    const otherItem = otherItems.find(oi => oi && ((oi.id !== undefined && String(oi.id) === String(baseItem.id)) || (oi.name && baseItem.name && oi.name === baseItem.name)));
-                    const lItem = useLocalAsBase ? baseItem : otherItem;
-                    const rItem = useLocalAsBase ? otherItem : baseItem;
-
-                    const idKey = (baseItem.id !== undefined && baseItem.id !== null) ? String(baseItem.id) : '';
-                    const nameKey = (baseItem.name && typeof baseItem.name === 'string') ? baseItem.name : '';
-                    const mapQty = Number((idKey && lookupMap[idKey] !== undefined) ? lookupMap[idKey] : ((nameKey && lookupMap[nameKey] !== undefined) ? lookupMap[nameKey] : 0));
-                    const maxPrinted = Math.max(
-                        Number(lItem?.qtyKotPrinted || 0),
-                        Number(rItem?.qtyKotPrinted || 0),
-                        Number.isFinite(mapQty) ? mapQty : 0
-                    );
-                    const orderedQty = Number(baseItem.qty || baseItem.quantity || 1);
-                    const clampedPrinted = maxPrinted > 0 ? Math.min(orderedQty, maxPrinted) : Number(baseItem.qtyKotPrinted || 0);
-                    if (clampedPrinted > 0) {
-                        if (idKey && idKey !== '__proto__' && idKey !== 'constructor' && idKey !== 'prototype') prunedMap[idKey] = clampedPrinted;
-                        if (nameKey && nameKey !== '__proto__' && nameKey !== 'constructor' && nameKey !== 'prototype') prunedMap[nameKey] = clampedPrinted;
-                    }
-
-                    // Preserve frozen price/rate/priceSnapshotAt (earliest active order price snapshot wins)
-                    let frozenPrice = baseItem.price;
-                    let frozenRate = baseItem.rate !== undefined ? baseItem.rate : baseItem.price;
-                    let frozenSnapAt = baseItem.priceSnapshotAt;
-                    if (lItem && lItem.priceSnapshotAt !== undefined && lItem.priceSnapshotAt !== null) {
-                        if (!rItem || rItem.priceSnapshotAt === undefined || rItem.priceSnapshotAt === null || Number(lItem.priceSnapshotAt) <= Number(rItem.priceSnapshotAt)) {
-                            frozenPrice = lItem.price;
-                            frozenRate = lItem.rate !== undefined ? lItem.rate : lItem.price;
-                            frozenSnapAt = lItem.priceSnapshotAt;
-                        }
-                    }
-
-                    const nextItem = {
-                        ...baseItem,
-                        price: frozenPrice,
-                        rate: frozenRate
-                    };
-                    if (frozenSnapAt !== undefined) nextItem.priceSnapshotAt = frozenSnapAt;
-                    if (clampedPrinted > 0) nextItem.qtyKotPrinted = clampedPrinted;
-                    return nextItem;
+                const allowConcurrentUnion = (lTime === 0 || rTime === 0 || Math.abs(lTime - rTime) <= 60000);
+                const mergedItemsState = _mergeTableItemsWithSkuGuard({
+                    baseItems,
+                    otherItems,
+                    prevTable,
+                    remoteTable: tData,
+                    useLocalAsBase,
+                    allowConcurrentUnion
                 });
-                mergedTable.kotPrintedMap = prunedMap;
+                mergedTable.items = mergedItemsState.items;
+                mergedTable.kotPrintedMap = mergedItemsState.kotPrintedMap;
                 if (useLocalAsBase && prevTable.status) {
                     mergedTable.status = prevTable.status;
                 }
@@ -3596,11 +3672,6 @@ function handleRemoteFirestoreUpdate(data) {
             newlyAddonTables.forEach(t => {
                 triggerItemAddedAlert(t.tableId, t.tableName, t.itemName, t.staffName, t.addonAddedAt, { skipSyncUI: true });
             });
-        }
-
-        // If local device has more tables than remote cloud snapshot, immediately push back full local tables
-        if (localTableCountBefore > Object.keys(data.tables).length && typeof dispatchBackendStoreSync === 'function') {
-            dispatchBackendStoreSync({ tables: tablesInfo }, true);
         }
     }
     if (Array.isArray(data.history) || (data.history && typeof data.history === 'object')) {
@@ -3833,7 +3904,7 @@ function getStoreCollectionName(code = null) {
     if (clean.startsWith('shop-') || clean.startsWith('shop_')) {
         return "shops";
     }
-    if (clean.startsWith('client-') || clean === 'bongbhoj-terminal') {
+    if (clean.startsWith('client-') || clean.startsWith('client_') || clean === 'bongbhoj-terminal') {
         return "clients";
     }
     if (clean.startsWith('cafe-') || clean.startsWith('cafe_')) {
@@ -3992,6 +4063,7 @@ function subscribeDevicesCloudListener(targetStoreCode = null) {
             if (typeof checkDeviceAuthorizationStatus === 'function') checkDeviceAuthorizationStatus();
         }, (err) => {
             console.warn('[Firestore] devices listener warning:', err.message);
+            firestoreDevicesUnsubscribe = null;
         });
         return firestoreDevicesUnsubscribe;
     } catch (err) {
@@ -4070,6 +4142,7 @@ function subscribeSessionsCloudListener(targetStoreCode = null) {
             if (typeof renderStaffManagementUI === 'function') renderStaffManagementUI();
         }, (err) => {
             console.warn('[Firestore] sessions listener warning:', err.message);
+            firestoreSessionsUnsubscribe = null;
         });
         return firestoreSessionsUnsubscribe;
     } catch (err) {
@@ -4101,7 +4174,7 @@ function subscribeStaffCloudListener(targetStoreCode = null) {
             // Known Cross-Tenant Leaked Staff Quarantine (Bapi shop staff ids must never enter Abhijit shop)
             const activeStoreCode = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : (targetStoreCode || window.myClientID || shopProfile?.storeCode || '');
             const shopEmail = String(shopProfile?.ownerEmail || shopProfile?.email || '').toLowerCase().trim();
-            const isAbhijitShop = activeStoreCode === 'SHOP_ABHIJITMODAK' || shopEmail.includes('abhijitmodak');
+            const isAbhijitShop = _isLegacyQuarantineTenant(activeStoreCode, shopEmail);
             const BAPI_LEAKED_IDS = new Set(['1793965135000', '1793965355981', '1794229462515', '1794307359978', '1794308489640', '1794308708078', '1794308990021', '1794309081290', '1794310972228']);
 
             // Authoritative Roster Invariant:
@@ -4251,6 +4324,7 @@ function subscribeStaffCloudListener(targetStoreCode = null) {
             window.dispatchEvent(new CustomEvent('billnaw:staff-updated', { detail: { staff: validSubDocs } }));
         }, (err) => {
             console.warn('[Firestore] staff listener warning:', err.message);
+            firestoreStaffUnsubscribe = null;
         });
         return firestoreStaffUnsubscribe;
     } catch (err) {
@@ -4402,8 +4476,13 @@ function subscribeInvoicesCloudListener(targetStoreCode = null) {
                     }
                     firestoreInvoicesUnsubscribe = window.firestoreOnSnapshot(boundedFallback, handleInvoiceSnap, (fallbackErr) => {
                         console.warn('[Firestore] invoices fallback warning:', fallbackErr ? fallbackErr.message : fallbackErr);
+                        firestoreInvoicesUnsubscribe = null;
                     });
-                } catch (fallbackEx) {}
+                } catch (fallbackEx) {
+                    firestoreInvoicesUnsubscribe = null;
+                }
+            } else {
+                firestoreInvoicesUnsubscribe = null;
             }
         });
         return firestoreInvoicesUnsubscribe;
@@ -4476,6 +4555,20 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
             const entries = [];
             if (Array.isArray(changes)) {
                 changes.forEach((ch) => {
+                    if (ch && ch.type === 'removed' && ch.doc) {
+                        if (ch.doc.metadata && ch.doc.metadata.hasPendingWrites) return;
+                        entries.push({
+                            id: ch.doc.id,
+                            data: {
+                                id: ch.doc.id,
+                                status: 'cleared',
+                                items: [],
+                                clearedAt: Date.now(),
+                                updatedAt: Date.now()
+                            }
+                        });
+                        return;
+                    }
                     if (ch && ch.type !== 'removed' && ch.doc && typeof ch.doc.data === 'function') {
                         if (ch.doc.metadata && ch.doc.metadata.hasPendingWrites) return;
                         entries.push({ id: ch.doc.id, data: ch.doc.data() });
@@ -4510,19 +4603,21 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                 const newStatus = tData.status || '';
                 const rTime = Math.max(parseTs(tData.updatedAt), parseTs(tData.savedTime), parseTs(tData.clearedAt));
                 const lTime = Math.max(parseTs(prevTable?.updatedAt), parseTs(prevTable?.savedTime), parseTs(prevTable?.clearedAt));
-                const isRemoteClear = remoteItems.length === 0 && (newStatus === 'empty' || newStatus === 'vacant' || newStatus === 'billed' || !newStatus);
+                const isRemoteClear = remoteItems.length === 0 && (newStatus === 'empty' || newStatus === 'vacant' || newStatus === 'cleared' || newStatus === 'available' || newStatus === 'billed' || !newStatus);
+                const hasExplicitRemoteClear = Boolean(isRemoteClear && (newStatus === 'billed' || newStatus === 'cleared' || tData.lastOrderId || parseTs(tData.clearedAt) > 0));
 
                 // Guard against untimestamped/stale empty subdoc overwriting a locally active table
                 if (prevTable && prevItems.length > 0 && isRemoteClear) {
                     const remoteClearedTs = Math.max(parseTs(tData.clearedAt), parseTs(tData.updatedAt));
                     const localActiveTs = Math.max(parseTs(prevTable.updatedAt), parseTs(prevTable.savedTime));
-                    if (!(newStatus === 'billed' || (remoteClearedTs > 0 && remoteClearedTs >= localActiveTs))) {
+                    const withinSkewClear = hasExplicitRemoteClear && remoteClearedTs > 0 && (localActiveTs - remoteClearedTs) <= 60000;
+                    if (!(newStatus === 'billed' || newStatus === 'cleared' || withinSkewClear || (remoteClearedTs > 0 && remoteClearedTs >= localActiveTs))) {
                         continue;
                     }
                 }
 
-                // Skip stale table subdoc updates when local state is strictly newer
-                if (prevTable && lTime > 0 && rTime > 0 && rTime < lTime) continue;
+                // Skip stale table subdoc updates only when outside 60s clock skew window and not a checkout clear
+                if (prevTable && lTime > 0 && rTime > 0 && (lTime - rTime) > 60000 && !isRemoteClear) continue;
 
                 // Protect recently cleared local table from stale active snapshot
                 const localClearedTs = parseTs(prevTable?.clearedAt);
@@ -4534,12 +4629,20 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                 delete cleanRemote._writerId;
                 delete cleanRemote._syncedAt;
 
+                const useLocalAsBase = Boolean(
+                    !isRemoteClear &&
+                    prevTable &&
+                    prevItems.length > 0 &&
+                    lTime > 0 &&
+                    (rTime === 0 || lTime > rTime)
+                );
+
                 let mergedTable;
                 if (isRemoteClear) {
-                    // Clean reset on empty/cleared/billed transition: never carry over stale kotPrintedMap, notes, discount, or readyForBillingBy
+                    // Clean reset on empty/cleared/available/billed transition
                     mergedTable = {
                         items: [],
-                        status: newStatus || 'empty',
+                        status: (newStatus === 'cleared' || newStatus === 'available') ? 'empty' : (newStatus || 'empty'),
                         savedTime: null,
                         lastReminder: null,
                         kotPrintedMap: {},
@@ -4548,51 +4651,28 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                         lastAddonItemName: '',
                         readyForBillingTime: null,
                         readyForBillingBy: null,
+                        lastOrderId: cleanRemote.lastOrderId ?? null,
                         clearedAt: cleanRemote.clearedAt || cleanRemote.updatedAt || Date.now(),
                         updatedAt: cleanRemote.updatedAt || Date.now()
                     };
                     if (cleanRemote.name || prevTable?.name) mergedTable.name = cleanRemote.name || prevTable.name;
                 } else {
-                    mergedTable = prevTable ? { ...prevTable, ...cleanRemote } : { ...cleanRemote };
-                    const lookupMap = Object.create(null);
-                    const prevKMap = (prevTable?.kotPrintedMap && typeof prevTable.kotPrintedMap === 'object' && !Array.isArray(prevTable.kotPrintedMap)) ? prevTable.kotPrintedMap : {};
-                    const remKMap = (cleanRemote.kotPrintedMap && typeof cleanRemote.kotPrintedMap === 'object' && !Array.isArray(cleanRemote.kotPrintedMap)) ? cleanRemote.kotPrintedMap : {};
-                    for (const [k, v] of Object.entries(prevKMap)) {
-                        if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') lookupMap[k] = Number(v || 0);
-                    }
-                    for (const [k, v] of Object.entries(remKMap)) {
-                        if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') lookupMap[k] = Math.max(Number(lookupMap[k] || 0), Number(v || 0));
-                    }
-                    const prunedMap = {};
-                    mergedTable.items = remoteItems.map((rItem) => {
-                        if (!rItem || typeof rItem !== 'object') return rItem;
-                        const lItem = prevItems.find((li) => li && ((li.id !== undefined && String(li.id) === String(rItem.id)) || (li.name && rItem.name && li.name === rItem.name)));
-                        const idKey = (rItem.id !== undefined && rItem.id !== null) ? String(rItem.id) : '';
-                        const nameKey = (rItem.name && typeof rItem.name === 'string') ? rItem.name : '';
-                        const mapQty = Number((idKey && lookupMap[idKey] !== undefined) ? lookupMap[idKey] : ((nameKey && lookupMap[nameKey] !== undefined) ? lookupMap[nameKey] : 0));
-                        const maxPrinted = Math.max(Number(lItem?.qtyKotPrinted || 0), Number(rItem.qtyKotPrinted || 0), Number.isFinite(mapQty) ? mapQty : 0);
-                        const orderedQty = Number(rItem.qty || rItem.quantity || 1);
-                        const clampedPrinted = maxPrinted > 0 ? Math.min(orderedQty, maxPrinted) : Number(rItem.qtyKotPrinted || 0);
-                        if (clampedPrinted > 0) {
-                            if (idKey && idKey !== '__proto__' && idKey !== 'constructor' && idKey !== 'prototype') prunedMap[idKey] = clampedPrinted;
-                            if (nameKey && nameKey !== '__proto__' && nameKey !== 'constructor' && nameKey !== 'prototype') prunedMap[nameKey] = clampedPrinted;
-                        }
-                        let frozenPrice = rItem.price;
-                        let frozenRate = rItem.rate !== undefined ? rItem.rate : rItem.price;
-                        let frozenSnapAt = rItem.priceSnapshotAt;
-                        if (lItem && lItem.priceSnapshotAt !== undefined && lItem.priceSnapshotAt !== null) {
-                            if (rItem.priceSnapshotAt === undefined || rItem.priceSnapshotAt === null || Number(lItem.priceSnapshotAt) <= Number(rItem.priceSnapshotAt)) {
-                                frozenPrice = lItem.price;
-                                frozenRate = lItem.rate !== undefined ? lItem.rate : lItem.price;
-                                frozenSnapAt = lItem.priceSnapshotAt;
-                            }
-                        }
-                        const nextItem = { ...rItem, price: frozenPrice, rate: frozenRate };
-                        if (frozenSnapAt !== undefined) nextItem.priceSnapshotAt = frozenSnapAt;
-                        if (clampedPrinted > 0) nextItem.qtyKotPrinted = clampedPrinted;
-                        return nextItem;
+                    mergedTable = prevTable
+                        ? (useLocalAsBase ? { ...cleanRemote, ...prevTable } : { ...prevTable, ...cleanRemote })
+                        : { ...cleanRemote };
+                    const baseItems = useLocalAsBase ? prevItems : remoteItems;
+                    const otherItems = useLocalAsBase ? remoteItems : prevItems;
+                    const allowConcurrentUnion = (lTime === 0 || rTime === 0 || Math.abs(lTime - rTime) <= 60000);
+                    const mergedItemsState = _mergeTableItemsWithSkuGuard({
+                        baseItems,
+                        otherItems,
+                        prevTable,
+                        remoteTable: cleanRemote,
+                        useLocalAsBase,
+                        allowConcurrentUnion
                     });
-                    mergedTable.kotPrintedMap = prunedMap;
+                    mergedTable.items = mergedItemsState.items;
+                    mergedTable.kotPrintedMap = mergedItemsState.kotPrintedMap;
                     if (String(mergedTable.status || '').trim().toLowerCase() !== 'ready_for_billing') {
                         mergedTable.readyForBillingTime = null;
                         mergedTable.readyForBillingBy = null;
@@ -4673,12 +4753,9 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                 }
             }
         }, (err) => {
-            const code = err && err.code ? String(err.code) : '';
-            if (code === 'permission-denied' || code === 'resource-exhausted') {
-                if (firestoreTablesUnsubscribe) {
-                    try { firestoreTablesUnsubscribe(); } catch (_) {}
-                    firestoreTablesUnsubscribe = null;
-                }
+            if (firestoreTablesUnsubscribe) {
+                try { firestoreTablesUnsubscribe(); } catch (_) {}
+                firestoreTablesUnsubscribe = null;
             }
             console.debug('[Firestore] tables subcollection listener fallback to root doc:', err?.message || err);
         });
@@ -4742,6 +4819,7 @@ function subscribeMenuMetaCloudListener(targetStoreCode = null) {
         }, (err) => {
             // Silently fall back if subcollection listener is restricted or quota paused
             console.debug('[Firestore] menu_meta listener notice:', err?.message || err);
+            firestoreMenuMetaUnsubscribe = null;
         });
         return firestoreMenuMetaUnsubscribe;
     } catch (err) {
@@ -4750,6 +4828,76 @@ function subscribeMenuMetaCloudListener(targetStoreCode = null) {
     }
 }
 window.subscribeMenuMetaCloudListener = subscribeMenuMetaCloudListener;
+
+let firestoreInventoryStockUnsubscribe = null;
+
+function _applyRealtimeStockLevelsToLocalMenu(levelsObj, itemTimestampsObj = null, fallbackTsMs = 0) {
+    if (!levelsObj || typeof levelsObj !== 'object' || !Array.isArray(menuItems) || menuItems.length === 0) return false;
+    let changed = false;
+    menuItems = menuItems.map(m => {
+        if (!m || m.id === undefined) return m;
+        const k = String(m.id);
+        if (!Object.prototype.hasOwnProperty.call(levelsObj, k)) return m;
+        const nextQty = Number(levelsObj[k]);
+        if (!Number.isFinite(nextQty) || nextQty < 0) return m;
+        const perItemTs = (itemTimestampsObj && Number.isFinite(Number(itemTimestampsObj[k])))
+            ? Number(itemTimestampsObj[k])
+            : fallbackTsMs;
+        const localStockUpdatedMs = Number(m.stockUpdatedAt ?? 0) || 0;
+        if (perItemTs > 0 && localStockUpdatedMs > perItemTs) return m;
+        const curQty = Number(m.stockQty ?? m.stock);
+        if (curQty === nextQty) {
+            if (perItemTs > localStockUpdatedMs) return { ...m, stockUpdatedAt: perItemTs };
+            return m;
+        }
+        changed = true;
+        return { ...m, stockQty: nextQty, stock: nextQty, stockUpdatedAt: perItemTs || Date.now() };
+    });
+    if (changed) {
+        window.menuItems = menuItems;
+        if (typeof idb !== 'undefined' && idb && typeof idb.set === 'function') {
+            idb.set('cafe_menu', menuItems);
+        }
+        if (typeof scheduleUIUpdate === 'function') {
+            scheduleUIUpdate({ menu: true });
+        } else {
+            if (typeof renderMenuUI === 'function') renderMenuUI();
+            if (typeof renderMenuCatalogUI === 'function') renderMenuCatalogUI();
+            if (typeof syncMenuUIQuantities === 'function') syncMenuUIQuantities();
+        }
+    }
+    return changed;
+}
+
+function subscribeInventoryStockListener(targetStoreCode = null) {
+    if (!window.firestoreDB || !window.firestoreDoc || !window.firestoreOnSnapshot) return null;
+    if (firestoreInventoryStockUnsubscribe) {
+        try { firestoreInventoryStockUnsubscribe(); } catch (e) {}
+        firestoreInventoryStockUnsubscribe = null;
+    }
+    try {
+        const storeCode = targetStoreCode || getActiveStoreIdentifier();
+        if (!storeCode) return null;
+        const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(storeCode) : 'shops';
+        const stockDocRef = window.firestoreDoc(window.firestoreDB, rootCol, storeCode, 'inventory_stock', 'levels');
+        if (!stockDocRef) return null;
+
+        firestoreInventoryStockUnsubscribe = window.firestoreOnSnapshot(stockDocRef, (snap) => {
+            if (!snap || !snap.exists || !snap.exists()) return;
+            const d = snap.data() || {};
+            const fallbackTs = Date.parse(d.updatedAt || 0) || 0;
+            _applyRealtimeStockLevelsToLocalMenu(d.levels, d.itemTimestamps, fallbackTs);
+        }, (err) => {
+            console.debug('[Firestore] inventory_stock listener notice:', err?.message || err);
+            firestoreInventoryStockUnsubscribe = null;
+        });
+        return firestoreInventoryStockUnsubscribe;
+    } catch (err) {
+        console.debug('Error attaching inventory_stock listener:', err);
+        return null;
+    }
+}
+window.subscribeInventoryStockListener = subscribeInventoryStockListener;
 
 async function syncBundledMenuFromCloud(storeCode, expectedVersion = null) {
     if (!storeCode) return;
@@ -4946,6 +5094,9 @@ function attachFirestoreListener(targetStoreCode = null) {
                                 lastSubscribedWasBillingRole === isBillingRole && 
                                 lastSubscribedWasRootDoc === needsRootStoreDoc &&
                                 firestoreDevicesUnsubscribe &&
+                                (isKdsStation || !window.firestoreCollection || Boolean(firestoreTablesUnsubscribe)) &&
+                                (isKdsStation || !window.firestoreDoc || Boolean(firestoreMenuMetaUnsubscribe)) &&
+                                (isKdsStation || !window.firestoreDoc || Boolean(firestoreInventoryStockUnsubscribe)) &&
                                 (!needsRootStoreDoc || firestoreUnsubscribe));
 
     if (roleStateUnchanged) {
@@ -4998,6 +5149,7 @@ function attachFirestoreListener(targetStoreCode = null) {
         subscribeStaffCloudListener(targetStoreCode);
         subscribeTablesCloudListener(targetStoreCode);
         subscribeMenuMetaCloudListener(targetStoreCode);
+        subscribeInventoryStockListener(targetStoreCode);
 
         // Billing / Counter Cashier terminals: listen to decoupled 10-day invoices subcollection
         if (isBillingRole) {
@@ -5092,6 +5244,10 @@ function detachFirestoreListener() {
         try { firestoreMenuMetaUnsubscribe(); } catch(e) {}
         firestoreMenuMetaUnsubscribe = null;
     }
+    if (firestoreInventoryStockUnsubscribe) {
+        try { firestoreInventoryStockUnsubscribe(); } catch(e) {}
+        firestoreInventoryStockUnsubscribe = null;
+    }
     setCloudSyncStatus('offline', 'Disconnected');
 }
 window.detachFirestoreListener = detachFirestoreListener;
@@ -5099,7 +5255,9 @@ window.unsubscribeFirestoreListeners = detachFirestoreListener;
 
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('firebaseLoaded', () => {
-        attachFirestoreListener();
+        if (window.auth && window.auth.currentUser) {
+            attachFirestoreListener();
+        }
         const status = typeof getDeviceStatus === 'function' ? getDeviceStatus() : localStorage.getItem('billnaw_device_status');
         if (status === 'PENDING') {
             const devId = typeof getOrCreateDeviceId === 'function' ? getOrCreateDeviceId() : (localStorage.getItem('billnaw_device_id') || localStorage.getItem('bongbhoj_device_id'));
@@ -5327,8 +5485,24 @@ function writeOfflineSyncQueueMap(map) {
     } catch (e) {}
 }
 
-async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) {
+function stripRestrictedSyncPayloadKeys(payload = {}) {
+    if (!payload || typeof payload !== 'object') return {};
+    const next = { ...payload };
+    const RESTRICTED_SYNC_KEYS = [
+        'staff', 'replaceStaff', 'deletedStaffId', 'deletedStaffIds',
+        'profile', 'ownerEmail',
+        'menu', 'categories', 'menuVersion', 'deletedMenuIds', 'deletedMenuNames',
+        'stockModifiedIds', 'replaceMenu',
+        'expenses', 'dailyReport'
+    ];
+    RESTRICTED_SYNC_KEYS.forEach(k => delete next[k]);
+    return next;
+}
+if (typeof window !== 'undefined') window.stripRestrictedSyncPayloadKeys = stripRestrictedSyncPayloadKeys;
+
+async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, options = {}) {
     if (!partialPayload || typeof partialPayload !== 'object') return false;
+    const isFromOfflineQueue = Boolean(options && options.fromQueue === true);
     const activeStoreCode = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) ||
                       localStorage.getItem('billnaw_store_code') ||
                       localStorage.getItem('billnaw_shop_code') ||
@@ -5350,21 +5524,98 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
         sanitizedPartial.staff = sanitizedPartial.staff.map(sanitizeStaffRecordForCloud);
     }
 
+    const _isSafeSyncKey = (k) => k !== '__proto__' && k !== 'constructor' && k !== 'prototype';
     const _mergePendingPayloads = (baseObj, incomingObj, targetCode) => {
         const prev = (baseObj && typeof baseObj === 'object') ? baseObj : {};
         const next = (incomingObj && typeof incomingObj === 'object') ? incomingObj : {};
         const merged = { ...prev, ...next, storeCode: targetCode };
-        // Deep-merge partial table & stock deltas so coalescing never drops earlier queued edits
+        // Deep-merge partial table, stock, & history deltas so coalescing never drops earlier queued bills or items
         if (prev.tables && typeof prev.tables === 'object' && next.tables && typeof next.tables === 'object') {
-            merged.tables = { ...prev.tables, ...next.tables };
+            const safeTables = {};
+            for (const [k, v] of Object.entries(prev.tables)) { if (_isSafeSyncKey(k)) safeTables[k] = v; }
+            for (const [k, v] of Object.entries(next.tables)) { if (_isSafeSyncKey(k)) safeTables[k] = v; }
+            merged.tables = safeTables;
         }
         if (prev.stockUpdates && typeof prev.stockUpdates === 'object' && next.stockUpdates && typeof next.stockUpdates === 'object') {
-            merged.stockUpdates = { ...prev.stockUpdates, ...next.stockUpdates };
+            const safeUpdates = {};
+            for (const [k, v] of Object.entries(prev.stockUpdates)) { if (_isSafeSyncKey(k)) safeUpdates[k] = v; }
+            for (const [k, v] of Object.entries(next.stockUpdates)) { if (_isSafeSyncKey(k)) safeUpdates[k] = v; }
+            merged.stockUpdates = safeUpdates;
+        }
+        if (prev.stockDeltas && typeof prev.stockDeltas === 'object' && next.stockDeltas && typeof next.stockDeltas === 'object') {
+            const combinedDeltas = {};
+            for (const [k, v] of Object.entries(prev.stockDeltas)) {
+                if (_isSafeSyncKey(k)) combinedDeltas[k] = v;
+            }
+            for (const [itemId, rawD] of Object.entries(next.stockDeltas)) {
+                if (!_isSafeSyncKey(itemId)) continue;
+                const prevD = combinedDeltas[itemId];
+                if (prevD === undefined) {
+                    combinedDeltas[itemId] = rawD;
+                } else {
+                    const prevVal = (prevD && typeof prevD === 'object') ? Number(prevD.delta || 0) : Number(prevD || 0);
+                    const nextVal = (rawD && typeof rawD === 'object') ? Number(rawD.delta || 0) : Number(rawD || 0);
+                    const fallbackQty = (rawD && typeof rawD === 'object' && rawD.fallbackQty !== undefined)
+                        ? rawD.fallbackQty
+                        : (prevD && typeof prevD === 'object' ? prevD.fallbackQty : undefined);
+                    combinedDeltas[itemId] = (fallbackQty !== undefined)
+                        ? { delta: prevVal + nextVal, fallbackQty }
+                        : (prevVal + nextVal);
+                }
+            }
+            merged.stockDeltas = combinedDeltas;
+        }
+        if (Array.isArray(prev.history) && Array.isArray(next.history)) {
+            const histByKey = new Map();
+            prev.history.forEach(h => { if (h) histByKey.set(String(h.id || h.billNo || Math.random()), h); });
+            next.history.forEach(h => { if (h) histByKey.set(String(h.id || h.billNo || Math.random()), h); });
+            merged.history = Array.from(histByKey.values()).slice(0, 50);
         }
         return merged;
     };
 
-    const storeBucket = _mergePendingPayloads(pendingBackendSyncByStore[activeStoreCode], sanitizedPartial, activeStoreCode);
+    const _subtractCommittedFromQueue = (queuedBucket, committedPayload) => {
+        if (!queuedBucket || typeof queuedBucket !== 'object') return {};
+        const nextQ = { ...queuedBucket };
+        if (nextQ.tables && committedPayload.tables && typeof nextQ.tables === 'object') {
+            const remainingTables = {};
+            for (const [tId, qTbl] of Object.entries(nextQ.tables)) {
+                if (!_isSafeSyncKey(tId)) continue;
+                const cTbl = committedPayload.tables[tId];
+                if (!cTbl || (Number(qTbl?.updatedAt || 0) > Number(cTbl?.updatedAt || 0))) {
+                    remainingTables[tId] = qTbl;
+                }
+            }
+            if (Object.keys(remainingTables).length > 0) nextQ.tables = remainingTables;
+            else delete nextQ.tables;
+        }
+        if (Array.isArray(nextQ.history) && Array.isArray(committedPayload.history)) {
+            const committedIds = new Set(committedPayload.history.map(h => h && String(h.id || h.billNo || '')).filter(Boolean));
+            const remHist = nextQ.history.filter(h => h && !committedIds.has(String(h.id || h.billNo || '')));
+            if (remHist.length > 0) nextQ.history = remHist;
+            else delete nextQ.history;
+        }
+        if (nextQ.stockDeltas && committedPayload.stockDeltas && typeof nextQ.stockDeltas === 'object') {
+            const remDeltas = {};
+            for (const [idKey, qD] of Object.entries(nextQ.stockDeltas)) {
+                if (!_isSafeSyncKey(idKey)) continue;
+                const qVal = (qD && typeof qD === 'object') ? Number(qD.delta || 0) : Number(qD || 0);
+                const cD = committedPayload.stockDeltas[idKey];
+                const cVal = (cD && typeof cD === 'object') ? Number(cD.delta || 0) : Number(cD || 0);
+                const diff = qVal - cVal;
+                if (diff !== 0) {
+                    remDeltas[idKey] = (qD && typeof qD === 'object') ? { ...qD, delta: diff } : diff;
+                }
+            }
+            if (Object.keys(remDeltas).length > 0) nextQ.stockDeltas = remDeltas;
+            else delete nextQ.stockDeltas;
+        }
+        return nextQ;
+    };
+
+    const storeBucket = isFromOfflineQueue
+        ? { ...(pendingBackendSyncByStore[activeStoreCode] || {}), storeCode: activeStoreCode }
+        : _mergePendingPayloads(pendingBackendSyncByStore[activeStoreCode], sanitizedPartial, activeStoreCode);
     const activeOwnerEmail = (typeof shopProfile !== 'undefined' && (shopProfile?.ownerEmail || shopProfile?.email)) ||
                              localStorage.getItem('billnaw_auth_email') ||
                              localStorage.getItem('billnaw_owner_email') ||
@@ -5372,10 +5623,12 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
     if (activeOwnerEmail && !storeBucket.ownerEmail) {
         storeBucket.ownerEmail = activeOwnerEmail.trim().toLowerCase();
     }
-    pendingBackendSyncByStore[activeStoreCode] = storeBucket;
-    if (typeof window !== 'undefined') {
-        window._syncQueueGenByStore = window._syncQueueGenByStore || {};
-        window._syncQueueGenByStore[activeStoreCode] = (window._syncQueueGenByStore[activeStoreCode] || 0) + 1;
+    if (!isFromOfflineQueue) {
+        pendingBackendSyncByStore[activeStoreCode] = storeBucket;
+        if (typeof window !== 'undefined') {
+            window._syncQueueGenByStore = window._syncQueueGenByStore || {};
+            window._syncQueueGenByStore[activeStoreCode] = (window._syncQueueGenByStore[activeStoreCode] || 0) + 1;
+        }
     }
 
     const doSync = async (targetStoreCode = activeStoreCode) => {
@@ -5383,8 +5636,8 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
         const dispatchGen = (typeof window !== 'undefined' && window._syncQueueGenByStore)
             ? (window._syncQueueGenByStore[targetStoreCode] || 0)
             : 0;
-        const payloadToSend = { ...(pendingBackendSyncByStore[targetStoreCode] || {}) };
-        delete pendingBackendSyncByStore[targetStoreCode];
+        const payloadToSend = isFromOfflineQueue ? {} : { ...(pendingBackendSyncByStore[targetStoreCode] || {}) };
+        if (!isFromOfflineQueue) delete pendingBackendSyncByStore[targetStoreCode];
         if (backendSyncTimers[targetStoreCode]) {
             clearTimeout(backendSyncTimers[targetStoreCode]);
             delete backendSyncTimers[targetStoreCode];
@@ -5411,7 +5664,14 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
             String(qMapBefore[k]?.storeCode || k).trim().toUpperCase() === String(targetStoreCode).trim().toUpperCase()
         );
         const queuedForStore = existingQueueKey ? qMapBefore[existingQueueKey] : null;
-        const finalPayload = _mergePendingPayloads(queuedForStore, payloadToSend, targetStoreCode);
+        const finalPayload = isFromOfflineQueue
+            ? (queuedForStore ? { ...queuedForStore, storeCode: targetStoreCode } : { ...sanitizedPartial, storeCode: targetStoreCode })
+            : _mergePendingPayloads(queuedForStore, payloadToSend, targetStoreCode);
+        if (!isFromOfflineQueue && Object.keys(payloadToSend).length > 0) {
+            const qKeySave = existingQueueKey || targetStoreCode;
+            qMapBefore[qKeySave] = { ...finalPayload };
+            writeOfflineSyncQueueMap(qMapBefore);
+        }
 
         // Role-aware payload sanitization: prevent queued Admin-only fields (like staff/profile) from causing 403 or bypassing locked terminals
         let preservedRestrictedFields = null;
@@ -5419,8 +5679,10 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
             try {
                 const qMapDefer = readOfflineSyncQueueMap();
                 const qKeyDefer = existingQueueKey || targetStoreCode;
-                qMapDefer[qKeyDefer] = _mergePendingPayloads(qMapDefer[qKeyDefer], payloadToSend, targetStoreCode);
-                writeOfflineSyncQueueMap(qMapDefer);
+                if (!qMapDefer[qKeyDefer]) {
+                    qMapDefer[qKeyDefer] = { ...finalPayload };
+                    writeOfflineSyncQueueMap(qMapDefer);
+                }
             } catch (_) {}
         };
         try {
@@ -5488,7 +5750,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                     delete finalPayload[key];
                 }
             };
-            const hasOperationalFields = finalPayload.tables !== undefined || finalPayload.menu !== undefined || finalPayload.categories !== undefined || finalPayload.history !== undefined || finalPayload.kots !== undefined || finalPayload.customers !== undefined || finalPayload.expenses !== undefined || finalPayload.dailyReport !== undefined || finalPayload.stockUpdates !== undefined || finalPayload.khata !== undefined;
+            const hasOperationalFields = finalPayload.tables !== undefined || finalPayload.menu !== undefined || finalPayload.categories !== undefined || finalPayload.history !== undefined || finalPayload.kots !== undefined || finalPayload.customers !== undefined || finalPayload.expenses !== undefined || finalPayload.dailyReport !== undefined || finalPayload.stockUpdates !== undefined || finalPayload.stockDeltas !== undefined || finalPayload.khata !== undefined;
             if (!isAdminStaff && hasOperationalFields) {
                 preserveKey('staff');
                 preserveKey('replaceStaff');
@@ -5524,8 +5786,14 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                 preserveKey('khata');
                 preserveKey('dailyReport');
                 preserveKey('stockUpdates');
+                preserveKey('stockDeltas');
                 preserveKey('expenses');
                 preserveKey('customers');
+            }
+            const canManageReportsAndExpenses = isAdminStaff || normStaffRole === 'manager';
+            if (!canManageReportsAndExpenses) {
+                preserveKey('expenses');
+                preserveKey('dailyReport');
             }
             const canTakeOrders = isAdminStaff || normStaffRole === 'manager' || normStaffRole === 'cashier' || normStaffRole === 'floor server' || normStaffRole === 'server' || normStaffRole === 'waiter';
             if (!canTakeOrders) {
@@ -5545,6 +5813,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                 finalPayload.expenses !== undefined ||
                 finalPayload.dailyReport !== undefined ||
                 finalPayload.stockUpdates !== undefined ||
+                finalPayload.stockDeltas !== undefined ||
                 finalPayload.khata !== undefined ||
                 finalPayload.staff !== undefined ||
                 finalPayload.replaceStaff !== undefined ||
@@ -5599,12 +5868,20 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
             window._inFlightBackendSyncCount = (Number(window._inFlightBackendSyncCount) || 0) + 1;
         }
         try {
-            const res = await fetch('/api/sync/store-data', {
+            const bodyJson = JSON.stringify(finalPayload);
+            const fetchOptions = {
                 method: 'POST',
                 headers: reqHeaders,
-                body: JSON.stringify(finalPayload),
+                body: bodyJson,
                 signal
-            });
+            };
+            const bodyBytes = (typeof TextEncoder !== 'undefined')
+                ? new TextEncoder().encode(bodyJson).length
+                : (bodyJson.length * 3);
+            if (immediate && bodyBytes < 48000) {
+                fetchOptions.keepalive = true;
+            }
+            const res = await fetch('/api/sync/store-data', fetchOptions);
             if (timeoutId) clearTimeout(timeoutId);
             if (typeof window !== 'undefined') window._lastBackendSyncStatus = res ? Number(res.status || 0) : 0;
             if (res && res.ok) {
@@ -5618,6 +5895,13 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                 lastCloudSyncTime = Date.now();
                 setCloudSyncStatus('synced', 'Real-Time Synced');
                 // Adopt strictly monotonic menuVersion returned by server so all devices converge cleanly
+                if (respJson && respJson.stockLevels && typeof respJson.stockLevels === 'object' && typeof _applyRealtimeStockLevelsToLocalMenu === 'function') {
+                    _applyRealtimeStockLevelsToLocalMenu(
+                        respJson.stockLevels,
+                        respJson.stockItemTimestamps || null,
+                        Number(respJson.stockUpdatedAt || 0) || Date.now()
+                    );
+                }
                 if (respJson && Number.isFinite(Number(respJson.menuVersion)) && Number(respJson.menuVersion) > 0) {
                     const serverMenuVer = Number(respJson.menuVersion);
                     const currentLocalVer = Number((typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_menu_version') : 0) || (shopProfile && shopProfile.menuVersion) || 0) || 0;
@@ -5632,21 +5916,32 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                     try { localStorage.removeItem('billnaw_menu_version'); } catch (_) {}
                     if (typeof shopProfile !== 'undefined' && shopProfile) shopProfile.menuVersion = 0;
                     if (typeof window !== 'undefined') window.currentMenuVersion = 0;
-                    if (typeof pollCloudSync === 'function') pollCloudSync();
+                    if (typeof runBackgroundHealthCheck === 'function') runBackgroundHealthCheck(true, { forceFull: true });
                 }
                 const latestGen = (typeof window !== 'undefined' && window._syncQueueGenByStore)
                     ? (window._syncQueueGenByStore[targetStoreCode] || 0)
                     : dispatchGen;
+                const qMapAfter = readOfflineSyncQueueMap();
+                const qKeyAfter = existingQueueKey || targetStoreCode;
                 if (latestGen === dispatchGen) {
-                    const qMapAfter = readOfflineSyncQueueMap();
                     Object.keys(qMapAfter).forEach(k => {
                         if (String(qMapAfter[k]?.storeCode || k).trim().toUpperCase() === String(targetStoreCode).trim().toUpperCase()) {
                             delete qMapAfter[k];
                         }
                     });
                     if (preservedRestrictedFields) {
-                        const qKey = existingQueueKey || targetStoreCode;
-                        qMapAfter[qKey] = preservedRestrictedFields;
+                        qMapAfter[qKeyAfter] = preservedRestrictedFields;
+                    }
+                    writeOfflineSyncQueueMap(qMapAfter);
+                } else {
+                    const remainder = _subtractCommittedFromQueue(qMapAfter[qKeyAfter], finalPayload);
+                    const hasRem = Object.keys(remainder).some(k => k !== 'storeCode' && k !== 'ownerEmail');
+                    if (hasRem || preservedRestrictedFields) {
+                        qMapAfter[qKeyAfter] = preservedRestrictedFields
+                            ? { ...remainder, ...preservedRestrictedFields, storeCode: targetStoreCode }
+                            : remainder;
+                    } else {
+                        delete qMapAfter[qKeyAfter];
                     }
                     writeOfflineSyncQueueMap(qMapAfter);
                 }
@@ -5657,11 +5952,12 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                     const isStaffTokenRejected = res.headers && res.headers.get('x-staff-token-invalid') === '1';
                     const qMapErr = readOfflineSyncQueueMap();
                     const qKey = existingQueueKey || targetStoreCode;
-                    let mergedErrPayload = _mergePendingPayloads(qMapErr[qKey], finalPayload, targetStoreCode);
+                    // finalPayload was already queued on disk before fetch; avoid re-summing stockDeltas twice on retries
+                    let baseErrBucket = (qMapErr[qKey] && typeof qMapErr[qKey] === 'object') ? { ...qMapErr[qKey] } : { ...finalPayload };
                     if (preservedRestrictedFields) {
-                        mergedErrPayload = _mergePendingPayloads(mergedErrPayload, preservedRestrictedFields, targetStoreCode);
+                        baseErrBucket = { ...baseErrBucket, ...preservedRestrictedFields, storeCode: targetStoreCode };
                     }
-                    qMapErr[qKey] = mergedErrPayload;
+                    qMapErr[qKey] = baseErrBucket;
                     writeOfflineSyncQueueMap(qMapErr);
                     const isDemoSync = (typeof window !== 'undefined' && window.IS_DEMO_MODE === true) ||
                         (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'demo');
@@ -5704,15 +6000,28 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
                         }
                     }
                 } else {
-                    // 403 Forbidden (role boundary rejection): drop rejected fields but retain earlier restricted Admin/Menu changes so queue never wipes pending Admin sync
+                    // 403 Forbidden (role boundary rejection): strip ONLY restricted admin/manager keys so valid operational settlements (tables, history, stockDeltas, kots) never get wiped!
                     const qMapErr = readOfflineSyncQueueMap();
+                    const qKey = existingQueueKey || targetStoreCode;
+                    const existingBucket = qMapErr[qKey];
                     Object.keys(qMapErr).forEach(k => {
                         if (String(qMapErr[k]?.storeCode || k).trim().toUpperCase() === String(targetStoreCode).trim().toUpperCase()) {
                             delete qMapErr[k];
                         }
                     });
-                    if (preservedRestrictedFields) {
-                        const qKey = existingQueueKey || targetStoreCode;
+                    const safeQueuedPart = stripRestrictedSyncPayloadKeys({
+                        ...stripRestrictedSyncPayloadKeys(finalPayload),
+                        ...(existingBucket && typeof existingBucket === 'object' ? stripRestrictedSyncPayloadKeys(existingBucket) : {})
+                    });
+                    const hasSafeOps = Boolean(
+                        safeQueuedPart.tables || safeQueuedPart.history || safeQueuedPart.kots ||
+                        safeQueuedPart.stockDeltas || safeQueuedPart.stockUpdates || safeQueuedPart.customers
+                    );
+                    if (hasSafeOps && preservedRestrictedFields) {
+                        qMapErr[qKey] = { ...safeQueuedPart, ...preservedRestrictedFields, storeCode: targetStoreCode };
+                    } else if (hasSafeOps) {
+                        qMapErr[qKey] = safeQueuedPart;
+                    } else if (preservedRestrictedFields) {
                         qMapErr[qKey] = preservedRestrictedFields;
                     }
                     writeOfflineSyncQueueMap(qMapErr);
@@ -5729,11 +6038,12 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false) 
             console.warn('[BACKEND SYNC] Network defer / offline:', err.message);
             const qMapErr = await _readOfflineSyncQueueMapWithIdbFallback();
             const qKey = existingQueueKey || targetStoreCode;
-            let mergedErrPayload = _mergePendingPayloads(qMapErr[qKey], finalPayload, targetStoreCode);
+            // finalPayload was persisted to qMap before fetch; keep queued delta without summing finalPayload twice
+            let nextErrBucket = (qMapErr[qKey] && typeof qMapErr[qKey] === 'object') ? { ...qMapErr[qKey] } : { ...finalPayload };
             if (preservedRestrictedFields) {
-                mergedErrPayload = _mergePendingPayloads(mergedErrPayload, preservedRestrictedFields, targetStoreCode);
+                nextErrBucket = { ...nextErrBucket, ...preservedRestrictedFields, storeCode: targetStoreCode };
             }
-            qMapErr[qKey] = mergedErrPayload;
+            qMapErr[qKey] = nextErrBucket;
             writeOfflineSyncQueueMap(qMapErr);
             const isOnlineNow = (typeof navigator === 'undefined') || navigator.onLine !== false;
             const errStatus = Number(err && err.httpStatus) || 0;
@@ -5929,7 +6239,7 @@ async function _executeOfflineSyncQueueFlush() {
         const matchedEntry = qMap[matchedKey];
         if (matchedEntry && typeof matchedEntry === 'object' && Object.keys(matchedEntry).length > 0) {
             console.info(`[OFFLINE SYNC] Resuming connectivity: flushing queued changes for ${activeStoreCode} to cloud...`);
-            const syncResult = await dispatchBackendStoreSync({ ...matchedEntry, storeCode: activeStoreCode }, true);
+            const syncResult = await dispatchBackendStoreSync({ ...matchedEntry, storeCode: activeStoreCode }, true, { fromQueue: true });
             if (syncResult) {
                 const unsyncedOk = await _flushUnsyncedOfflineOrders(activeStoreCode);
                 if (unsyncedOk) {
@@ -5969,6 +6279,7 @@ async function _executeOfflineSyncQueueFlush() {
                         try {
                             posMeshChannel.postMessage({
                                 type: 'MENU_UPDATED',
+                                storeCode: activeStoreCode || '',
                                 version: flushedVer,
                                 menu: flushedMenu,
                                 deletedIds: matchedEntry.deletedMenuIds || [],
@@ -6149,7 +6460,7 @@ function persistKots() {
 }
 window.persistKots = persistKots;
 
-function persistTables() {
+function persistTables(options = {}) {
     const changedTables = {};
     let hasClearedOrStatusChange = false;
     const hadPrevCache = Object.keys(_lastPersistedTableState || {}).length > 0;
@@ -6224,13 +6535,14 @@ function persistTables() {
     }
 
     // 2. Backend REST delta sync (immediate when REST is the primary live writer or on table clear/status change)
-    if (typeof dispatchBackendStoreSync === 'function') {
+    if (typeof dispatchBackendStoreSync === 'function' && !(options && options.skipSync === true)) {
         const sendImmediate = hasClearedOrStatusChange || !directSdkActive;
         dispatchBackendStoreSync({ tables: deltaPayload }, sendImmediate);
     }
 
     if (typeof posMeshChannel !== 'undefined' && posMeshChannel && typeof posMeshChannel.postMessage === 'function') {
-        try { posMeshChannel.postMessage({ type: 'TABLES_UPDATED', tables: deltaPayload }); } catch(e) {}
+        const scMesh = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+        try { posMeshChannel.postMessage({ type: 'TABLES_UPDATED', storeCode: scMesh || '', tables: deltaPayload }); } catch(e) {}
     }
 }
 window.persistTables = persistTables;
@@ -6300,9 +6612,11 @@ function broadcastTableDelta(tableId, tableData) {
 
     // 4. POS Mesh Broadcast
     if (typeof posMeshChannel !== 'undefined' && posMeshChannel && typeof posMeshChannel.postMessage === 'function') {
+        const scDeltaMesh = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
         try {
             posMeshChannel.postMessage({
                 type: 'TABLE_DELTA',
+                storeCode: scDeltaMesh || '',
                 tableId: tId,
                 tableData: tablesInfo[tId]
             });
@@ -6356,7 +6670,7 @@ function updateTableStatus(tableId, newStatus, options = {}) {
 }
 window.updateTableStatus = updateTableStatus;
 
-function persistMenu() { 
+function persistMenu(options = {}) { 
     if (typeof markMenuCustomized === 'function') markMenuCustomized();
     if (typeof window !== 'undefined' && Array.isArray(window.menuItems) && window.menuItems.length > 0 && (!Array.isArray(menuItems) || menuItems.length === 0)) {
         menuItems = window.menuItems;
@@ -6413,18 +6727,24 @@ function persistMenu() {
         }
     }
     if (typeof dispatchBackendStoreSync === 'function') {
-        dispatchBackendStoreSync({
+        const menuSyncPayload = {
             menu: sanitizedMenu,
             menuVersion: newVersion,
             deletedMenuIds: deletedIds,
             deletedMenuNames: deletedNames,
             categories: (typeof menuCategories !== 'undefined' && Array.isArray(menuCategories)) ? menuCategories : undefined
-        }, true);
+        };
+        if (options && Array.isArray(options.stockModifiedIds)) {
+            menuSyncPayload.stockModifiedIds = options.stockModifiedIds;
+        }
+        dispatchBackendStoreSync(menuSyncPayload, true);
     }
     if (typeof posMeshChannel !== 'undefined' && posMeshChannel && typeof posMeshChannel.postMessage === 'function') {
+        const scMenuMesh = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
         try {
             posMeshChannel.postMessage({
                 type: 'MENU_UPDATED',
+                storeCode: scMenuMesh || '',
                 version: newVersion,
                 menu: sanitizedMenu,
                 deletedIds,
@@ -6474,7 +6794,8 @@ function persistCategories() {
         dispatchBackendStoreSync({ categories: menuCategories, menuVersion: newVersion }, true);
     }
     if (typeof posMeshChannel !== 'undefined' && posMeshChannel && typeof posMeshChannel.postMessage === 'function') {
-        try { posMeshChannel.postMessage({ type: 'CATEGORIES_UPDATED', categories: menuCategories, version: newVersion }); } catch(e) {}
+        const scCatMesh = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+        try { posMeshChannel.postMessage({ type: 'CATEGORIES_UPDATED', storeCode: scCatMesh || '', categories: menuCategories, version: newVersion }); } catch(e) {}
     }
 }
 window.persistCategories = persistCategories;
@@ -6707,12 +7028,12 @@ function persistProfile() {
 }
 window.persistProfile = persistProfile;
 
-function persistMenuStockDelta(stockUpdates) {
+function persistMenuStockDelta(stockUpdates, options = {}) {
     if (!stockUpdates || typeof stockUpdates !== 'object' || Object.keys(stockUpdates).length === 0) return;
     if (typeof idb !== 'undefined' && idb && typeof idb.set === 'function') {
         try { idb.set('cafe_menu', menuItems); } catch (_) {}
     }
-    if (typeof dispatchBackendStoreSync === 'function') {
+    if (typeof dispatchBackendStoreSync === 'function' && !(options && options.skipSync === true)) {
         dispatchBackendStoreSync({ stockUpdates }, false);
     }
 }
@@ -6793,7 +7114,79 @@ function _markOrdersSyncedFromLocalLedger(ordersBatch) {
     } catch (_) {}
 }
 
-async function persistHistoryFirebase(newOrder = null) {
+async function persistCheckoutPacket({ tableId = null, tableData = null, newOrder = null, stockUpdates = null, stockDeltas = null, kots = null } = {}) {
+    const packet = {};
+    if (tableId !== null && tableId !== undefined && tableData && typeof tableData === 'object') {
+        packet.tables = { [String(tableId)]: tableData };
+    }
+    if (newOrder && typeof newOrder === 'object') {
+        packet.history = [newOrder];
+    }
+    if (stockUpdates && typeof stockUpdates === 'object' && Object.keys(stockUpdates).length > 0) {
+        packet.stockUpdates = stockUpdates;
+    }
+    if (stockDeltas && typeof stockDeltas === 'object' && Object.keys(stockDeltas).length > 0) {
+        packet.stockDeltas = stockDeltas;
+    }
+    if (Array.isArray(kots) && kots.length > 0) {
+        packet.kots = kots.slice(0, 50);
+    }
+    if (Object.keys(packet).length === 0) return true;
+
+    // Synchronously persist checkout settlement packet to offline queue BEFORE async network sync or external app jump
+    try {
+        const sc = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+        if (sc) {
+            const qMap = readOfflineSyncQueueMap();
+            const existingKey = Object.keys(qMap).find(k => String(qMap[k]?.storeCode || k).trim().toUpperCase() === String(sc).trim().toUpperCase()) || sc;
+            const prev = (qMap[existingKey] && typeof qMap[existingKey] === 'object') ? qMap[existingKey] : {};
+            const mergedPacket = { ...prev, ...packet, storeCode: sc };
+            if (prev.tables && packet.tables) mergedPacket.tables = { ...prev.tables, ...packet.tables };
+            if (prev.stockUpdates && packet.stockUpdates) mergedPacket.stockUpdates = { ...prev.stockUpdates, ...packet.stockUpdates };
+            if (prev.stockDeltas && packet.stockDeltas) {
+                const combinedDeltas = {};
+                for (const [k, v] of Object.entries(prev.stockDeltas)) {
+                    if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') combinedDeltas[k] = v;
+                }
+                for (const [k, rawD] of Object.entries(packet.stockDeltas)) {
+                    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+                    const prevD = combinedDeltas[k];
+                    if (prevD === undefined) {
+                        combinedDeltas[k] = rawD;
+                    } else {
+                        const pv = (prevD && typeof prevD === 'object') ? Number(prevD.delta || 0) : Number(prevD || 0);
+                        const nv = (rawD && typeof rawD === 'object') ? Number(rawD.delta || 0) : Number(rawD || 0);
+                        const fb = (rawD && typeof rawD === 'object' && rawD.fallbackQty !== undefined)
+                            ? rawD.fallbackQty
+                            : (prevD && typeof prevD === 'object' ? prevD.fallbackQty : undefined);
+                        combinedDeltas[k] = (fb !== undefined) ? { delta: pv + nv, fallbackQty: fb } : (pv + nv);
+                    }
+                }
+                mergedPacket.stockDeltas = combinedDeltas;
+            }
+            if (Array.isArray(prev.history) && Array.isArray(packet.history)) {
+                const hMap = new Map();
+                prev.history.forEach(h => { if (h) hMap.set(String(h.id || h.billNo || Math.random()), h); });
+                packet.history.forEach(h => { if (h) hMap.set(String(h.id || h.billNo || Math.random()), h); });
+                mergedPacket.history = Array.from(hMap.values()).slice(0, 50);
+            }
+            qMap[existingKey] = mergedPacket;
+            writeOfflineSyncQueueMap(qMap);
+        }
+    } catch (_) {}
+
+    if (typeof dispatchBackendStoreSync === 'function') {
+        const syncOk = await dispatchBackendStoreSync(packet, true, { fromQueue: true });
+        if (syncOk && packet.history) {
+            _markOrdersSyncedFromLocalLedger(packet.history);
+        }
+        return syncOk;
+    }
+    return true;
+}
+window.persistCheckoutPacket = persistCheckoutPacket;
+
+async function persistHistoryFirebase(newOrder = null, options = {}) {
     if (newOrder && !isOrderVoided(newOrder)) {
         _trackUnsyncedOfflineOrder(newOrder);
     } 
@@ -6804,14 +7197,16 @@ async function persistHistoryFirebase(newOrder = null) {
         pruneClientTransactionalCache(10).catch(() => {});
     }
 
-    // Cap root document orders to latest 50 to prevent Firestore 1MB single-document limit
+    // Send single delta order when settling/updating one bill; cap fallback array to 50 for full sync
     const MAX_ROOT_ORDERS = 50;
-    const cappedHistory = Array.isArray(orderHistory) ? orderHistory.slice(0, MAX_ROOT_ORDERS) : [];
+    const deltaHistoryPayload = newOrder ? [newOrder] : (Array.isArray(orderHistory) ? orderHistory.slice(0, MAX_ROOT_ORDERS) : []);
+    const cappedRootHistory = Array.isArray(orderHistory) ? orderHistory.slice(0, MAX_ROOT_ORDERS) : [];
+    const skipBackendSync = Boolean(options && options.skipBackendSync === true);
 
     // For privileged VOID transitions, require explicit backend clearance BEFORE touching Firestore SDK / BroadcastChannel
-    let syncPromise = null;
-    if (newOrder && isOrderVoided(newOrder) && typeof dispatchBackendStoreSync === 'function') {
-        const syncOk = await dispatchBackendStoreSync({ history: cappedHistory }, true);
+    let syncPromise = skipBackendSync ? Promise.resolve(true) : null;
+    if (!skipBackendSync && newOrder && isOrderVoided(newOrder) && typeof dispatchBackendStoreSync === 'function') {
+        const syncOk = await dispatchBackendStoreSync({ history: deltaHistoryPayload }, true);
         if (syncOk !== true) {
             return false;
         }
@@ -6824,7 +7219,7 @@ async function persistHistoryFirebase(newOrder = null) {
     if (_shouldDirectWriteFirestoreSdk()) {
         const storeDocRef = getStoreDocRef();
         if (storeDocRef) {
-            window.firestoreSetDoc(storeDocRef, { history: cappedHistory, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+            window.firestoreSetDoc(storeDocRef, { history: cappedRootHistory, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
         }
         // Subcollection archive for decoupled individual invoice scalability (canonical docId matching server/sync-service.js: id || billNo)
         if (newOrder) {
@@ -6873,8 +7268,8 @@ async function persistHistoryFirebase(newOrder = null) {
     }
     if (!syncPromise) {
         syncPromise = (typeof dispatchBackendStoreSync === 'function')
-            ? dispatchBackendStoreSync({ history: cappedHistory }, true).then((ok) => {
-                if (ok) _markOrdersSyncedFromLocalLedger(cappedHistory);
+            ? dispatchBackendStoreSync({ history: deltaHistoryPayload }, true).then((ok) => {
+                if (ok) _markOrdersSyncedFromLocalLedger(deltaHistoryPayload);
                 return ok;
             })
             : Promise.resolve(true);
@@ -7444,13 +7839,14 @@ function applyStationProfileRestrictions() {
                 return;
             }
             const staffName = (typeof currentStaff !== 'undefined' && currentStaff?.name) ? currentStaff.name : 'Floor Server';
+            const nowReadyTs = Date.now();
             if (typeof tablesInfo !== 'undefined' && tablesInfo[curT]) {
                 tablesInfo[curT].status = 'ready_for_billing';
-                tablesInfo[curT].readyForBillingTime = Date.now();
+                tablesInfo[curT].readyForBillingTime = nowReadyTs;
                 tablesInfo[curT].readyForBillingBy = staffName;
-                tablesInfo[curT].updatedAt = Date.now();
+                tablesInfo[curT].updatedAt = nowReadyTs;
             }
-            if (typeof persistTables === 'function') persistTables();
+            persistTables({ skipSync: true });
             if (typeof syncTableUI === 'function') syncTableUI();
 
             const tableName = (typeof getTableName === 'function') ? getTableName(curT) : `Table ${curT}`;
@@ -7460,16 +7856,26 @@ function applyStationProfileRestrictions() {
                     tableNumber: curT,
                     tableName: tableName,
                     staffName: staffName,
-                    timestamp: Date.now()
+                    timestamp: nowReadyTs
                 });
             }
+            const deltaTbl = (typeof tablesInfo !== 'undefined' && tablesInfo[curT]) ? { [String(curT)]: tablesInfo[curT] } : tablesInfo;
+            const isOnlineNow = (typeof navigator === 'undefined') || navigator.onLine !== false;
             if (typeof dispatchBackendStoreSync === 'function') {
-                dispatchBackendStoreSync({ tables: tablesInfo }, true);
-            } else if (typeof persistAllToFirestore === 'function') {
-                persistAllToFirestore();
-            }
-            if (typeof showToast === 'function') {
-                showToast(`🔔 ${tableName} marked Ready for Billing! Cashier notified.`, 'info');
+                dispatchBackendStoreSync({ tables: deltaTbl }, true).then((ok) => {
+                    if (typeof showToast === 'function') {
+                        showToast(ok
+                            ? `🔔 ${tableName} marked Ready for Billing! Cashier notified.`
+                            : `🔔 ${tableName} Ready for Billing saved locally — will sync when online.`, 'info');
+                    }
+                }).catch(() => {});
+            } else {
+                if (typeof persistAllToFirestore === 'function') persistAllToFirestore();
+                if (typeof showToast === 'function') {
+                    showToast(isOnlineNow
+                        ? `🔔 ${tableName} marked Ready for Billing! Cashier notified.`
+                        : `🔔 ${tableName} Ready for Billing saved locally.`, 'info');
+                }
             }
         };
         window.handleReadyForBilling = handleReadyForBilling;
@@ -7563,10 +7969,10 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
             try { await flushOfflineSyncQueue(); } catch(e) {}
         }
 
-        // Skip redundant root getDoc / REST pull when Firestore root realtime listener is already active and healthy
+        // Skip redundant root getDoc / REST pull when Firestore realtime listeners for this station are healthy
         const hasHealthyRealtimeListeners = Boolean(
             (!options || !options.forceFull) &&
-            typeof firestoreUnsubscribe === 'function' &&
+            (typeof firestoreUnsubscribe === 'function' || (typeof firestoreTablesUnsubscribe === 'function' && typeof firestoreInventoryStockUnsubscribe === 'function')) &&
             (typeof _hasPendingOfflineQueueForBgSync !== 'function' || !_hasPendingOfflineQueueForBgSync()) &&
             window.firestoreDB && window.auth && window.auth.currentUser
         );
@@ -7607,7 +8013,9 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
             try {
                 const knownUpdatedAt = (!options || !options.forceFull) ? _lastCloudStoreUpdatedAtByStore[normStoreKey] : null;
                 let syncUrl = '/api/sync/store-data?storeCode=' + encodeURIComponent(storeCode);
-                if (knownUpdatedAt) {
+                if (options && options.forceFull) {
+                    syncUrl += '&force=1';
+                } else if (knownUpdatedAt) {
                     syncUrl += '&since=' + encodeURIComponent(knownUpdatedAt);
                 }
                 const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
@@ -7914,7 +8322,7 @@ const TENANT_CACHE_LOCALSTORAGE_KEYS = [
     'billnaw_menu_version', 'billnaw_deleted_menu_ids', 'billnaw_deleted_menu_names',
     'billnaw_menu_customized', 'billnaw_offline_sync_queue',
     // Tombstones & KOT/Menu/History/POS caches
-    'billnaw_deleted_staff_ids', 'billnaw_active_kots', 'billnaw_last_kot_no',
+    'billnaw_deleted_staff_ids', 'billnaw_active_kots', 'billnaw_last_kot_no', 'billnaw_last_bill_no',
     'billnaw_daily_summary_v1', 'billnaw_unsynced_orders',
     'billnaw_menu', 'billnaw_active_cart', 'billnaw_offline_orders',
     'billnaw_authorized_devices', 'billnaw_active_sessions', 'billnaw_active_staff',
@@ -7922,7 +8330,7 @@ const TENANT_CACHE_LOCALSTORAGE_KEYS = [
     'billnaw_last_staff_id', 'billnaw_current_session_id', 'billnaw_terminal_locked',
     'billnaw_pin_verified_at', 'billnaw_session_revoked',
     'cafe_khata', 'billnaw_culinary_materials', 'billnaw_culinary_batches',
-    'billnaw_culinary_recipes', 'billnaw_culinary_subs',
+    'billnaw_culinary_recipes', 'billnaw_culinary_subs', 'culinary_inventory',
     'billnaw_station_profile', 'billnaw_station_name', 'billnaw_admin_pin_hash',
     'billnaw_store_staff', 'billnaw_shop_name', 'billnaw_store_profile',
     'billnaw_shop_phone', 'billnaw_shop_address', 'billnaw_shop_logo',
@@ -8797,6 +9205,7 @@ function updateAllUI(dirtyDomains = null) {
         if ((want('categories') || want('menu')) && typeof renderCategoryFilters === 'function') safe(renderCategoryFilters);
         if ((want('menu') || want('categories')) && typeof renderMenuUI === 'function') safe(renderMenuUI);
         if ((want('tables') || want('menu') || want('profile')) && typeof updateCartUI === 'function') safe(updateCartUI);
+        if ((want('tables') || want('menu') || want('profile')) && typeof syncMenuUIQuantities === 'function') safe(syncMenuUIQuantities);
         if (want('customers') && typeof populateCheckoutCustomerDropdown === 'function') safe(populateCheckoutCustomerDropdown);
         _dirtyRenderTabs.delete('pos');
     } else if (want('tables') || want('menu') || want('categories') || want('customers')) {
@@ -9396,7 +9805,7 @@ async function initDatabase() {
     const deletedStaffSet = new Set((typeof getDeletedStaffIds === 'function' ? getDeletedStaffIds() : []).map(String));
     const activeCode = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : (shopProfile?.storeCode || null);
     const activeEmail = String(shopProfile?.ownerEmail || shopProfile?.email || '').toLowerCase().trim();
-    const isAbhijitActive = activeCode === 'SHOP_ABHIJITMODAK' || activeEmail.includes('abhijitmodak');
+    const isAbhijitActive = _isLegacyQuarantineTenant(activeCode, activeEmail);
     const BAPI_QUARANTINE_IDS = new Set(['1793965135000', '1793965355981', '1794229462515', '1794307359978', '1794308489640', '1794308708078', '1794308990021', '1794309081290', '1794310972228']);
 
     const storedStaff = await idb.get('cafe_staff');

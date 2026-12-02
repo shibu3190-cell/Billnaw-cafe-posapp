@@ -345,11 +345,11 @@ async function initApp() {
         if (typeof initStaffSystem === 'function') {
             initStaffSystem();
         }
+        if (typeof restoreShopSession === 'function') {
+            await restoreShopSession();
+        }
         if (typeof initFirestoreSync === 'function') {
             initFirestoreSync();
-        }
-        if (typeof restoreShopSession === 'function') {
-            restoreShopSession();
         }
         if (typeof updateCloudStoreTopbar === 'function') {
             updateCloudStoreTopbar();

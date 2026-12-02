@@ -9,8 +9,8 @@
  * 4. All API mutations (/api/*) and Firebase/Firestore requests bypass CacheStorage completely.
  */
 
-const CACHE_VERSION = 'billnaw-pos-shell-v4.4.1';
-const ASSET_VER = '3011';
+const CACHE_VERSION = 'billnaw-pos-shell-v4.5.0';
+const ASSET_VER = '3012';
 
 // Core boot shell cached eagerly in small batches matching index.html ?v= query strings
 // so even the very first warm reload hits CacheStorage in 0ms without 304 round-trips
@@ -206,8 +206,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 3. Stale-While-Revalidate for food photography (/uploads/food-images/*)
-  if (url.pathname.startsWith('/uploads/food-images/') || url.pathname.startsWith('/uploads/')) {
+  // 3. Stale-While-Revalidate for same-origin food photography (/uploads/food-images/*)
+  if (url.origin === self.location.origin && (url.pathname.startsWith('/uploads/food-images/') || url.pathname.startsWith('/uploads/'))) {
     event.respondWith(
       caches.open(CACHE_VERSION).then((cache) => {
         return cache.match(req).then((cachedResponse) => {
@@ -252,9 +252,9 @@ self.addEventListener('fetch', (event) => {
           return cachedResponse;
         }
 
-        // For unversioned code assets (HTML & /src/* modules), bypass HTTP disk cache on network fetch
+        // For same-origin unversioned code assets (HTML & /src/* modules), bypass HTTP disk cache on network fetch
         // so SWR revalidation always pulls fresh deploys from origin.
-        const networkReq = (isCodeAsset && !isVersionedScriptOrStyle)
+        const networkReq = (url.origin === self.location.origin && isCodeAsset && !isVersionedScriptOrStyle)
           ? new Request(req, { cache: 'no-cache' })
           : req;
 
@@ -280,9 +280,10 @@ self.addEventListener('fetch', (event) => {
             throw networkErr;
           });
 
+        const isUnversionedSrcModule = url.pathname.startsWith('/src/') && !isVersionedScriptOrStyle;
         if (isCodeAsset) {
-          if (isHtmlDocument) {
-            // Network-First with fast 1200ms fallback to cached HTML so slow 3G never stalls
+          if (isHtmlDocument || isUnversionedSrcModule) {
+            // Network-First with fast 1200ms fallback to cached shell/ES modules so unversioned /src/* stays current without stalling offline/3G
             if (cachedResponse) {
               const timeoutFallback = new Promise((resolve) => {
                 setTimeout(() => resolve(cachedResponse), 1200);

@@ -18,6 +18,14 @@
  */
 
 import { successResult, errorResult } from './error-handler.js';
+import { resolveTenantRoot } from './db-client.js';
+
+function _getTenantPrintCollection(shopId) {
+  if (typeof window !== 'undefined' && typeof window.getStoreCollectionName === 'function') {
+    return window.getStoreCollectionName(shopId);
+  }
+  return resolveTenantRoot(shopId);
+}
 
 export const PLATFORMS = {
   PWA_BROWSER: 'PWA_BROWSER',
@@ -1983,10 +1991,10 @@ export async function enqueueCloudKotPrintJob(jobPayload, options = {}) {
   if (typeof options.setDoc === 'function') {
     await options.setDoc(jobDoc);
   } else if (typeof window !== 'undefined' && window.firestoreSetDoc && window.firestoreDoc) {
-    const docRef = window.firestoreDoc(db, 'shops', shopId, 'print_queue', jobId);
+    const docRef = window.firestoreDoc(db, _getTenantPrintCollection(shopId), shopId, 'print_queue', jobId);
     await window.firestoreSetDoc(docRef, jobDoc);
   } else if (db && typeof db.collection === 'function') {
-    await db.collection('shops').doc(shopId).collection('print_queue').doc(jobId).set(jobDoc);
+    await db.collection(_getTenantPrintCollection(shopId)).doc(shopId).collection('print_queue').doc(jobId).set(jobDoc);
   }
 
   return {
@@ -2040,9 +2048,9 @@ export async function claimPrintJob(db, shopId, jobId, workerDeviceId, options =
     if (options.jobRef) {
       jobRef = options.jobRef;
     } else if (typeof window !== 'undefined' && typeof window.firestoreDoc === 'function') {
-      jobRef = window.firestoreDoc(targetDb, 'shops', shopId, 'print_queue', jobId);
+      jobRef = window.firestoreDoc(targetDb, _getTenantPrintCollection(shopId), shopId, 'print_queue', jobId);
     } else if (targetDb && typeof targetDb.collection === 'function') {
-      jobRef = targetDb.collection('shops').doc(shopId).collection('print_queue').doc(jobId);
+      jobRef = targetDb.collection(_getTenantPrintCollection(shopId)).doc(shopId).collection('print_queue').doc(jobId);
     } else {
       jobRef = { id: jobId };
     }
@@ -2094,9 +2102,9 @@ export async function completePrintJob(db, shopId, jobId, success, error = null,
   if (options.jobRef) {
     jobRef = options.jobRef;
   } else if (typeof window !== 'undefined' && typeof window.firestoreDoc === 'function') {
-    jobRef = window.firestoreDoc(targetDb, 'shops', shopId, 'print_queue', jobId);
+    jobRef = window.firestoreDoc(targetDb, _getTenantPrintCollection(shopId), shopId, 'print_queue', jobId);
   } else if (targetDb && typeof targetDb.collection === 'function') {
-    jobRef = targetDb.collection('shops').doc(shopId).collection('print_queue').doc(jobId);
+    jobRef = targetDb.collection(_getTenantPrintCollection(shopId)).doc(shopId).collection('print_queue').doc(jobId);
   }
 
   const nowIso = new Date().toISOString();
@@ -2177,7 +2185,7 @@ export function listenPrintQueue(db, shopId, onJobCallback, options = {}) {
 
   if (typeof window !== 'undefined' && window.firestoreOnSnapshot && window.firestoreQuery && window.firestoreCollection && window.firestoreWhere) {
     const q = window.firestoreQuery(
-      window.firestoreCollection(targetDb, 'shops', shopId, 'print_queue'),
+      window.firestoreCollection(targetDb, _getTenantPrintCollection(shopId), shopId, 'print_queue'),
       window.firestoreWhere('status', '==', 'queued')
     );
     return window.firestoreOnSnapshot(q, (snapshot) => {
@@ -2190,7 +2198,7 @@ export function listenPrintQueue(db, shopId, onJobCallback, options = {}) {
       onJobCallback(jobs);
     });
   } else if (targetDb && typeof targetDb.collection === 'function') {
-    const ref = targetDb.collection('shops').doc(shopId).collection('print_queue').where('status', '==', 'queued');
+    const ref = targetDb.collection(_getTenantPrintCollection(shopId)).doc(shopId).collection('print_queue').where('status', '==', 'queued');
     return ref.onSnapshot((snapshot) => {
       const jobs = [];
       if (snapshot && typeof snapshot.forEach === 'function') {

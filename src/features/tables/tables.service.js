@@ -6,7 +6,7 @@
  */
 
 import { safeExecute, successResult } from '../../core/error-handler.js';
-import { getDbClient } from '../../core/db-client.js';
+import { getDbClient, getTenantPath } from '../../core/db-client.js';
 import { getTenantCafeId } from '../../core/config.js';
 
 export const TABLE_STATES = {
@@ -35,7 +35,7 @@ export async function getTables() {
   return safeExecute(async () => {
     const cafeId = getTenantCafeId();
     const db = getDbClient();
-    const snap = await db.collection(`cafes/${cafeId}/tables`).get();
+    const snap = await db.collection(getTenantPath('tables', cafeId)).get();
     
     const defaults = getDefaultTables();
     if (snap.empty) {
@@ -71,7 +71,7 @@ export async function occupyTable(tableId, guestsCount = 2, serverStaffId = '') 
   return safeExecute(async () => {
     const cafeId = getTenantCafeId();
     const db = getDbClient();
-    const tableRef = db.doc(`cafes/${cafeId}/tables/${tableId}`);
+    const tableRef = db.doc(`${getTenantPath('tables', cafeId)}/${tableId}`);
 
     const updatePayload = {
       status: TABLE_STATES.OCCUPIED_DRAFT,
@@ -101,7 +101,7 @@ export async function updateTableStatus(tableId, newStatus, extraData = {}) {
 
     const cafeId = getTenantCafeId();
     const db = getDbClient();
-    const tableRef = db.doc(`cafes/${cafeId}/tables/${tableId}`);
+    const tableRef = db.doc(`${getTenantPath('tables', cafeId)}/${tableId}`);
 
     const existingSnap = await tableRef.get();
     const currentStatus = existingSnap.exists ? existingSnap.data().status : TABLE_STATES.AVAILABLE;
@@ -131,7 +131,7 @@ export async function resetTable(tableId) {
   return safeExecute(async () => {
     const cafeId = getTenantCafeId();
     const db = getDbClient();
-    const tableRef = db.doc(`cafes/${cafeId}/tables/${tableId}`);
+    const tableRef = db.doc(`${getTenantPath('tables', cafeId)}/${tableId}`);
 
     const resetPayload = {
       status: TABLE_STATES.AVAILABLE,
@@ -160,8 +160,8 @@ export async function switchTable(fromTableId, toTableId) {
     const db = getDbClient();
     const batch = db.createBatch();
 
-    const fromRef = db.doc(`cafes/${cafeId}/tables/${fromTableId}`);
-    const toRef = db.doc(`cafes/${cafeId}/tables/${toTableId}`);
+    const fromRef = db.doc(`${getTenantPath('tables', cafeId)}/${fromTableId}`);
+    const toRef = db.doc(`${getTenantPath('tables', cafeId)}/${toTableId}`);
 
     const fromSnap = await fromRef.get();
     if (!fromSnap.exists) throw new Error(`Source table ${fromTableId} does not exist.`);

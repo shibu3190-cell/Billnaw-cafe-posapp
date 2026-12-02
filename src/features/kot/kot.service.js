@@ -5,7 +5,7 @@
  */
 
 import { safeExecute } from '../../core/error-handler.js';
-import { getDbClient } from '../../core/db-client.js';
+import { getDbClient, getTenantPath } from '../../core/db-client.js';
 import { getTenantCafeId, getTerminalId } from '../../core/config.js';
 
 let localKotCounter = 1;
@@ -88,12 +88,12 @@ export async function createKOT(kotData) {
       const batch = db.createBatch();
 
       // 1. Save KOT document
-      const kotRef = db.doc(`cafes/${cafeId}/kots/${kotId}`);
+      const kotRef = db.doc(`${getTenantPath('kots', cafeId)}/${kotId}`);
       batch.set(kotRef, kotDoc);
 
       // 2. If table order, link KOT to table and transition status to KOT_SENT
       if (kotData.table_id && kotData.table_id !== 'TAKEAWAY') {
-        const tableRef = db.doc(`cafes/${cafeId}/tables/${kotData.table_id}`);
+        const tableRef = db.doc(`${getTenantPath('tables', cafeId)}/${kotData.table_id}`);
         batch.update(tableRef, {
           status: 'KOT_SENT',
           active_kot_ids: db.arrayUnion ? db.arrayUnion(kotId) : [kotId],
@@ -132,7 +132,7 @@ export async function updateKotStatus(kotId, newStatus) {
 
     const cafeId = getTenantCafeId();
     const db = getDbClient();
-    const kotRef = db.doc(`cafes/${cafeId}/kots/${kotId}`);
+    const kotRef = db.doc(`${getTenantPath('kots', cafeId)}/${kotId}`);
 
     const updateData = {
       status: newStatus,
@@ -179,7 +179,7 @@ export async function cancelKOT(kotId, reason, staffId) {
 
     const cafeId = getTenantCafeId();
     const db = getDbClient();
-    const kotRef = db.doc(`cafes/${cafeId}/kots/${kotId}`);
+    const kotRef = db.doc(`${getTenantPath('kots', cafeId)}/${kotId}`);
 
     const cancelData = {
       status: 'CANCELLED',
@@ -364,7 +364,7 @@ export async function getActiveKOTs() {
       const db = getDbClient();
       const cafeId = getTenantCafeId();
       if (db && typeof db.collection === 'function') {
-        const col = db.collection(`cafes/${cafeId}/kots`);
+        const col = db.collection(getTenantPath('kots', cafeId));
         if (col && typeof col.getDocs === 'function') {
           const snap = await col.getDocs();
           if (snap && snap.docs) {
