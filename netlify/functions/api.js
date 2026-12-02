@@ -35,6 +35,7 @@ import {
 import {
   syncStoreToFirestoreREST,
   deleteStaffFromFirestoreREST,
+  findExistingStoreByOwnerEmailREST,
   getStoreAuthStateFromFirestoreREST,
   getStoreFromFirestoreREST,
   getInvoicesFromFirestoreREST,
@@ -2220,21 +2221,38 @@ export async function handler(event, context) {
       cleanStoreCode = existingUser.storeCode;
     } else {
       // Legacy existing-shop compatibility: before creating a new 12-hex storeCode,
-      // check if a pre-c89caa5 legacy storeCode exists in Firestore owned by this exact email.
+      // discover any existing store (e.g. PRO-CAFESK-0441, SHOP_ABHIJITMODAK, CAFE_*) strictly owned by this exact email.
       let matchedLegacyCode = '';
       if (!requestedCode) {
-        const legacyCandidates = generateLegacyStoreCodes(shopName || 'Billnaw Cafe', email);
-        for (const legacyCode of legacyCandidates) {
-          try {
-            const legacyShop = await getStoreFromFirestoreREST(legacyCode);
-            if (legacyShop && legacyShop.success) {
-              const legacyOwner = normalizeEmail(legacyShop?.ownerEmail || legacyShop?.profile?.ownerEmail || legacyShop?.profile?.email || '');
-              if (legacyOwner && legacyOwner === email) {
-                matchedLegacyCode = legacyCode;
-                break;
+        let discoveryLookupFailed = false;
+        try {
+          const discovered = await findExistingStoreByOwnerEmailREST(email);
+          if (discovered && discovered.success && discovered.storeCode) {
+            matchedLegacyCode = discovered.storeCode;
+          } else if (discovered && discovered.lookupFailed) {
+            discoveryLookupFailed = true;
+          }
+        } catch (_) {
+          discoveryLookupFailed = true;
+        }
+        if (!matchedLegacyCode) {
+          const legacyCandidates = generateLegacyStoreCodes(shopName || 'Billnaw Cafe', email);
+          for (const legacyCode of legacyCandidates) {
+            try {
+              const legacyShop = await getStoreFromFirestoreREST(legacyCode);
+              if (legacyShop && legacyShop.success) {
+                const legacyOwner = normalizeEmail(legacyShop?.ownerEmail || legacyShop?.profile?.ownerEmail || '');
+                if (legacyOwner && legacyOwner === email) {
+                  matchedLegacyCode = legacyCode;
+                  break;
+                }
               }
-            }
-          } catch (_) {}
+            } catch (_) {}
+          }
+        }
+        // Fail closed on transient Firestore query failure so returning legacy shops are never permanently bound to a blank store
+        if (!matchedLegacyCode && discoveryLookupFailed && process.env.NODE_ENV !== 'test') {
+          return jsonResponse(503, { success: false, error: 'Unable to verify existing shop binding right now. Please try again.' });
         }
       }
       cleanStoreCode = requestedCode || matchedLegacyCode || generateStoreCode(shopName || 'Billnaw Cafe', email);

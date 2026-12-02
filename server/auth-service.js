@@ -941,6 +941,15 @@ export function generateLegacyStoreCodes(shopName, email) {
     }
   }
   candidates.push(`SHOP-${fullHash.slice(0, 8)}`);
+  const localPart = normEmail.split('@')[0] || '';
+  const alphaNumLocal = localPart.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 32);
+  if (alphaNumLocal.length >= 3) {
+    candidates.push(`SHOP_${alphaNumLocal}`);
+    const lettersOnlyLocal = alphaNumLocal.replace(/\d+$/, '');
+    if (lettersOnlyLocal.length >= 3 && lettersOnlyLocal !== alphaNumLocal) {
+      candidates.push(`SHOP_${lettersOnlyLocal}`);
+    }
+  }
   return Array.from(new Set(candidates));
 }
 

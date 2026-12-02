@@ -819,9 +819,6 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   // 1. Prepare Root Document Fields
   const fieldsToPatch = {};
   const resolvedOwnerEmail = (payload.ownerEmail || payload.profile?.ownerEmail || payload.profile?.email || '').trim().toLowerCase();
-  if (resolvedOwnerEmail) {
-    fieldsToPatch.ownerEmail = resolvedOwnerEmail;
-  }
 
   // Deduplicate deletedStaffId + deletedStaffIds
   const deletedStaffIdSet = new Set();
@@ -856,7 +853,8 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   const needsStaffMerge = Array.isArray(payload.staff) && payload.staff.length > 0 && !payload.replaceStaff;
   const needsDeletedStaffMerge = deletedStaffIdSet.size > 0 && !Array.isArray(payload.deletedStaffIds);
   const needsProfileMerge = Boolean(payload.profile && typeof payload.profile === 'object') ||
-                            Boolean(payload.logo || payload.upiId || payload.showQr !== undefined);
+                            Boolean(payload.logo || payload.upiId || payload.showQr !== undefined) ||
+                            Boolean(resolvedOwnerEmail);
 
   // Single optional GET rootUrl fetch + persistent cache + optional stock doc read in PARALLEL
   const hasStockDeltas = Boolean(
@@ -905,6 +903,18 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   existingRootFields = rootReadRes.fields;
   rootReadSucceeded = rootReadRes.ok;
 
+  // Owner email immutability guard (mirrors firestore.rules preservesOwnerEmailOnUpdate):
+  // Once a store has an ownerEmail, never let a sync payload overwrite it to a different email (blocks OTP login poisoning).
+  const existingOwnerEmail = String(
+    (existingRootFields?.ownerEmail ? firestoreValueToJson(existingRootFields.ownerEmail) : '') ||
+    (cachedStore?.ownerEmail || '') ||
+    (cachedStore?.profile?.ownerEmail || '')
+  ).trim().toLowerCase();
+  const safeOwnerEmail = existingOwnerEmail || resolvedOwnerEmail;
+  if (resolvedOwnerEmail && safeOwnerEmail) {
+    fieldsToPatch.ownerEmail = safeOwnerEmail;
+  }
+
   // Safe Profile & Identity Handling: Defensively merge with existing Firestore and cached profile
   // Invariant: upiId, showQr, logo, name, phone, address are NEVER lost or overwritten by partial updates
   if (payload.profile && typeof payload.profile === 'object') {
@@ -936,8 +946,8 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     if (!payload.profile.name && existingProfile.name) {
       mergedProfile.name = existingProfile.name;
     }
-    if (resolvedOwnerEmail && !mergedProfile.ownerEmail) {
-      mergedProfile.ownerEmail = resolvedOwnerEmail;
+    if (safeOwnerEmail) {
+      mergedProfile.ownerEmail = safeOwnerEmail;
     }
     fieldsToPatch.profile = mergedProfile;
     if (mergedProfile.name) {
@@ -2124,6 +2134,129 @@ export async function deleteStaffFromFirestoreREST(storeCode, staffId, remaining
  * Downloads ONLY staff/profile/deletedStaffIds/ownerEmail/storeCode (skipping menu, tables, history,
  * customers, and inventory_stock) so /api/auth/staff-token completes fast on mobile & serverless cold starts.
  */
+/**
+ * Discovers an existing shop document (including custom prefixes like PRO-CAFESK-0441 or SHOP_ABHIJITMODAK)
+ * strictly owned by a verified caller email via Firestore REST :runQuery.
+ * Fails closed: ONLY returns a storeCode whose document ownerEmail/profile.ownerEmail/profile.email
+ * strictly equals the verified email.
+ */
+export async function findExistingStoreByOwnerEmailREST(email) {
+  const cleanEmail = (typeof email === 'string') ? email.trim().toLowerCase() : '';
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return { success: false, storeCode: null, lookupFailed: false };
+  }
+  if (!CONFIG?.firebase?.projectId || !CONFIG?.firebase?.firestoreDatabaseId) {
+    return { success: false, storeCode: null, lookupFailed: false };
+  }
+
+  const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
+  const runQueryUrl = `${base}:runQuery`;
+  const RESERVED_DOC_IDS = new Set(['_auth', 'admin_pos', 'demo_pos', 'demo', 'default', 'platform', '__proto__', 'constructor', 'prototype']);
+  let hadQueryError = false;
+
+  const _queryCollectionByField = async (collectionId, fieldPath) => {
+    try {
+      const res = await fetchWithTimeout(runQueryUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath },
+                op: 'EQUAL',
+                value: { stringValue: cleanEmail }
+              }
+            },
+            select: {
+              fields: [
+                { fieldPath: 'storeCode' },
+                { fieldPath: 'ownerEmail' },
+                { fieldPath: 'profile' },
+                { fieldPath: 'updatedAt' }
+              ]
+            },
+            limit: 20
+          }
+        })
+      });
+      if (!res || !res.ok) {
+        hadQueryError = true;
+        return [];
+      }
+      const rows = await res.json();
+      if (!Array.isArray(rows)) return [];
+      const matches = [];
+      for (const row of rows) {
+        const doc = row?.document;
+        if (!doc || !doc.name || !doc.fields) continue;
+        const docId = String(doc.name.split('/').pop() || '').trim();
+        if (!docId || !isSafeObjectKey(docId) || RESERVED_DOC_IDS.has(docId.toLowerCase()) || !/^[A-Za-z0-9_-]{3,64}$/.test(docId)) continue;
+        // Enforce collection routing parity so discovered storeCode always maps back to this exact collection
+        if (getStoreCollectionName(docId) !== collectionId) continue;
+        const f = doc.fields;
+        const profileObj = f.profile ? firestoreValueToJson(f.profile) : null;
+        const topOwner = String(f.ownerEmail ? firestoreValueToJson(f.ownerEmail) : '').trim().toLowerCase();
+        const profOwner = String(profileObj?.ownerEmail || '').trim().toLowerCase();
+        // Strict ownership invariant: rely ONLY on authoritative ownerEmail / profile.ownerEmail (never mutable contact profile.email)
+        const docOwner = topOwner || profOwner;
+        if (!docOwner || docOwner !== cleanEmail) continue;
+        const createdMs = Date.parse(doc.createTime || '') || Number.MAX_SAFE_INTEGER;
+        const updatedStr = (f.updatedAt ? firestoreValueToJson(f.updatedAt) : null) || doc.updateTime || '';
+        const updatedMs = Date.parse(updatedStr) || 0;
+        matches.push({
+          storeCode: docId,
+          collection: collectionId,
+          isSynthetic: isSyntheticTestStoreCode(docId),
+          createdMs,
+          updatedMs
+        });
+      }
+      return matches;
+    } catch (_) {
+      hadQueryError = true;
+      return [];
+    }
+  };
+
+  // Query authoritative ownerEmail across root store collections concurrently (single-field index only)
+  const primaryBatches = await Promise.all([
+    _queryCollectionByField('shops', 'ownerEmail'),
+    _queryCollectionByField('cafes', 'ownerEmail'),
+    _queryCollectionByField('clients', 'ownerEmail')
+  ]);
+  let candidates = primaryBatches.flat();
+
+  // Fallback for legacy docs that only stored authoritative email in profile.ownerEmail (never public contact profile.email)
+  if (candidates.length === 0) {
+    const profileBatches = await Promise.all([
+      _queryCollectionByField('shops', 'profile.ownerEmail'),
+      _queryCollectionByField('cafes', 'profile.ownerEmail'),
+      _queryCollectionByField('clients', 'profile.ownerEmail')
+    ]);
+    candidates = profileBatches.flat();
+  }
+
+  if (candidates.length === 0) {
+    return { success: false, storeCode: null, lookupFailed: hadQueryError };
+  }
+
+  // Prefer real non-synthetic customer stores first, then OLDEST original store (prevents newer decoy store poisoning)
+  candidates.sort((a, b) => {
+    if (a.isSynthetic !== b.isSynthetic) return a.isSynthetic ? 1 : -1;
+    if (a.createdMs !== b.createdMs) return a.createdMs - b.createdMs;
+    return b.updatedMs - a.updatedMs;
+  });
+
+  return {
+    success: true,
+    storeCode: candidates[0].storeCode,
+    collection: candidates[0].collection,
+    lookupFailed: false
+  };
+}
+
 export async function getStoreAuthStateFromFirestoreREST(storeCode) {
   const cleanCode = (typeof storeCode === 'string') ? storeCode.trim() : '';
   if (!cleanCode || !/^[A-Za-z0-9_-]{3,64}$/.test(cleanCode)) {

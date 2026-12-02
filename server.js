@@ -27,7 +27,7 @@ import {
   checkFoodImageRateLimit
 } from './server/gemini-service.js';
 import { relayGoogleSheetsAction } from './server/sheets-service.js';
-import { getShopStatus, getPublicClientConfig, createShopExportBundle, validateShopImportBundle, syncStoreToFirestoreREST, getStoreAuthStateFromFirestoreREST, getStoreFromFirestoreREST, deleteStaffFromFirestoreREST, getInvoicesFromFirestoreREST, getReportsFromFirestoreREST, resolveReportsForRole, sanitizeStoreDataForRole, filterInvoicesForRole, getStoreCollectionName, getStoreStateFromPersistentCache, getFirestoreAuthHeaders } from './server/sync-service.js';
+import { getShopStatus, getPublicClientConfig, createShopExportBundle, validateShopImportBundle, syncStoreToFirestoreREST, findExistingStoreByOwnerEmailREST, getStoreAuthStateFromFirestoreREST, getStoreFromFirestoreREST, deleteStaffFromFirestoreREST, getInvoicesFromFirestoreREST, getReportsFromFirestoreREST, resolveReportsForRole, sanitizeStoreDataForRole, filterInvoicesForRole, getStoreCollectionName, getStoreStateFromPersistentCache, getFirestoreAuthHeaders } from './server/sync-service.js';
 import { checkAiQuotaAndKey, recordSuccessfulAiUsage, getClientQuotaInfo, updateClientProfileData, releaseAiQuotaSlot, normalizeShopId, getClientProfileData, getCurrentYearMonth } from './server/quota-service.js';
 import { parseMenuFromText } from './server/menu-parser.js';
 import {
@@ -1292,14 +1292,23 @@ app.post('/api/auth/verify-otp', async (req, res) => {
       } catch (_) {
         lookupThrew = true;
       }
-      // Legacy existing-shop fallback: if the new 12-hex storeCode is 404, check pre-c89caa5 legacy codes owned by this email
-      if (cloudShop && cloudShop.status === 404) {
-        const legacyCandidates = generateLegacyStoreCodes(shopName || 'Billnaw Cafe', normEmail);
-        for (const legacyCode of legacyCandidates) {
+      // Legacy existing-shop fallback: if the new 12-hex storeCode is 404 for a new/unmigrated user, discover any existing store owned by this email
+      if (!hadPriorUser && cloudShop && cloudShop.status === 404) {
+        const candidateCodes = [];
+        try {
+          const discovered = await findExistingStoreByOwnerEmailREST(normEmail);
+          if (discovered && discovered.success && discovered.storeCode) {
+            candidateCodes.push(discovered.storeCode);
+          }
+        } catch (_) {}
+        for (const legacyCode of generateLegacyStoreCodes(shopName || 'Billnaw Cafe', normEmail)) {
+          if (!candidateCodes.includes(legacyCode)) candidateCodes.push(legacyCode);
+        }
+        for (const legacyCode of candidateCodes) {
           try {
             const legacyShop = await getStoreFromFirestoreREST(legacyCode);
             if (legacyShop && legacyShop.success) {
-              const legacyOwner = normalizeEmail(legacyShop.ownerEmail || legacyShop.profile?.ownerEmail || legacyShop.profile?.email || '');
+              const legacyOwner = normalizeEmail(legacyShop.ownerEmail || legacyShop.profile?.ownerEmail || '');
               if (legacyOwner && legacyOwner === normEmail) {
                 resolvedStoreCode = legacyCode;
                 const rebound = rebindOtpVerificationStoreCode(normEmail, mintedStoreCode, legacyCode, result.data.sessionToken);
