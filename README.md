@@ -1,6 +1,8 @@
-# Royal Cafe POS & Operations Manual
+# Billnaw Cafe POS & Culinary Operations Manual
 
-This document provides a comprehensive operational and architectural manual for **Royal Cafe POS (The Bong Bhoj Terminal)**, featuring a 5-hub navigation system, real-time Firestore synchronization, multi-tier customer loyalty, AI menu scanning, and reporting.
+This document provides a technical and operational overview of **Billnaw Cafe POS**, featuring a 6-hub navigation system (including Culinary Inventory), offline-first PWA support (`v4.5.1`), real-time Cloud Firestore synchronization, dual-target Express + Netlify Functions backend, loyalty/Khata CRM, AI menu scanning, and multi-device staff workflows.
+
+> For deep technical blueprints and current costing/architecture decisions, see [architecture.md](architecture.md), [workflow.md](workflow.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ---
 
@@ -160,18 +162,16 @@ The global `GEMINI_API_KEY` powers AI Menu OCR scanning and image synthesis.
 
 ---
 
-## 6. Summary of Backend API Endpoints
+## 6. Summary of Backend API Endpoints (Express `server.js` & Netlify Functions `netlify/functions/api.js`)
 
-- `GET /api/version` — Application version and build timestamp.
-- `GET /api/health` — Server health status and system load.
-- `POST /api/auth/send-otp` — Dispatch 6-digit registration/login OTP to shop owner email.
-- `POST /api/auth/register` — Register new shop owner account, verify OTP, and provision `/shops/{storeCode}`.
-- `GET /api/subscription/status?email={email}&shopId={shopId}` — Inspect shop subscription state (`ACTIVE`, `PAUSED`, `RESUMED`, `REVOKED`).
-- `POST /api/subscription/manage` — Transition shop subscription (`ACTIVE`, `PAUSED`, `RESUMED`, `REVOKED`) with real-time Firestore propagation.
-- `GET /api/ai/quota?clientId={shopId}` — Current monthly AI OCR quota usage (`used`, `remaining`, `limit: 15`, `keyMasked`).
-- `POST /api/admin/client-quota` — Update monthly scan limits and save custom BYOK Gemini API key.
+- `GET /api/version` & `GET /api/health` — Application version, build timestamp, and server health.
+- `POST /api/auth/send-otp`, `POST /api/auth/verify-otp`, `POST /api/auth/login`, `POST /api/auth/signup` — Shop Email/OTP + Password authentication with legacy custom-prefix store discovery (`PRO-*`, `SHOP_*`) and `clients/_auth/users/{email}` persistence.
+- `POST /api/auth/staff-token` & `POST /api/auth/staff-first-login-pin` — Masked Firestore staff PIN/OTP verification minting 24h signed HS256 `staff_session` JWTs (and least-privilege menu elevation tokens).
+- `GET /api/auth/firebase-token` — Mints 1-hour RS256 Firebase Custom Tokens for authenticated multi-device `onSnapshot` listeners.
+- `GET/POST /api/sync/store-data`, `GET /api/sync/invoices`, `GET /api/sync/reports` — Tenant-isolated LWW sync with `?since=` `notModified` cache short-circuit, per-table dot masks, CAS `stockDeltas`, role-filtered reports/invoices, and `403` `reason` codes (`TENANT_MISMATCH` / `PERMISSION_DENIED`).
+- `GET /api/subscription/status` & `POST /api/subscription/manage` — Inspect/transition shop subscription (`ACTIVE`, `PAUSED`, `RESUMED`, `REVOKED`).
+- `GET /api/ai/quota` & `POST /api/admin/client-quota` — Monthly 15-scan AI OCR quota & custom BYOK Gemini API key management.
 - `POST /api/ai/scan-menu` (and `/api/extract-menu`) — Fast vision cascade AI extraction for menu images and PDFs.
 - `POST /api/generate-image` — AI dish image generator with curated gourmet fallback.
-- `POST /api/print/network` — Non-blocking TCP 9100 raw ESC/POS thermal printer proxy.
-- `POST /api/sync-sheets` — Real-time Google Sheets webhook bridge.
-- `POST /api/shop/export` — Full encrypted JSON database backup.
+- `GET/POST /api/inventory/*` — Culinary materials, sub-recipes, recipes, costing, batching, POs, wastage, and Cashier/Admin `/api/inventory/pos-deduct`.
+- `POST /api/print/network` & `POST /api/sync-sheets` & `POST /api/shop/export` — Thermal TCP 9100 relay, Google Sheets bridge, and full JSON store backup.

@@ -1,33 +1,39 @@
 # BILLNAW CAFE POS — DATABASE SCHEMA SPECIFICATION
 
-> Target Engine: Google Cloud Firestore | Isolation: Multi-Tenant Scoped by `cafe_id` | Version: 2.0.0
+> Target Engine: Google Cloud Firestore | Isolation: Multi-Tenant Scoped by Store Code (`storeCode` / `cafe_id`) | Version: 2.1.0 (`v4.5.1`)
+
+> **Live Production vs. Target Spec Note:** Section 1 below reflects the active production Firestore hierarchy (`shops/{code}`, `cafes/{code}`, `clients/{code}` + `clients/_auth/users/{email}`), while Section 2 preserves the normalized TypeScript reference interfaces for each entity domain.
 
 ---
 
-## 1. MULTI-TENANCY & DATA ARCHITECTURE
+## 1. MULTI-TENANCY & LIVE PRODUCTION DATA ARCHITECTURE
 
-All business collections are strictly nested under the root tenant document:
-`/cafes/{cafe_id}/*`
+Production tenant data supports `shops/{storeCode}` (primary), `cafes/{cafe_id}`, and `clients/{storeCode}` resolved via shared auth helpers, with tenant-scoped subcollections isolating real-time traffic from legacy root metadata:
 
-This guarantees that:
-1. One cafe can never read or query another cafe's documents.
-2. Firestore security rules enforce `request.auth.token.cafe_id == cafe_id`.
-3. Tenant export, backup, or purging is isolated to a single document hierarchy.
+```text
+/shops/{storeCode}  (also mirrored / resolved for cafes/{cafe_id}, clients/{storeCode})
+  ├── (root doc)              # Store config, ownerEmail, normalizedOwnerEmail, settings, menu, customers,
+  │                           # expenses, categories, loyalty; dual-write legacy tables/history to be phased out
+  ├── tables/{tableId}        # Individual table states (status, cart, kotSentCount, addonBannerAck, updatedAt)
+  ├── invoices/{invId}        # Immutable settled billing ledger & item totals
+  ├── reports/{date}          # Daily operational aggregates & Z-report summaries
+  ├── inventory_stock/levels  # POS stock item levels (atomic per-item merge updates)
+  ├── menu_meta/version       # Light version token to trigger menu pull only on menu edits
+  ├── staff/{staffId}         # Staff records with salted SHA-256 PIN hashes & RBAC roles
+  ├── devices/{deviceId}      # Approved terminals, active/revoked status, lastHeartbeat
+  ├── staffSessions/{sessId}  # 24-hour shift locks & active terminal binding
+  ├── quota/menu_scans        # Daily Gemini OCR scan usage counters & reset timestamps
+  ├── print_jobs/{jobId}      # Remote KOT / Bill print spooler queue
+  └── [Planned] culinary/*    # Durable Culinary Inventory (materials, recipes, purchase_orders, stock_logs;
+                              # lazy-loaded for Admin/Manager only, replacing in-memory Map)
 
+/clients/_auth/users/{email}  # Reverse index mapping ownerEmail -> storeCode for fast Fix #4 legacy recovery
 ```
-/cafes/{cafe_id}
-  ├── profile                  # Cafe settings, GSTIN, FSSAI, tax rates
-  ├── staff/{staff_id}         # Staff records with salted SHA-256 PIN hashes
-  ├── tables/{table_id}        # Individual table states (row-level concurrency)
-  ├── invoices/{invoice_id}    # IMMUTABLE settled billing ledger (Paise Math)
-  ├── kot/{kot_id}             # Kitchen Order Tickets & cancellation audit log
-  ├── menu/{item_id}           # Catalog dishes & beverage items
-  ├── raw_materials/{mat_id}   # Commissary inventory stock & cost tracking
-  ├── recipes/{recipe_id}      # Dish-to-ingredient composition maps
-  ├── customers/{cust_id}      # CRM, loyalty points, Khata balance
-  ├── khata/{entry_id}         # Customer debt and settlement ledger
-  └── expenses/{exp_id}        # Operating expense records
-```
+
+Security guarantees (enforced identically by `firestore.rules` and `database/firestore.rules`):
+1. One store can never read or query another store's documents (`request.auth.token.cafe_id` / `storeCode` scoped).
+2. Staff terminals obtain short-lived RS256 Firebase Custom Tokens minted after device validation (`GET /api/auth/firebase-token`).
+3. Settled `invoices/{invId}` documents disallow client `DELETE` operations.
 
 ---
 

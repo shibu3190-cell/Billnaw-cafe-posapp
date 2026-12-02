@@ -65,10 +65,10 @@ flowchart TD
 
 | Action | Allowed Roles | Local Effect | Backend & Multi-Device Sync | Edge Cases Handled |
 |---|---|---|---|---|
-| **Shop Signup / Login** | Owner / Staff (Store Credentials) | Sets `billnaw_auth_token`, auto-authorizes device (`AUTHORIZED`), hydrates from cloud | Registers `/devices/{deviceId}`, validates subscription (`ACTIVE`/`PAUSED`/`REVOKED`) | Stale cross-tenant responses dropped via `storeCode` check; `PAUSED` disables checkout, `REVOKED` locks terminal. |
+| **Shop Signup / Login** | Owner / Staff (Store Credentials) | Sets `billnaw_auth_token`, auto-authorizes device (`AUTHORIZED`), hydrates from cloud | Registers `/devices/{deviceId}`, validates subscription (`ACTIVE`/`PAUSED`/`REVOKED`), discovers unmigrated custom-prefix shops (`PRO-*`, `SHOP_*`) via `findExistingStoreByOwnerEmailREST()` | Immutable `ownerEmail` prevents login poisoning; `api.js` fails closed (`503`) on transient lookup errors; stale cross-tenant responses dropped via `storeCode` check. |
 | **Add Staff (max 10)** | Admin | Generates 4-digit `onboardingOtp`, saves to `staffList` | Syncs `/shops/{code}/staff/{id}` | Capped at `MAX_STAFF_PROFILES = 10`; role normalized to canonical 5 roles. |
-| **First Staff Login** | Assigned Staff | Verifies 4-digit OTP -> creates private salted SHA-256 PIN (`billnaw_pin_v2`) | Syncs `pin_hash` + `pin_salt`, creates `/sessions/{id}` | Plaintext PIN never stored or transmitted after hashing. |
-| **24h Shift Lock / Switch** | Any Staff | `start24hShiftMonitor()` locks after 86,400,000 ms; PIN unlock switches `currentStaff` | Updates session `lastActive` | Alert role checks & invoice/WhatsApp actions fail closed while `isTerminalLocked === true`. |
+| **Staff PIN Unlock / First Login** | Assigned Staff | Verifies 4-digit PIN (or onboarding OTP -> salted `billnaw_pin_v2` PIN), clears any stale prior staff token | `POST /api/auth/staff-token` uses masked Firestore read (`staff`/`profile`/`deletedStaffIds`), enforces `deletedStaffIds` tombstones, `8000ms` client timeout + 1 retry | Unverified boot default `staffList[0]` (`_isDefaultBootStaffFallback`) defers admin cloud writes & prompts PIN selector instead of firing `403` bursts. |
+| **24h Shift Lock / Switch** | Any Staff | `start24hShiftMonitor()` locks after 86,400,000 ms; PIN unlock switches `currentStaff` | Updates session `lastActive` | Alert role checks, `/api/inventory/*`, `/api/ai/quota`, invoice & WhatsApp actions fail closed while `isTerminalLocked === true`. |
 | **Delete Staff / Revoke Device** | Admin | Removes staff / marks device `REVOKED` | Deletes `/staff/{id}`, marks `/sessions` `REVOKED`, triggers `lockTerminalByRemote()` | Target device purges local tenant data (`clearAllTenantLocalData` + `clearAlertDedupeCaches`) and locks immediately. |
 
 ### 3.2 Menu & Category Management (200+ Dishes)
@@ -138,6 +138,9 @@ Run these checks before committing to `main` or deploying to existing customer c
    ```
 2. **Core Feature, Cost Optimization & Security Regression Suites**:
    ```powershell
+   node scratch/test_phase1_2_multidevice_sync.cjs
+   node scratch/test_prod_fixes_1_2_3_5.cjs
+   node scratch/test_fix4_legacy_otp_discovery.cjs
    node scratch/test_stage1_firestore_cost_optimization.cjs
    node scratch/test_p1_signed_staff_token_and_debug_hardening.cjs
    node scratch/test_addon_item_notification_and_sync.cjs

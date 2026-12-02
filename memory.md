@@ -7,7 +7,7 @@
 ## 1. 📌 Project Identity & Overview
 
 - **Project Name**: Billnaw Cafe POS & Culinary Management Suite
-- **Repository**: `https://github.com/shibu3190-cell/Billnaw-cafe-posapp.git` (Default: `main`; Active feature branch: `feat/rush-hour-sync-pwa-hardening`)
+- **Repository**: `https://github.com/shibu3190-cell/Billnaw-cafe-posapp.git` (Production: `main` | Service Worker: `v4.5.1` / `ASSET_VER = '3013'`)
 - **Working Directory**: `c:\Users\abhij\OneDrive\Desktop\Billnaw-cafe-posapp-main`
 - **Default Local Port**: `http://localhost:5000` (Network host: `0.0.0.0:5000`)
 - **Primary Mission**: Deliver a lightning-fast, low-RAM-friendly, multi-device synced Cafe & Restaurant POS with integrated CRM, dual debt Khata ledger, culinary batching inventory telemetry, and AI-powered WhatsApp marketing.
@@ -63,11 +63,8 @@ Any modification to this codebase must strictly preserve the following four syst
 
 ### Invariant 4: 100% Automated Test Suite Pass Rate & Firestore Rules Binary Parity
 - `firestore.rules` and `database/firestore.rules` must remain **100% byte-for-byte identical** (`cmd /c fc /b firestore.rules database\firestore.rules`).
-- Running `npm test` (all 24 test suites) must pass with **0 errors**.
-- Running `node scratch/test_e2e_production_hardening.cjs` (86 tests) must pass **86 / 86 tests**.
-- Running `node scratch/test_new_shopowner_4staff_e2e_simulation.cjs` (20 full-stack stages) must pass **20 / 20 tests**.
-- Running `node scratch/test_consolidated_hub_suite.cjs` (100 tests) must pass **100 / 100 tests**.
-- Running `node scratch/challenger_m4_empirical_suite.cjs` (28 tests) must pass **28 / 28 tests**.
+- Running `npm test` (CSS bundle + all **57** automated regression suites under `scratch/`) must pass with **0 errors**.
+- Running `npm run test:refactor` (`test_phase3_core_backbone.cjs`, `test_phase4_features.cjs`, `test_phase5_packaging.cjs`) must pass with **0 errors**.
 
 ---
 
@@ -433,6 +430,28 @@ Previously, the reports section offered a confusing toggle between cards and tab
   - `js/pos.js` & `js/dashboard.js`: Increased `renderTablesView()` throttle `2s -> 15s`; `confirmCheckout()` commits local/table state and opens WhatsApp before dispatching **1 single** `persistHistoryFirebase(newOrder)`; removed redundant `persistAllToFirestore()` after `persistHistoryFirebase(order)` in `voidTransaction()`.
 - **PWA Rollout Cache Bust & Docs (`service-worker.js`, `public/sw.js`, `index.html`, `architecture.md`, `workflow.md`)**: Bumped `ASSET_VER` `'3003' -> '3004'` across `index.html` and SW shell assets + added stale `?v=` entry pruning in SW `activate` so existing installed PWAs fetch Stage 1 client polling updates on next deferred safe reload; synchronized `architecture.md` and `workflow.md` with `main` and Stage 1.
 - **Verification**: New TDD suite `scratch/test_stage1_firestore_cost_optimization.cjs` registered in `package.json`, full **48-script `npm test` PASS**, `npm run test:refactor` PASS, `test_rush_hour_hardening_and_logo.cjs`, `test_phase2_sync_performance.cjs`, `test_m2_gemini_quota_byok.cjs`, `test_report_total_orders_card_view.cjs`, `test_m5_adversarial_challenge.cjs`, `test_slow_device_browser_cdp.cjs` ALL PASS, Netlify handler `?since=` E2E (`110B`, `Cache-Control: no-store`, 0 Firestore reads on warm poll), live Headless Chrome CDP desktop (`1280x820`) & mobile (`390x844`) smoke checks (0 uncaught exceptions, 26/26 `.modal-close-btn` SVGs), byte-identical `firestore.rules` & SW files, and parallel `code-reviewer` + `security-reviewer` double **`APPROVE`**.
+
+---
+
+## 18. 🔄 Phase 1 & 2 Multi-Device Sync, CAS Stock & Cashier Today Summary (`b992ea9`)
+
+- **Auth-First Real-Time Listeners (`app.js`, `js/firebase-init.js`, `js/core.js`)**: Awaits `restoreShopSession()` before `initFirestoreSync()`, adds RS256 `/api/auth/firebase-token` hydration with exponential backoff, cleans up table/meta listeners unconditionally, applies 60s skew-safe `mergeTableEntry()` + `removedItemIds` tracking, removes bounce `POST`s on remote clears, queues atomic checkout packets before WhatsApp/print, and defers KOT baseline stamps until print succeeds.
+- **CAS Relative Stock & Same-Version Menu Merge (`server/sync-service.js`, `js/menu.js`)**: Separates high-frequency `stockDeltas` (`/inventory_stock/levels` with Firestore `updateTime` CAS retries + `stockUpdatedAt`) from `menuVersion`, preserves tombstones on same-version concurrent catalog edits, and exposes role-redacted Today Shift Summary (`resolveReportsForRole`, `sanitizeStoreDataForRole`, `filterInvoicesForRole`).
+- **Verification**: `scratch/test_phase1_2_multidevice_sync.cjs` (**15/15 PASS**), Chrome CDP `npm run test:browser:tables` (**6/6 PASS**).
+
+---
+
+## 19. 🛡️ Production Hardening Fixes #1–#5 & Architecture Decisions (`c1c20be`, `2026-12-02`)
+
+- **Fix #1 — Masked `/api/auth/staff-token` & Timeout Hardening (`server/sync-service.js`, `server/auth-service.js`, `server.js`, `netlify/functions/api.js`, `js/staff.js`)**: Added `getStoreAuthStateFromFirestoreREST()` (`mask.fieldPaths` on `staff`, `profile`, `deletedStaffIds`, `ownerEmail`, `storeCode`, `updatedAt` + `_quotaFallbackActive` precedence + skeleton doc fail-closed + tombstone stripping), aligned Express `/api/auth/staff-token` to `guardRoute`, bumped client timeout `2500ms -> 8000ms` (1 retry on base unlock), and cleared stale prior staff tokens immediately on staff switches.
+- **Fix #2 — Boot Reconcile & 403 Queue Loop Breaker (`js/core.js`, `js/cloud-sync.js`, `js/staff.js`, `server/auth-service.js`, `netlify/functions/api.js`, `server.js`)**: Emits structured `403` `reason` (`TENANT_MISMATCH` / `PERMISSION_DENIED`), flags unverified `initStaffSystem()` boot default `staffList[0]` (`window._isDefaultBootStaffFallback`), clears the flag in `unlockTerminal()`, `activateStaffProfileSession()`, and `loginAsAdmin()`, clamps client reconcile roles downward to match signed token claims, deduplicates `reconcileExistingShopCloudSync()` per session, and breaks infinite `403` queue retries while preserving concurrently queued newer work.
+- **Fix #3 — Locked & Waiter API Gating (`js/culinary_inventory.js`, `js/settings.js`)**: Prevents locked terminals and Floor Servers from firing `/api/inventory/*` or `/api/ai/quota` requests; restricts Cashiers to `/api/inventory/pos-deduct` without triggering the 8 admin inventory `GET`s.
+- **Fix #4 — Legacy Custom-Prefix OTP Shop Discovery (`server/sync-service.js`, `server/auth-service.js`, `netlify/functions/api.js`, `server.js`)**: Added `findExistingStoreByOwnerEmailREST()` across `shops`/`cafes`/`clients` (plus `SHOP_<LOCALPART>` candidates) enforcing collection routing parity, authoritative `ownerEmail` immutability, oldest-`createTime` precedence, and fail-closed `503` on transient lookup failures (`PRO-CAFESK-0441`, `SHOP_ABHIJITMODAK`).
+- **Fix #5 — Pre-Hydration 10-Day Snapshot Filtering (`js/core.js`)**: Extracts `_isRecordWithinRetentionDays()`, records `billnaw_last_bill_no` before filtering >10-day root history/expenses during `handleRemoteFirestoreUpdate()`, eliminating repeated `[CacheEviction]` log spam and redundant IDB writes.
+- **Agreed Architecture & Costing Decisions (from `/grill-me`)**:
+  - Stay on Netlify (Personal `\$9`/Pro `\$20` to remove 300-credit hard-pause risk) + Firebase Blaze; defer Cloudflare Workers Paid (`\$5/mo`) until `>20–30` active shops (~`\$0.47–\$0.51/shop/mo` at 50 shops on Netlify Pro + Blaze).
+  - Roadmap Priority: (1) Persist in-memory `server/inventory-service.js` Culinary state lazily to Firestore (Admin/Manager only), (2) lazy-load heavy Admin scripts (`js/culinary_inventory.js` 242.9 KB, `js/dashboard.js` 129.2 KB, `js/marketing_inventory.js`) on Waiter phones, (3) phase out dual-written root `tables`/`history` once shops pass `v4.5.1`.
+- **Verification**: `scratch/test_prod_fixes_1_2_3_5.cjs` (**14/14 PASS**), `scratch/test_fix4_legacy_otp_discovery.cjs` (**6/6 PASS**), full **57-suite `npm test` PASS** (`0` failures), live Netlify deploy `6b101f0592e70341a6bf6eab` verified with `0` `403`/`401`/`5xx` post-deploy.
 
 
 

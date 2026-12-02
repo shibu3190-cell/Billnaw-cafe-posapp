@@ -1,6 +1,6 @@
 # BILLNAW CAFE POS — SERVICES & API SPECIFICATION
 
-> Service Contract Standard: `{ data, error, offlineQueued }` | Platform: Firebase / Cloud Functions
+> Service Contract Standard: `{ data, error, offlineQueued }` | Platform: Express (`server.js`) + Netlify Functions + Firestore | Version: `v4.5.1` (`c1c20be`)
 
 ---
 
@@ -161,13 +161,19 @@ async function printKotTicket(kot) { ... }
 
 ---
 
-## 3. SERVERLESS BACKEND APIS (FIREBASE CLOUD FUNCTIONS)
+## 3. PRODUCTION BACKEND API (DUAL EXPRESS `server.js` + NETLIFY FUNCTIONS `netlify/functions/api.js`)
 
-To protect third-party credentials and keep client bundles free of sensitive API keys, the following endpoints operate in secure serverless environments:
+Production runs an identical REST surface across Express (`server.js`) and serverless Netlify Functions (`netlify/functions/api.js`) backed by modular services in `server/`:
 
-| Function Name | Trigger | Request Payload | Purpose | Secrets Used |
-|---|---|---|---|---|
-| `apiAuthSendOtp` | HTTPS Callable / POST | `{ email, purpose }` | Generates 6-digit OTP, saves hashed record, sends email via SMTP | `SMTP_USER`, `SMTP_PASS` |
-| `apiAuthVerifyOtp`| HTTPS Callable / POST | `{ email, otp }` | Verifies code with constant-time equality, mints custom token | `JWT_SECRET` |
-| `apiSyncSheets` | Background Trigger / HTTPS | `{ cafeId, invoiceId }`| Syncs bill data to Cafe owner's Google Sheet in background | `GOOGLE_SHEETS_WEBHOOK_URL` |
-| `apiGeminiAi` | HTTPS Callable / POST | `{ prompt, task, image }` | OCR receipt parsing and AI food photo variation generator | `GEMINI_API_KEY` |
+| Endpoint | Service Module | Request / Query | Purpose & Production Behavior (`v4.5.1`) |
+|---|---|---|---|
+| `POST /api/auth/send-otp` | `server/auth-service.js` | `{ email, purpose }` | Generates 6-digit OTP and dispatches email via Gmail SMTP (`SMTP_USER`, `SMTP_PASS`). |
+| `POST /api/auth/verify-otp` | `server/auth-service.js` | `{ email, otp }` | Constant-time OTP verification; discovers legacy shops via `clients/_auth/users`, `shops`/`cafes` owner queries (`findExistingStoreByOwnerEmailREST`), and `SHOP_<LOCALPART>` candidates; issues owner/terminal credentials. |
+| `POST /api/auth/staff-token` | `server/auth-service.js` | `{ storeCode, staffId, pin, deviceId }` | Verifies salted SHA-256 PIN against `staff/{id}` using masked Firestore read (zero heavy menu/history pull); issues terminal session + enforces `24h` shift lock (`staffSessions/{id}`). |
+| `GET /api/auth/firebase-token` | `server/auth-service.js` | Bearer terminal token | Mints RS256 Firebase Custom Token scoped to `storeCode` / `cafe_id` for direct Firestore `onSnapshot` listeners. |
+| `GET /api/sync/store-data` | `server/sync-service.js` | `?storeCode=...&since=<ts>` | Delta-aware pull returning `tables`, `invoices`, `reports`, `inventory_stock`, `menu`, and config; returns `403` with explicit `reason` (`device_revoked`, `store_not_found`, `device_mismatch`) for immediate eviction instead of retry loops. |
+| `POST /api/sync/store-data` | `server/sync-service.js` | Store sync payload | Batched cloud push across subcollections and root metadata (phasing out root `tables`/`history` arrays after `v4.5.1` adoption). |
+| `GET/POST /api/sync/invoices` & `/api/sync/reports` | `server/sync-service.js` | Date / delta query | Subcollection ledger and daily Z-report sync (`reports/{date}`). |
+| `GET/POST /api/inventory/*` | `server/inventory-service.js` | Culinary materials, recipes, POs | Currently stored in in-memory `tenantInventoryStores` `Map` (ephemeral across Netlify cold starts); **next planned sprint** migrates persistence to `/shops/{code}/culinary/*` (lazy-loaded on Admin Culinary tab only). |
+| `POST /api/ai/*` | `server/quota-service.js` | `{ storeCode, image, prompt }` | Gemini Vision OCR menu extraction with Firestore `quota/menu_scans` enforcement, `/tmp` fallback, bounded 500-entry TTL cache, and customer BYOK key support. |
+| `GET/POST /api/subscription/*` | `server/subscription-service.js` | `{ storeCode }` | Plan/entitlement checks with Firestore + `/tmp` disk fallback + bounded 500-entry TTL memory cache. |

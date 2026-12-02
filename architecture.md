@@ -98,29 +98,33 @@ Because the frontend uses a static script architecture (zero bundler overhead fo
 | [js/settings.js](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/js/settings.js) | Store profile, custom logo, UPI ID/QR, table count/names, subscription status, Authorized Terminals Hub, `switchTabDirect()`, `applySettingsRoleRestrictions()` | Allows Floor Server access solely to Bluetooth KOT printer pairing tile. |
 | [src/core/platform-bridge.js](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/src/core/platform-bridge.js) | Web Bluetooth & Native print routing (`singlePrinterMode`, `printer1` bill + `printer2` KOT, auto-fallback, ESC/POS logo bitmap + UPI QR, strict KOT isolation, Cloud KOT Relay) | Isolates KOT from billing metadata (no prices, GST, logo, or UPI QR on KOT). |
 | [app.js](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/app.js) | Top-down modal dismissal (`dismissTopModal`), backdrop click close, Escape/Back handlers | Sorts visible `.modal-overlay` elements by computed `zIndex` descending. |
-| [js/sw-register.js](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/js/sw-register.js) | Registers `service-worker.js` and defers `controllerchange` reloads while checkout, KOT, edit modal, or backend sync is active | Prevents rush-hour mid-bill reloads. |
+| [js/sw-register.js](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/js/sw-register.js) | Registers `service-worker.js` (`v4.5.1`, `ASSET_VER = '3013'`) and defers `controllerchange` reloads while checkout, KOT, edit modal, or backend sync is active | Prevents rush-hour mid-bill reloads. |
 
 ---
 
 ## 3. Data Storage & Multi-Tenant Cloud Schema
 
 ### 3.1 Local Client Storage
-- **IndexedDB (`cafe_tables`, `cafe_menu`, `cafe_categories`, `cafe_history`, `cafe_customers`, `cafe_expenses`, `cafe_staff`, `cafe_profile`, `cafe_logo`, `cafe_khata`, `cafe_raw_materials`, `cafe_sub_recipes`, `cafe_unsettled_orders`, `billnaw_devices`, `billnaw_sessions`)**: Primary fast offline store.
-- **`localStorage`**: Auth token (`billnaw_auth_token`), store ID (`billnaw_store_code`), device ID (`billnaw_device_id`), device status (`billnaw_device_status`), terminal lock (`billnaw_terminal_locked`), 24h shift timestamp (`billnaw_pin_verified_at`), monotonic invoice counter (`billnaw_last_bill_no`), active KOTs (`billnaw_active_kots`), offline retry queue.
+- **IndexedDB (`cafe_tables`, `cafe_menu`, `cafe_categories`, `cafe_history`, `cafe_customers`, `cafe_expenses`, `cafe_staff`, `cafe_profile`, `cafe_logo`, `cafe_khata`, `cafe_raw_materials`, `cafe_sub_recipes`, `cafe_unsettled_orders`, `billnaw_devices`, `billnaw_sessions`)**: Primary fast offline store. Transactional local `orderHistory` & `dailyExpenses` keep a 10-day rolling window filtered prior to snapshot hydration while `recordHighestBillNumber()` preserves `billnaw_last_bill_no`.
+- **`localStorage`**: Auth token (`billnaw_auth_token`), signed staff token (`billnaw_staff_token`), store ID (`billnaw_store_code`), device ID (`billnaw_device_id`), device status (`billnaw_device_status`), terminal lock (`billnaw_terminal_locked`), 24h shift timestamp (`billnaw_pin_verified_at`), monotonic invoice counter (`billnaw_last_bill_no`), active KOTs (`billnaw_active_kots`), offline retry queue.
 
-### 3.2 Cloud Firestore Schema (Dual-Path `/shops/{storeCode}` & `/cafes/{storeCode}`)
+### 3.2 Cloud Firestore Schema (Multi-Collection `/shops/{code}`, `/cafes/{code}`, `/clients/{code}`)
 
 | Document / Subcollection | Contents | Purpose & Scale Guardrails |
 |---|---|---|
-| `/shops/{code}` (Root Doc) | `profile`, `menu`, `categories`, `menuVersion`, `deletedMenuIds`, `deletedMenuNames`, `tables` (map), `history` (**capped at latest 50 orders**), `customers`, `expenses`, `khata`, `staff`, `subscription` | Fast single-read bootstrap & fallback sync; 50-order cap prevents Firestore 1 MB document overflow. |
+| `/shops/{code}` (Root Doc) | `profile`, `menu`, `categories`, `menuVersion`, `deletedMenuIds`, `deletedMenuNames`, `tables` (map), `history` (**capped at 50**), `customers` (**250**), `expenses` (**100**), `khata` (**200**), `staff`, `subscription` | Legacy single-read bootstrap & fallback sync; dual-written `tables`/`history` slated for gradual phase-out once all shops are past `v4.5.1`. |
 | `/shops/{code}/tables/{tId}` | Per-table doc (`items`, `status`, `kotPrintedMap`, `savedTime`, `updatedAt`, `clearedAt`, `addonAddedAt`, `addonAddedBy`, `lastAddonItemName`, `readyForBillingBy`, `readyForBillingTime`) | Sub-second multi-device table sync without contending on sibling tables. `tId` strictly validated via `isSafeTableId` (`/^[A-Za-z0-9_-]{1,64}$/`). |
 | `/shops/{code}/invoices/{invId}` | Full historical invoice archive (unlimited depth) | Long-term reports & `loadOlderInvoicesFromCloud()`. Protected via `?currentDocument.exists=false` for new Cashier bills and `updateMask` for VOID / Cashier WA metadata patches. |
+| `/shops/{code}/reports/{date}` | Pre-aggregated daily report summaries (`YYYY-MM-DD`) | Fast reports & role-redacted Cashier Today Shift Summary (`resolveReportsForRole`). |
+| `/shops/{code}/inventory_stock/levels` | `{ levels, itemTimestamps, updatedAt }` | Decouples high-frequency checkout `stockDeltas` (Firestore `updateTime` CAS retries) from `menuVersion` so sales never trigger catalog re-downloads across devices. |
 | `/shops/{code}/menu_meta/version` | `{ version, menuVersion, updatedAt, updatedBy }` | Lightweight listener triggering menu refresh across all 10 devices only when catalog actually changes. |
-| `/shops/{code}/staff/{staffId}` | Staff profiles (`role`, `pin_hash`, `pin_salt`, `onboardingOtp`, `permissions`) | Isolated staff management & instant remote revocation on delete. |
+| `/shops/{code}/staff/{staffId}` | Staff profiles (`role`, `pin_hash`, `pin_salt`, `onboardingOtp`, `permissions`) | Isolated staff management & instant remote revocation on delete; masked read via `getStoreAuthStateFromFirestoreREST()`. |
 | `/shops/{code}/devices/{deviceId}` | Registered terminal audit records (`name`, `status: AUTHORIZED \| REVOKED`, `lastSeen`) | Passive multi-device audit & 1-click Admin revocation. |
-| `/shops/{code}/sessions/{sessionId}` | Active staff shift sessions (`staffId`, `staffRole`, `isLocked`, `lastActive`) | Live presence (`Active now`, `Inactive Xm`) & instant remote lockout. |
+| `/shops/{code}/staffSessions/{sessionId}` & `/sessions/{sessionId}` | Active staff shift sessions (`staffId`, `staffRole`, `isLocked`, `lastActive`) | Live presence (`Active now`, `Inactive Xm`) & instant remote lockout. |
 | `/shops/{code}/quota/menu_scans` | Monthly `YYYY-MM` AI scan counter (15 scans/month limit) | Server-enforced AI OCR quota with BYOK bypass. |
 | `/shops/{code}/print_jobs/{jobId}` | Cloud KOT print relay jobs | Enables iOS/non-BLE waiter phones to print KOTs through the counter Cashier's paired Bluetooth printer. |
+| `/clients/_auth/users/{email}` | Auth user index (`uid`, `email`, `storeCode`, `role`, `passwordHash`, `salt`) | Fast cold-start store resolution & password verification for returning shops. |
+| **Planned:** `/shops/{code}/culinary/*` | Culinary raw materials, sub-recipes, recipes, POs, wastage, transfers | **Current Gap:** `server/inventory-service.js` is in-memory per container (`tenantInventoryStores = new Map()`). Planned lazy-fetched Firestore persistence (Admin/Manager only; 0 Waiter reads). |
 
 ---
 
@@ -229,3 +233,30 @@ These items are **non-blocking** for current production operation but are tracke
 | **P2** | `subscribeInvoicesCloudListener` WA metadata parity | `js/core.js` (`subscribeInvoicesCloudListener`) | **RESOLVED** — Routes real-time `/invoices` subcollection updates through `_mergePeerOrderWhatsappMeta()`. |
 | **P3** | Strict Content Security Policy (CSP) header | `server.js`, `netlify.toml` | **OPEN (Non-Blocking)** — Add report-only then enforced CSP once inline `onclick` handlers are progressively migrated to delegated listeners. |
 | **P3** | Minor edge-case polish | `js/dashboard.js` (`openEditOrderModal`), `js/pos.js` (`extractNormalizedPhone`) | **RESOLVED** — `openEditOrderModal` uses `String(o.id) === String(id)`, and `extractNormalizedPhone` ignores unprefixed 2-digit table/flat prefixes (`"Table 12 9876543210"` -> `919876543210`) while preserving `+CC` and `91` prefixes. |
+| **P1** | Culinary Inventory serverless persistence gap | `server/inventory-service.js` | **OPEN (Next Priority)** — Uses in-memory `tenantInventoryStores = new Map()`, resetting on Netlify cold starts. Persist lazily to Firestore `/culinary/*` (Admin/Manager tab only; 0 Waiter reads). |
+| **P2** | Root-doc dual-write bandwidth & cost | `server/sync-service.js`, `js/core.js` | **PLANNED** — Keep short-term dual-write safety, then phase out root `tables`/`history` patching after active shops exceed `v4.5.1` (~35% fewer writes, ~80% smaller mobile snapshots). |
+| **P2** | Monolithic client/server module sizes | `js/core.js` (9,796L), `js/pos.js` (5,443L), `index.html` (6,049L), `netlify/functions/api.js` (3,572L) | **PLANNED (Incremental)** — First lazy-load heavy Admin scripts (`js/culinary_inventory.js`, `js/dashboard.js`, `js/marketing_inventory.js`) on Floor Server phones; later extract `js/core.js` domains & deduplicate Express/Netlify routes. |
+
+---
+
+## 9. Production Hosting, Shop-Wise Costing & Evolution Decisions (`2026-12-02`)
+
+Aligned architectural decisions recorded from `/grill-me` review (`c1c20be`):
+
+### 9.1 Infrastructure & Cloudflare Decision
+- **Netlify + Firebase Blaze Now**: Stay on Netlify (upgrade from Free 300-credit hard-pause cap to **Personal `\$9/mo`** or **Pro `\$20/mo`** so deploys/traffic never pause live customer shops) + Cloud Firestore **Blaze** with GCP Budget Alerts.
+- **Cloudflare Later (`>20–30` Active Shops)**: Do **not** migrate to Cloudflare Workers immediately. Real-time multi-device sync (`onSnapshot`) connects straight to Firestore, and moving `netlify/functions/api.js` to Cloudflare Workers requires replacing Nodemailer Gmail SMTP with an HTTP email API and running Workers Paid (`\$5/mo`, since Workers Free's 10ms CPU limit is tight for cold-start crypto/sync). Re-evaluate Cloudflare Pages + Workers Paid once scale passes 20–30 active shops.
+
+### 9.2 Estimated Shop-Wise Monthly Costing
+*(Baseline per active mid-busy shop: ~5 devices, ~120 settled orders/day, ~350–400 sync writes/day, single-region Firestore + `onSnapshot`.)*
+
+| Scale | Firestore Reads / Writes per Day | Firestore Blaze Monthly Cost | Netlify Monthly Plan / Credits | Combined Cost / Shop |
+|---|---|---|---|---|
+| **1 Shop** | ~3K–4.5K reads / ~1.2K–2K writes | **\$0/mo** *(under 50K R / 20K W daily free quota)* | **Personal `\$9/mo`** *(1,000 credits; Free 300 credits risks deploy pauses)* | ~\$9/mo total *(Firestore \$0)* |
+| **10 Shops** | ~35K–45K reads / ~15K–20K writes | **\$0–\$2/mo** total *(near 20K/day write quota)* | **Pro `\$20/mo`** *(3,000 credits, 30-day observability)* | **~\$2.00–\$2.20/shop/mo** |
+| **50 Shops** | ~175K–225K reads / ~75K–100K writes | **~\$3.50–\$5.50/mo** total *(~\$0.07–\$0.11/shop)* | **Pro `\$20/mo`** *(3,000 credits covers ~30–60+ shops depending on deploy cadence)* | **~\$0.47–\$0.51/shop/mo** |
+
+### 9.3 Immediate Architecture Execution Order
+1. **Live Production Stability (`c1c20be` / `v4.5.1`)**: Masked `/api/auth/staff-token` (`8s` timeout + 1 retry), `reconcileExistingShopCloudSync()` role & boot fallback guard + `403` `reason` loop breaker, locked/Waiter gating on `/api/inventory/*` & `/api/ai/quota`, legacy `ownerEmail` OTP discovery (`PRO-*`, `SHOP_*`), and pre-hydration 10-day snapshot filtering.
+2. **Next Sprint — Culinary Firestore Persistence**: Replace volatile in-memory `tenantInventoryStores` (`Map`) in `server/inventory-service.js` with Firestore persistence lazy-fetched only when Admin/Manager opens Culinary Inventory (0 Waiter reads).
+3. **Follow-Up — Low-RAM Waiter Lazy Loading & Root-Doc Phase-Out**: Lazy-load Culinary/Dashboard/Marketing JS only for Admin/Manager/Cashier, then retire root-doc `tables`/`history` dual writes after shops roll onto `>= v4.5.1`.
