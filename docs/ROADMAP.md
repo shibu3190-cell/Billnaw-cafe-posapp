@@ -55,32 +55,32 @@
 
 ---
 
-## PRIORITY 2: BACKEND HARDENING, AUTO-VERSION / ZERO-"CLEAR DATA", NETLIFY CREDIT REDUCTION & CLOUD RUN READINESS (IN PROGRESS — `fix/p2-backend-hardening`)
-Locked via `/grill-me` (`2026-12-03`) — keeping `main` untouched until ONE combined merge/deploy:
-- [ ] **P2-A (Auth & Runtime Safety):** Fail-closed both `JWT_SECRET` and `REQUIRE_SIGNED_STAFF_TOKEN` in production; fix `isProductionRuntime()` for Cloud Run (`K_SERVICE`); add `trust proxy` and explicit CORS allowlist in `server.js`. *(Pre-deploy reminder: verify `JWT_SECRET` is set in Netlify site env vars before merging to `main`.)*
-- [ ] **P2-B (Cloud Run, Parity & Netlify Credits):** `keepAliveTimeout`/`headersTimeout`, `12mb` JSON limit, `/api/*` 404 JSON, `no-store` on `/sw.js`, `api.js` `isBase64Encoded`, gate `/api/print/network` behind `ENABLE_LAN_PRINTER_PROXY=true`, validate `handleSheetsRelay`, wire `RESEND_API_KEY` + SMTP timeouts, persist `revokedTokenHashes`/`reportTokens`, add `netlify.toml` `ignore` rule for docs/tests, lazy-load `/api/ai/quota`.
-- [ ] **P2-C (Auto-Version & Zero-"Clear Data"):** Single-source `package.json` version -> build-generated static `/version.json` (`0` function invocations) + auto-sync `#settingsAppVersionBadge`, `#supportAppVersion`, SW & `index.html`; Network-First `index.html` in SW; precache 18 missing `/src/**/*.js` files; silent boot migration + non-intrusive idle-only "Update Ready" banner; remove duplicate 12s `/api/version` poll.
-- [ ] **P2-D (Firebase Rules & Async Hygiene — Git Only):** Fix `isWithinVoidWindow()` in `firestore.rules` & `database/firestore.rules` (byte-identical) for ISO-string `created_at`; add `/clients/{clientId}` to `storage.rules` (do not deploy live yet; leave live test docs untouched); remove sync `bundleStylesheets()` from `server.js` prod boot; async `pbkdf2`/disk writes.
-- [ ] **P2-E (TDD + Reviews + Commit):** Add P2 TDD test suite, verify `npm run build`, full `npm test`, `npm run test:refactor`, parity checks, dual `code-reviewer` + `security-reviewer` `APPROVE`, and commit to `fix/p2-backend-hardening`.
+## PRIORITY 2: BACKEND HARDENING, MULTI-ROLE WORKFLOW FIXES, AUTO-VERSION / ZERO-"CLEAR DATA", NETLIFY CREDITS & CLOUD RUN READINESS (PLANNED — `fix/p2-backend-hardening`)
+Locked via `/grill-me` + Multi-Role Business Review (`2026-12-03`) — keeping `main` untouched until ONE combined merge/deploy:
+- [ ] **P2-A (Auth & Production Runtime Safety):** Fail-closed both `JWT_SECRET` and `REQUIRE_SIGNED_STAFF_TOKEN` in production; fix `isProductionRuntime()` for Cloud Run (`K_SERVICE`); add `trust proxy` and explicit CORS allowlist in `server.js`. *(Pre-deploy reminder: verify `JWT_SECRET` is set in Netlify site env vars before merging to `main`.)*
+- [ ] **P2-B (Multi-Role Business Workflow & Override Fixes):**
+  - Grant **Manager Full Reports** (`dashboard` unlocked + `can_view_reports`, `can_view_tables`, `can_dispatch_kot` aligned across `src/core/rbac.js`, `js/staff.js`, `js/dashboard.js`, and backend `server/auth-service.js`; `Cashier` remains Today Shift Summary).
+  - Fix `switchTabDirect()` (`js/settings.js`) to honor verified Spot Admin/Manager PIN overrides instead of immediately rejecting non-Menu tabs.
+  - Mint a short-lived signed supervisor override token on Cashier VOID Manager/Admin PIN approval (`js/dashboard.js`, `js/staff.js`, `server/auth-service.js`) to eliminate `403` local/cloud split-brain.
+- [ ] **P2-C (Cloud Run Readiness, Netlify Parity & Credit Reduction):** `keepAliveTimeout`/`headersTimeout`, `12mb` JSON limit, `/api/*` 404 JSON, `no-store` on `/sw.js`, `api.js` `isBase64Encoded`, gate `/api/print/network` behind `ENABLE_LAN_PRINTER_PROXY=true`, validate `handleSheetsRelay`, wire `RESEND_API_KEY` + SMTP timeouts, persist `revokedTokenHashes`/`reportTokens`, add `netlify.toml` `ignore` rule for docs/tests, lazy-load `/api/ai/quota`.
+- [ ] **P2-D (Auto-Version & Zero-"Clear Data" Smooth Updates):** Single-source `package.json` version -> build-generated static `/version.json` (`0` function invocations) + auto-sync `#settingsAppVersionBadge`, `#supportAppVersion`, SW & `index.html`; Network-First `index.html` in SW; precache 18 missing `/src/**/*.js` files; silent boot migration + non-intrusive idle-only "Update Ready" banner with expanded `_isPosTransactionActive()` guard (Menu/Customer/Staff/Expense/Settings modals & focused inputs); remove duplicate 12s `/api/version` poll.
+- [ ] **P2-E (Firebase Rules & Async Hygiene — Git Only):** Fix `isWithinVoidWindow()` in `firestore.rules` & `database/firestore.rules` (byte-identical) for ISO-string `created_at`; add `/clients/{clientId}` to `storage.rules` (do not deploy live yet; leave live test docs untouched); remove sync `bundleStylesheets()` from `server.js` prod boot; async `pbkdf2`/disk writes.
+- [ ] **P2-F (TDD + Dual Reviews + Commit):** Add P2 TDD test suite, verify `npm run build`, full `npm test`, `npm run test:refactor`, parity checks, dual `code-reviewer` + `security-reviewer` `APPROVE`, and commit to `fix/p2-backend-hardening`.
 
 ---
 
-## MILESTONE 6: CLOUD RUN + CLOUDFLARE PAGES/R2 MIGRATION, PERSISTENCE & MULTI-APP HUB (APPROVED 2026-12-02)
+## PRIORITY 3–5 (MILESTONE 6): CLOUD RUN + CLOUDFLARE PAGES/R2 MIGRATION, R2 MEDIA OFFLOAD & MULTI-APP HUB (APPROVED 2026-12-02)
 Locked via 4-Agent Audit + `/grill-me` review (`9f0df4b` -> target migration):
 
-1. **Phase 1 — Cloud Run (`server.js`) + Culinary Firestore Persistence + Cloudflare Pages (`*.pages.dev`):**
+1. **Priority 3 — Cloud Run (`server.js`) + Cloudflare Pages (`*.pages.dev`) + Zero-Downtime Netlify `301` Cutover:**
    - [x] Persist volatile `tenantInventoryStores` (`Map`) in `server/inventory-service.js` to `/shops|cafes|clients/{code}/culinary/state` (completed in Priority 1 `139eea2`; lazy-fetched for Admin/Manager only; `0` Waiter reads).
-   - [ ] Add explicit CORS allowlist in `server.js` (P2), create `dist/` client-only build (`npm run build:pages`), add Cloudflare `_headers` (ported from `netlify.toml`), `_redirects`, and same-origin API proxy `functions/api/[[path]].js` -> Cloud Run.
+   - [ ] Create `dist/` client-only build (`npm run build:pages`), add Cloudflare `_headers` (ported from `netlify.toml`), `_redirects`, and same-origin API proxy `functions/api/[[path]].js` -> Cloud Run (`asia-southeast1` / `asia-south1`).
    - [ ] Register `<project>.pages.dev` in Firebase Authorized Domains and GCP API Key HTTP referrers.
-2. **Phase 2 — Zero-Downtime Netlify `301` & Build Lock (Off-Peak Cutover):**
-   - [ ] Update `netlify.toml` keeping `/api/* -> Cloud Run 200` above `/* -> https://<project>.pages.dev/:splat 301` (preserving in-flight `POST` bodies from cached Chrome PWA tabs) and lock Netlify auto-builds (`0` credits).
-   - [ ] Complete 1-time Email+OTP login on `*.pages.dev` for active PWA shops (cloud Firestore state untouched).
-3. **Phase 3 — Cloudflare R2 (`*.r2.dev`, `\$0.00` Egress) Media & APK Offload + Low-RAM Fixes:**
+   - [ ] Update `netlify.toml` keeping `/api/* -> Cloud Run 200` above `/* -> https://<project>.pages.dev/:splat 301` (preserving in-flight `POST` bodies from cached Chrome PWA tabs) and lock Netlify auto-builds (`0` credits); active PWA shops complete 1-time Email+OTP login on `*.pages.dev` (cloud Firestore state untouched).
+2. **Priority 4 — Cloudflare R2 (`*.r2.dev`, `\$0.00` Egress) Media/APK Offload, Low-RAM Lazy Loading & Root Dual-Write Retirement:**
    - [ ] Provision `billnaw-public-media` R2 bucket with CORS (`GET`/`HEAD`) and authenticated server S3 upload (`/api/food-images/upload`, `/save`, store logo) using non-guessable UUID WebP keys—eliminating inline `data:image/` bloat.
-   - [ ] Allow `networkResponse.type === 'cors'` in `service-worker.js` for R2 images, lazy-load Admin JS (`culinary_inventory.js`, `dashboard.js`, `marketing_inventory.js`) on Waiter phones, and retire root `tables`/`history` dual writes after `v4.5.2+`. *(Chart.js `?v=3014` mismatch resolved in P1.)*
-4. **Phase 4 — Capacitor Android (`webDir: "dist"`) Release APK:**
+   - [ ] Allow `networkResponse.type === 'cors'` in `service-worker.js` for R2 images, lazy-load Admin JS (`culinary_inventory.js`, `dashboard.js`, `marketing_inventory.js`) on Waiter phones, add real-time KDS listener / modal cancel (replacing `prompt()`), and retire root `tables`/`history` dual writes after `v4.5.2+`. *(Chart.js `?v=3014` mismatch resolved in P1.)*
+3. **Priority 5 — Capacitor Android (`webDir: "dist"`) Release APK & Multi-App Hub:**
    - [ ] Patch `isSameOriginApiUrl()` in `js/core.js` + `BILLNAW_API_ORIGIN` resolver so `https://localhost` bundled APKs send auth/staff/tenant headers cleanly.
    - [ ] Install `@capacitor/*`, run `npx cap add android`, update `capacitor.config.json` (`webDir: "dist"`, `*.pages.dev` in `allowNavigation`), build signed release `.apk`, and host APK + `latest.json` (SHA-256) on R2.
-5. **Phase 5 — Multi-App Hub Under One Firebase Project (`abhi-pro-cafe-pos`):**
-   - [ ] Isolate every PWA on its own Cloudflare Pages project (`*.pages.dev` origin prevents `CafePOS_DB`/`localStorage`/`sw.js` collisions).
-   - [ ] Isolate each new app in its own Named Firestore Database + enforce `appId` JWT claim checks in `server/auth-service.js` and `firestore.rules`.
+   - [ ] Launch Multi-App Hub: isolate each PWA on its own Cloudflare Pages project (`*.pages.dev`) + its own Named Firestore Database + `appId` JWT claim checks in `server/auth-service.js` and `firestore.rules`.

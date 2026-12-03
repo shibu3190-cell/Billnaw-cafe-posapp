@@ -153,9 +153,9 @@ Because the frontend uses a static script architecture (zero bundler overhead fo
 | Edit / Void Settled Invoices | Yes | Yes | **No (403 / Override PIN)** | No | No |
 | Share Bill on WhatsApp & Backfill Missing Phone | Yes | Yes | Yes | No | No |
 | Manage Menu & Categories | Yes | Yes | Yes | Admin-PIN Scoped | No |
-| View Reports, Analytics & Expenses | Yes | Override / Limited | Override PIN | No | No |
-| Manage Staff, Devices & Store Settings | Yes | No | No | BLE KOT Printer Only | No |
-| Kitchen Display System (KDS) Prep Updates | Yes | No | No | No | Yes |
+| View Reports, Analytics & Expenses | Yes | Yes (Full Reports) | Today Shift Summary (Full via Override PIN) | No | No |
+| Manage Staff, Devices & Store Settings | Yes | Printer / Updates / Logout | Printer / Updates / Logout | BLE KOT Printer / Updates / Logout | Printer / Updates / Logout |
+| Kitchen Display System (KDS) Prep Updates | Yes | Yes (KDS Station) | No | No | Yes |
 | Receive Cashier Alerts (`BILL READY` bell / `ITEM ADDED` toast) | Yes | Yes | Yes | **No (Even w/ BLE)** | No |
 
 ### 5.2 Hardened Boundaries
