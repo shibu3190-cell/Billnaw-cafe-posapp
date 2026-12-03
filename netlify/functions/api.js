@@ -75,7 +75,11 @@ import {
   updateAlertThreshold,
   recordRestockExpense,
   getRestockExpenses,
-  deductOrderInventory
+  deductOrderInventory,
+  ensureTenantInventoryHydrated,
+  persistTenantInventoryOrThrow,
+  executeTenantInventoryRead,
+  executeTenantInventoryMutation
 } from '../../server/inventory-service.js';
 import {
   createSignedAuthToken,
@@ -1427,7 +1431,8 @@ export async function handler(event, context) {
     const email = normalizeEmail(q.email || q.shopEmail || headers['x-shop-email'] || headers['X-Shop-Email'] || '');
     const rawShopId = String(q.shopId || q.storeCode || '').trim();
     const isAdminPosPlaceholder = rawShopId.toLowerCase() === 'admin_pos';
-    const shopId = (!rawShopId || isAdminPosPlaceholder) ? gate.auth.storeCode : rawShopId;
+    const rawHeaderStore = sanitizeTenantStoreCode(event, body) || gate.auth.storeCode;
+    const shopId = (!rawShopId || isAdminPosPlaceholder) ? rawHeaderStore : rawShopId;
 
     if (email && !isValidEmail(email)) {
       return jsonResponse(400, { success: false, error: 'Invalid email address provided.' }, gate.extraHeaders);
@@ -1449,7 +1454,8 @@ export async function handler(event, context) {
       }
       return jsonResponse(200, { success: true, subscription }, gate.extraHeaders);
     } catch (err) {
-      return jsonResponse(500, { success: false, error: err.message || 'Failed to retrieve subscription status' }, gate.extraHeaders);
+      const status = (err && (err.status === 429 || err.status === 503)) ? err.status : 500;
+      return jsonResponse(status, { success: false, temporaryUnavailable: Boolean(err && err.temporaryUnavailable), error: err.message || 'Failed to retrieve subscription status' }, gate.extraHeaders);
     }
   }
 
@@ -1484,7 +1490,7 @@ export async function handler(event, context) {
 
     try {
       const isSuper = Boolean(gate.auth.isAdminSecret || gate.auth.isSuperAdmin);
-      const lookupStoreId = isSuper ? shopId : gate.auth.storeCode;
+      const lookupStoreId = isSuper ? shopId : (shopId || gate.auth.storeCode);
       const lookupEmail = (!lookupStoreId || isSuper) ? email : '';
       const currentSub = await getShopSubscription(lookupStoreId, lookupEmail);
       if (!currentSub) {
@@ -1546,7 +1552,8 @@ export async function handler(event, context) {
         propagated
       }, gate.extraHeaders);
     } catch (err) {
-      return jsonResponse(500, { success: false, error: err.message || 'Failed to manage subscription' });
+      const status = (err && (err.status === 429 || err.status === 503)) ? err.status : 500;
+      return jsonResponse(status, { success: false, temporaryUnavailable: Boolean(err && err.temporaryUnavailable), error: err.message || 'Failed to manage subscription' }, gate.extraHeaders);
     }
   }
 
@@ -1835,26 +1842,37 @@ export async function handler(event, context) {
     }, gate.extraHeaders);
   }
 
+  // Fail-closed cloud boundary for all stateful /inventory/* routes (propagates 503 on Firestore outage/conflict)
+  let _invExtraHeaders = {};
+  const guardNetlifyInventoryRoute = (rbacOptions = {}) => {
+    const targetStore = sanitizeTenantStoreCode(event, body) || undefined;
+    const gate = guardNetlifyRoute(event, body, { targetStoreCode: targetStore, ...rbacOptions });
+    if (!gate.ok) return gate;
+    _invExtraHeaders = gate.extraHeaders || {};
+    return { ...gate, storeCode: targetStore || gate.auth.storeCode };
+  };
+  try {
   // -----------------------------------------------------------
   // Route: /inventory/transfers & /inventory/transfers/:id/receive
   // -----------------------------------------------------------
   if (cleanPath === '/inventory/transfers') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
     if (event.httpMethod === 'GET') {
-      return jsonResponse(200, { success: true, transfers: getTransfers(gate.auth.storeCode) }, gate.extraHeaders);
+      const transfers = await executeTenantInventoryRead(gate.storeCode, (sc) => getTransfers(sc));
+      return jsonResponse(200, { success: true, transfers }, gate.extraHeaders);
     }
     if (event.httpMethod === 'POST') {
-      const res = createTransfer(body || {}, gate.auth.storeCode);
+      const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => createTransfer(body || {}, sc));
       return jsonResponse(res.status, res.data, gate.extraHeaders);
     }
   }
 
   const transferReceiveMatch = cleanPath.match(/^\/inventory\/transfers\/([^/]+)\/receive$/);
   if (event.httpMethod === 'POST' && transferReceiveMatch) {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
-    const res = receiveTransfer(transferReceiveMatch[1], gate.auth.storeCode);
+    const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => receiveTransfer(transferReceiveMatch[1], sc));
     return jsonResponse(res.status, res.data, gate.extraHeaders);
   }
 
@@ -1862,22 +1880,23 @@ export async function handler(event, context) {
   // Route: /inventory/purchase-orders & status update
   // -----------------------------------------------------------
   if (cleanPath === '/inventory/purchase-orders') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
     if (event.httpMethod === 'GET') {
-      return jsonResponse(200, { success: true, purchase_orders: getPurchaseOrders(gate.auth.storeCode) }, gate.extraHeaders);
+      const purchase_orders = await executeTenantInventoryRead(gate.storeCode, (sc) => getPurchaseOrders(sc));
+      return jsonResponse(200, { success: true, purchase_orders }, gate.extraHeaders);
     }
     if (event.httpMethod === 'POST') {
-      const res = createPurchaseOrder(body || {}, gate.auth.storeCode);
+      const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => createPurchaseOrder(body || {}, sc));
       return jsonResponse(res.status, res.data, gate.extraHeaders);
     }
   }
 
   const poStatusMatch = cleanPath.match(/^\/inventory\/purchase-orders\/([^/]+)(?:\/status)?$/);
   if (event.httpMethod === 'POST' && poStatusMatch) {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
-    const res = updatePurchaseOrderStatus(poStatusMatch[1], body?.status, gate.auth.storeCode);
+    const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => updatePurchaseOrderStatus(poStatusMatch[1], body?.status, sc));
     return jsonResponse(res.status, res.data, gate.extraHeaders);
   }
 
@@ -1885,28 +1904,31 @@ export async function handler(event, context) {
   // Route: /inventory/costing & /inventory/forecast
   // -----------------------------------------------------------
   if (event.httpMethod === 'GET' && cleanPath === '/inventory/costing') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
-    return jsonResponse(200, { success: true, costing: calculateDishCosting(gate.auth.storeCode) }, gate.extraHeaders);
+    const costing = await executeTenantInventoryRead(gate.storeCode, (sc) => calculateDishCosting(sc));
+    return jsonResponse(200, { success: true, costing }, gate.extraHeaders);
   }
 
   if (event.httpMethod === 'GET' && cleanPath === '/inventory/forecast') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
-    return jsonResponse(200, { success: true, forecast: getPredictiveForecast(gate.auth.storeCode) }, gate.extraHeaders);
+    const forecast = await executeTenantInventoryRead(gate.storeCode, (sc) => getPredictiveForecast(sc));
+    return jsonResponse(200, { success: true, forecast }, gate.extraHeaders);
   }
 
   // -----------------------------------------------------------
   // Route: /inventory/wastage
   // -----------------------------------------------------------
   if (cleanPath === '/inventory/wastage') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
     if (event.httpMethod === 'GET') {
-      return jsonResponse(200, { success: true, ...getWastageHistory(gate.auth.storeCode) }, gate.extraHeaders);
+      const wasteData = await executeTenantInventoryRead(gate.storeCode, (sc) => getWastageHistory(sc));
+      return jsonResponse(200, { success: true, ...wasteData }, gate.extraHeaders);
     }
     if (event.httpMethod === 'POST') {
-      const res = logWastage(body || {}, gate.auth.storeCode);
+      const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => logWastage(body || {}, sc));
       return jsonResponse(res.status, res.data, gate.extraHeaders);
     }
   }
@@ -1915,15 +1937,16 @@ export async function handler(event, context) {
   // Route: /inventory/restock-history & /inventory/restock
   // -----------------------------------------------------------
   if (event.httpMethod === 'GET' && cleanPath === '/inventory/restock-history') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
-    return jsonResponse(200, { success: true, expenses: getRestockExpenses(gate.auth.storeCode) }, gate.extraHeaders);
+    const expenses = await executeTenantInventoryRead(gate.storeCode, (sc) => getRestockExpenses(sc));
+    return jsonResponse(200, { success: true, expenses }, gate.extraHeaders);
   }
 
   if (event.httpMethod === 'POST' && cleanPath === '/inventory/restock') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
-    const res = recordRestockExpense(body || {}, gate.auth.storeCode);
+    const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => recordRestockExpense(body || {}, sc));
     return jsonResponse(res.status, res.data, gate.extraHeaders);
   }
 
@@ -1931,28 +1954,29 @@ export async function handler(event, context) {
   // Route: /inventory/raw-materials
   // -----------------------------------------------------------
   if (cleanPath === '/inventory/raw-materials') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
     if (event.httpMethod === 'GET') {
-      return jsonResponse(200, { success: true, materials: getRawMaterials(gate.auth.storeCode) }, gate.extraHeaders);
+      const materials = await executeTenantInventoryRead(gate.storeCode, (sc) => getRawMaterials(sc));
+      return jsonResponse(200, { success: true, materials }, gate.extraHeaders);
     }
     if (event.httpMethod === 'POST') {
-      const res = addRawMaterial(body || {}, gate.auth.storeCode);
+      const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => addRawMaterial(body || {}, sc));
       return jsonResponse(res.status, res.data, gate.extraHeaders);
     }
   }
 
   if (event.httpMethod === 'POST' && cleanPath === '/inventory/raw-materials/stock') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
-    const res = updateRawMaterialStock(body.materialId || body.id, body.adjustment ?? body.stock, body.isAbsolute, gate.auth.storeCode);
+    const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => updateRawMaterialStock(body.materialId || body.id, body.adjustment ?? body.stock, body.isAbsolute, sc));
     return jsonResponse(res.status, res.data, gate.extraHeaders);
   }
 
   if (event.httpMethod === 'POST' && cleanPath === '/inventory/raw-materials/price') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
-    const res = updateRawMaterialPrice(body.materialId || body.id, body.newPrice ?? body.price, gate.auth.storeCode);
+    const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => updateRawMaterialPrice(body.materialId || body.id, body.newPrice ?? body.price, sc));
     return jsonResponse(res.status, res.data, gate.extraHeaders);
   }
 
@@ -1960,15 +1984,16 @@ export async function handler(event, context) {
   // Route: /inventory/sub-recipes & /inventory/batch-produce
   // -----------------------------------------------------------
   if (event.httpMethod === 'GET' && cleanPath === '/inventory/sub-recipes') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
-    return jsonResponse(200, { success: true, sub_recipes: getSubRecipes(gate.auth.storeCode) }, gate.extraHeaders);
+    const sub_recipes = await executeTenantInventoryRead(gate.storeCode, (sc) => getSubRecipes(sc));
+    return jsonResponse(200, { success: true, sub_recipes }, gate.extraHeaders);
   }
 
   if (event.httpMethod === 'POST' && cleanPath === '/inventory/batch-produce') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
-    const res = produceMorningBatch(body.subRecipeId || body.id, body.produceQuantity ?? body.quantity, gate.auth.storeCode);
+    const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => produceMorningBatch(body.subRecipeId || body.id, body.produceQuantity ?? body.quantity, sc));
     return jsonResponse(res.status, res.data, gate.extraHeaders);
   }
 
@@ -1976,21 +2001,22 @@ export async function handler(event, context) {
   // Route: /inventory/recipes & /inventory/save-recipe (manage_inventory or manage_menu)
   // -----------------------------------------------------------
   if (cleanPath === '/inventory/recipes') {
-    const gate = guardNetlifyRoute(event, body, { allowedPermissions: ['manage_inventory', 'manage_menu'] });
+    const gate = guardNetlifyInventoryRoute({ allowedPermissions: ['manage_inventory', 'manage_menu'] });
     if (!gate.ok) return gate.response;
     if (event.httpMethod === 'GET') {
-      return jsonResponse(200, { success: true, recipes: getDishRecipes(gate.auth.storeCode) }, gate.extraHeaders);
+      const recipes = await executeTenantInventoryRead(gate.storeCode, (sc) => getDishRecipes(sc));
+      return jsonResponse(200, { success: true, recipes }, gate.extraHeaders);
     }
     if (event.httpMethod === 'POST') {
-      const res = saveDishRecipe(body || {}, gate.auth.storeCode);
+      const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => saveDishRecipe(body || {}, sc));
       return jsonResponse(res.status, res.data, gate.extraHeaders);
     }
   }
 
   if (event.httpMethod === 'POST' && cleanPath === '/inventory/save-recipe') {
-    const gate = guardNetlifyRoute(event, body, { allowedPermissions: ['manage_inventory', 'manage_menu'] });
+    const gate = guardNetlifyInventoryRoute({ allowedPermissions: ['manage_inventory', 'manage_menu'] });
     if (!gate.ok) return gate.response;
-    const res = saveDishRecipe(body || {}, gate.auth.storeCode);
+    const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => saveDishRecipe(body || {}, sc));
     return jsonResponse(res.status, res.data, gate.extraHeaders);
   }
 
@@ -1998,25 +2024,33 @@ export async function handler(event, context) {
   // Route: /inventory/pos-deduct, /inventory/alert-threshold, /inventory/audit
   // -----------------------------------------------------------
   if (event.httpMethod === 'POST' && cleanPath === '/inventory/pos-deduct') {
-    const gate = guardNetlifyRoute(event, body, { allowedPermissions: ['settle_bills', 'manage_inventory'] });
+    const gate = guardNetlifyInventoryRoute({ allowedPermissions: ['settle_bills', 'manage_inventory'] });
     if (!gate.ok) return gate.response;
-    const res = deductOrderInventory(body?.order || body, gate.auth.storeCode);
+    const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => deductOrderInventory(body?.order || body, sc));
     return jsonResponse(res.status, res.data, gate.extraHeaders);
   }
 
   if (event.httpMethod === 'POST' && cleanPath === '/inventory/alert-threshold') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
-    const res = updateAlertThreshold(body.materialId || body.id || body.material_id, body.minThreshold ?? body.threshold ?? body.min_threshold, gate.auth.storeCode);
+    const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => updateAlertThreshold(body.materialId || body.id || body.material_id, body.minThreshold ?? body.threshold ?? body.min_threshold, sc));
     return jsonResponse(res.status, res.data, gate.extraHeaders);
   }
 
   if (event.httpMethod === 'POST' && cleanPath === '/inventory/audit') {
-    const gate = guardNetlifyRoute(event, body, { requiredPermission: 'manage_inventory' });
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
     const entries = Array.isArray(body?.entries) ? body.entries : (Array.isArray(body) ? body : []);
-    const res = performStockAudit(entries, gate.auth.storeCode);
+    const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => performStockAudit(entries, sc));
     return jsonResponse(res.status, res.data, gate.extraHeaders);
+  }
+  } catch (invErr) {
+    const errStatus = (invErr && (invErr.status === 503 || invErr.inventoryUnavailable)) ? 503 : 500;
+    return jsonResponse(errStatus, {
+      success: false,
+      error: invErr?.message || 'Inventory error',
+      ...(errStatus === 503 ? { temporaryUnavailable: true } : {})
+    }, _invExtraHeaders);
   }
 
   // ===========================================================

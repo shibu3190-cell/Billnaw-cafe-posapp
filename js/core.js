@@ -51,10 +51,29 @@ window.openModal = openModal;
 window.closeModal = closeModal;
 
 // Global Backdrop Dismissal for Bottom Sheets & Modals (Tap outside to close non-locked modals)
+const NON_DISMISSIBLE_MODAL_IDS = [
+    'loginOverlay',
+    'terminalLockOverlay',
+    'firstLoginPinModal',
+    'deviceRevokedOverlay',
+    'deviceLockedOverlay',
+    'subscriptionRevokedOverlay',
+    'activationOverlay',
+    'shopAuthModal',
+    'cloudSyncOverlay',
+    'devicePairingOverlay',
+    'spotManagerOverrideModal',
+    'staffProfileSelector',
+    'adminForgotPinModal',
+    'appUpdateInstallOverlay'
+];
+if (typeof window !== 'undefined') {
+    window.NON_DISMISSIBLE_MODAL_IDS = NON_DISMISSIBLE_MODAL_IDS;
+    window._unifiedModalBackdropGuardActive = true;
+}
 document.addEventListener('click', function(e) {
     if (e.target && e.target.classList && e.target.classList.contains('modal-overlay')) {
-        const lockedModals = ['loginOverlay', 'terminalLockOverlay', 'firstLoginPinModal', 'deviceRevokedOverlay', 'deviceLockedOverlay', 'subscriptionRevokedOverlay', 'activationOverlay'];
-        if (!lockedModals.includes(e.target.id)) {
+        if (!NON_DISMISSIBLE_MODAL_IDS.includes(e.target.id)) {
             closeModal(e.target.id);
         }
     }
@@ -202,6 +221,32 @@ document.addEventListener('click', function(e) {
                     const baseStaffToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
                         || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
                         || '';
+                    const reqBodyStr = (init && typeof init.body === 'string') ? init.body : '';
+                    let reqPathname = '';
+                    try {
+                        reqPathname = new URL(String(url || ''), 'http://localhost').pathname.toLowerCase();
+                    } catch (_) {
+                        reqPathname = String(url || '').split('?')[0].split('#')[0].toLowerCase();
+                    }
+                    let isMenuSyncPayload = false;
+                    if (/^\/(?:api\/|\.netlify\/functions\/api\/)?sync\/store-data\/?$/.test(reqPathname) && reqBodyStr && reqBodyStr.trim()[0] === '{') {
+                        try {
+                            const parsedBody = JSON.parse(reqBodyStr);
+                            if (parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)) {
+                                isMenuSyncPayload = Object.keys(parsedBody).some(k => (
+                                    k === 'menu' || k === 'categories' || k === 'menuVersion' ||
+                                    k === 'deletedMenu' || k === 'deletedMenuIds' || k === 'deletedMenuNames' ||
+                                    k === 'replaceMenu'
+                                ));
+                            }
+                        } catch (_) {}
+                    }
+                    const isMenuElevationEndpoint = Boolean(
+                        /^\/(?:api\/|\.netlify\/functions\/api\/)?(?:menu|food-images|ai|generate-image|extract-menu)(?:\/|$)/.test(reqPathname) ||
+                        /^\/(?:api\/|\.netlify\/functions\/api\/)?inventory\/(?:recipes|save-recipe|auto-fill)(?:\/|$)/.test(reqPathname) ||
+                        isMenuSyncPayload
+                    );
+                    const applyMenuElevation = isPinElevated && isMenuElevationEndpoint && Boolean(elevatedStaffToken);
                     const activeStaffRaw = localStorage.getItem('billnaw_active_staff') || sessionStorage.getItem('billnaw_active_staff');
                     if (activeStaffRaw) {
                         const activeStaff = JSON.parse(activeStaffRaw);
@@ -213,25 +258,23 @@ document.addEventListener('click', function(e) {
                             lowerRole === 'kitchen chef' || lowerRole === 'chef' || lowerRole === 'kitchen'
                         );
                         if (rawRole && !headers.has('x-staff-role')) {
-                            const effectiveRole = (isPinElevated && isMenuRestrictedRole) ? 'Cashier' : rawRole;
+                            const effectiveRole = (applyMenuElevation && isMenuRestrictedRole) ? 'Cashier' : rawRole;
                             headers.set('x-staff-role', effectiveRole);
                         }
                         if (activeStaff && activeStaff.id && !headers.has('x-staff-id')) {
                             headers.set('x-staff-id', String(activeStaff.id));
                         }
                         if (!headers.has('x-staff-token')) {
-                            if (isPinElevated && isMenuRestrictedRole) {
-                                if (elevatedStaffToken) {
-                                    headers.set('x-staff-token', elevatedStaffToken);
-                                    usedElevatedStaffLane = true;
-                                }
+                            if (applyMenuElevation && isMenuRestrictedRole && elevatedStaffToken) {
+                                headers.set('x-staff-token', elevatedStaffToken);
+                                usedElevatedStaffLane = true;
                             } else if (baseStaffToken) {
                                 headers.set('x-staff-token', baseStaffToken);
                             }
                         }
-                    } else if (isPinElevated) {
+                    } else if (applyMenuElevation && elevatedStaffToken) {
                         if (!headers.has('x-staff-role')) headers.set('x-staff-role', 'Cashier');
-                        if (elevatedStaffToken && !headers.has('x-staff-token')) {
+                        if (!headers.has('x-staff-token')) {
                             headers.set('x-staff-token', elevatedStaffToken);
                             usedElevatedStaffLane = true;
                         }
@@ -373,6 +416,7 @@ const AUTH_OVERLAY_IDS = [
     'devicePairingOverlay',
     'deviceRevokedOverlay',
     'deviceLockedOverlay',
+    'subscriptionRevokedOverlay',
     'appUpdateInstallOverlay'
 ];
 
@@ -381,13 +425,14 @@ const AUTH_OVERLAY_ZINDEX = {
     loginOverlay: '1000005',
     staffSwitchModal: '1000015',
     firstLoginPinModal: '1000018',
-    spotManagerOverrideModal: '1000020',
     adminForgotPinModal: '1000022',
     devicePairingOverlay: '1000025',
-    deviceRevokedOverlay: '1000028',
-    deviceLockedOverlay: '1000029',
     shopAuthModal: '1000030',
+    spotManagerOverrideModal: '1000035',
+    deviceRevokedOverlay: '1000038',
     cloudSyncOverlay: '1000040',
+    deviceLockedOverlay: '1000042',
+    subscriptionRevokedOverlay: '1000043',
     appUpdateInstallOverlay: '1000050'
 };
 
@@ -2482,13 +2527,14 @@ if (posMeshChannel) {
                 });
             }
 
+            const localMenuMap = _buildLocalMenuItemMap(menuItems);
             menuItems = data.menu.filter(m => {
                 if (!m) return false;
                 if (m.id && deletedIdSet.has(String(m.id))) return false;
                 if (m.name && deletedNameSet.has(String(m.name).trim().toLowerCase())) return false;
                 if (m.isDeleted === true || (m.isAvailable === false && m.is_active === false && m.deletedAt)) return false;
                 return true;
-            });
+            }).map(m => _preserveLocalCustomDishImages(m, localMenuMap));
             window.menuItems = menuItems;
             if (typeof idb !== 'undefined' && idb.set) idb.set('cafe_menu', menuItems);
             if (Array.isArray(data.categories) && data.categories.length > 0) {
@@ -2528,6 +2574,10 @@ if (posMeshChannel) {
             if (typeof renderCategoryListUI === 'function') renderCategoryListUI();
             if (typeof renderMenuUI === 'function') renderMenuUI();
         } else if (data.type === 'STAFF_UPDATED' && Array.isArray(data.staff)) {
+            const activeSc = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+            if (data.storeCode && activeSc && String(data.storeCode).trim().toUpperCase() !== String(activeSc).trim().toUpperCase()) {
+                return;
+            }
             if (Array.isArray(data.deletedStaffIds) && typeof recordDeletedStaffId === 'function') {
                 data.deletedStaffIds.forEach(id => recordDeletedStaffId(id));
             }
@@ -2550,6 +2600,10 @@ if (posMeshChannel) {
             if (typeof renderLoginStaffPicker === 'function') renderLoginStaffPicker();
             if (typeof renderStaffManagementUI === 'function') renderStaffManagementUI();
         } else if (data.type === 'KOT_DISPATCHED' && data.kot) {
+            const activeSc = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+            if (data.storeCode && activeSc && String(data.storeCode).trim().toUpperCase() !== String(activeSc).trim().toUpperCase()) {
+                return;
+            }
             try {
                 if (data.kotNo) {
                     const currentLast = parseInt(localStorage.getItem('billnaw_last_kot_no') || '0', 10);
@@ -3073,7 +3127,23 @@ function handleRemoteFirestoreUpdate(data) {
     if (data.subscription && typeof data.subscription === 'object') {
         applySubscriptionStatus(data.subscription);
     } else if (!currentSubscriptionState) {
-        applySubscriptionStatus({ status: 'ACTIVE', plan: 'billnaw Pro', isFree: true });
+        let storedSubStatus = '';
+        let storedSubRecord = null;
+        try {
+            if (typeof localStorage !== 'undefined') {
+                storedSubStatus = String(localStorage.getItem('billnaw_subscription_status') || '').trim().toUpperCase();
+                const rawRec = localStorage.getItem('billnaw_subscription_record');
+                if (rawRec) storedSubRecord = JSON.parse(rawRec);
+            }
+        } catch (_) {}
+        if (storedSubStatus === 'REVOKED' || storedSubStatus === 'PAUSED') {
+            const preserved = (storedSubRecord && typeof storedSubRecord === 'object')
+                ? { ...storedSubRecord, status: storedSubStatus }
+                : { status: storedSubStatus, plan: 'billnaw Pro' };
+            applySubscriptionStatus(preserved);
+        } else {
+            applySubscriptionStatus({ status: 'ACTIVE', plan: 'billnaw Pro', isFree: true });
+        }
     }
 
     const incomingProfile = (data.profile && typeof data.profile === 'object') ? data.profile : {};
@@ -3328,15 +3398,7 @@ function handleRemoteFirestoreUpdate(data) {
                 }
                 return 0;
             };
-            const localItemMap = new Map();
-            if (Array.isArray(menuItems)) {
-                menuItems.forEach(lm => {
-                    if (lm && !lm.isDeleted && lm.isAvailable !== false) {
-                        if (lm.id !== undefined) localItemMap.set('id:' + String(lm.id), lm);
-                        if (lm.name) localItemMap.set('name:' + String(lm.name).trim().toLowerCase(), lm);
-                    }
-                });
-            }
+            const localItemMap = _buildLocalMenuItemMap(menuItems);
             menuItems = cleanRemoteMenu.map(rm => {
                 if (!rm) return rm;
                 const lm = (rm.id !== undefined && localItemMap.get('id:' + String(rm.id))) ||
@@ -3344,9 +3406,9 @@ function handleRemoteFirestoreUpdate(data) {
                 const lTs = _parseMenuTs(lm?.updatedAt);
                 const rTs = _parseMenuTs(rm?.updatedAt);
                 if (lm && lTs > 0 && lTs > rTs) {
-                    return { ...rm, ...lm };
+                    return _preserveLocalCustomDishImages({ ...rm, ...lm }, localItemMap);
                 }
-                return rm;
+                return _preserveLocalCustomDishImages(rm, localItemMap);
             });
             window.menuItems = menuItems;
             _changed.menu = true;
@@ -5424,6 +5486,39 @@ function resetOfflineQueueMemoryCaches() {
 }
 window.resetOfflineQueueMemoryCaches = resetOfflineQueueMemoryCaches;
 
+function _buildLocalMenuItemMap(items) {
+    const map = new Map();
+    if (!Array.isArray(items)) return map;
+    items.forEach(lm => {
+        if (lm && !lm.isDeleted && lm.isAvailable !== false) {
+            if (lm.id !== undefined) map.set('id:' + String(lm.id), lm);
+            if (lm.name) map.set('name:' + String(lm.name).trim().toLowerCase(), lm);
+        }
+    });
+    return map;
+}
+
+function _preserveLocalCustomDishImages(remoteItem, localMap) {
+    if (!remoteItem || !localMap) return remoteItem;
+    const lm = (remoteItem.id !== undefined && localMap.get('id:' + String(remoteItem.id))) ||
+               (remoteItem.name && localMap.get('name:' + String(remoteItem.name).trim().toLowerCase()));
+    if (!lm) return remoteItem;
+    const isLargeDataImg = (v) => typeof v === 'string' && v.startsWith('data:image/') && v.length > 2048;
+    const localImg = isLargeDataImg(lm.image) ? lm.image : '';
+    const remoteHasImg = isLargeDataImg(remoteItem.image);
+    const localMetaUrl = (lm.imageMetadata && isLargeDataImg(lm.imageMetadata.url)) ? lm.imageMetadata.url : '';
+    const remoteHasMetaUrl = Boolean(remoteItem.imageMetadata && isLargeDataImg(remoteItem.imageMetadata.url));
+    if ((localImg && !remoteHasImg) || (localMetaUrl && !remoteHasMetaUrl)) {
+        const next = { ...remoteItem };
+        if (localImg && !remoteHasImg) next.image = localImg;
+        if (localMetaUrl && !remoteHasMetaUrl) {
+            next.imageMetadata = { ...(next.imageMetadata || {}), url: localMetaUrl };
+        }
+        return next;
+    }
+    return remoteItem;
+}
+
 function readOfflineSyncQueueMap() {
     if (_inMemoryOfflineQueueMap !== null) {
         return { ..._inMemoryOfflineQueueMap };
@@ -6476,7 +6571,10 @@ async function reconcileExistingShopCloudSync() {
         ? isStoreAuthenticated() 
         : Boolean(localStorage.getItem('billnaw_auth_token') || localStorage.getItem('billnaw_shop_session') || localStorage.getItem('billnaw_auth_mode') === 'authenticated');
     const isTemplateMenu = typeof isDefaultTemplateMenu === 'function' ? isDefaultTemplateMenu(menuItems) : false;
-    const safeMenuToSend = (Array.isArray(menuItems) && menuItems.length > 0 && (!isAuth || !isTemplateMenu)) ? menuItems : undefined;
+    const rawReconcileMenu = (Array.isArray(menuItems) && menuItems.length > 0 && (!isAuth || !isTemplateMenu)) ? menuItems : undefined;
+    const safeMenuToSend = Array.isArray(rawReconcileMenu)
+        ? rawReconcileMenu.map(item => (typeof sanitizeMenuItemForStorage === 'function' ? sanitizeMenuItemForStorage(item) : item))
+        : rawReconcileMenu;
 
     const activeStaffForReconcile = (typeof window !== 'undefined' && 'currentStaff' in window)
         ? window.currentStaff
@@ -6597,6 +6695,7 @@ function _shouldDirectWriteFirestoreSdk() {
         (typeof dispatchBackendStoreSync !== 'function' || window.BILLNAW_ALLOW_DUAL_SDK_WRITE === true)
     );
 }
+if (typeof window !== 'undefined') window._shouldDirectWriteFirestoreSdk = _shouldDirectWriteFirestoreSdk;
 
 function persistKots() {
     let activeKots = [];
@@ -6751,7 +6850,7 @@ function broadcastTableDelta(tableId, tableData) {
     // 2. Direct Firestore Delta (subcollection doc + root merge with self-echo writerId)
     const deltaIso = new Date().toISOString();
     _lastSelfWriteUpdatedAt = deltaIso;
-    if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
+    if (_shouldDirectWriteFirestoreSdk()) {
         _syncTablesSubcollectionDocs({ [tId]: tablesInfo[tId] });
         const storeDocRef = getStoreDocRef();
         if (storeDocRef) {
@@ -6841,7 +6940,8 @@ function persistMenu(options = {}) {
     const sanitizedMenu = Array.isArray(menuItems)
         ? menuItems.map(item => sanitizeMenuItemForStorage(item))
         : menuItems;
-    idb.set('cafe_menu', sanitizedMenu); 
+    // Preserve custom local/offline dish images in local IndexedDB; push sanitizedMenu to cloud to protect Firestore 1MB limit
+    idb.set('cafe_menu', menuItems); 
     const deletedIds = (typeof getDeletedMenuItemIds === 'function') ? getDeletedMenuItemIds() : [];
     const deletedNames = (typeof getDeletedMenuItemNames === 'function') ? getDeletedMenuItemNames() : [];
 
@@ -6931,7 +7031,7 @@ function persistCategories() {
     if (shopProfile) shopProfile.menuVersion = newVersion;
     window.currentMenuVersion = newVersion;
 
-    if(window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
+    if (_shouldDirectWriteFirestoreSdk()) {
         const storeDocRef = getStoreDocRef();
         if (storeDocRef) {
             window.firestoreSetDoc(storeDocRef, { categories: menuCategories, menuVersion: newVersion, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
@@ -7173,7 +7273,7 @@ function persistProfile() {
     } catch(e) {}
 
     // Cloud Master Persistence (Sanitized to strip any undefined values so Firestore never rejects)
-    if(window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
+    if (_shouldDirectWriteFirestoreSdk()) {
         const storeDocRef = getStoreDocRef();
         if (storeDocRef) {
             Object.keys(shopProfile).forEach(k => {
@@ -7453,7 +7553,7 @@ window.persistHistoryFirebase = persistHistoryFirebase;
 
 function persistExpensesFirebase(newExp = null) { 
     idb.set('cafe_expenses', dailyExpenses); 
-    if(window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
+    if (_shouldDirectWriteFirestoreSdk()) {
         const storeDocRef = getStoreDocRef();
         if (storeDocRef) {
             window.firestoreSetDoc(storeDocRef, { expenses: dailyExpenses, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
@@ -7470,7 +7570,7 @@ function persistStaffToFirestore(newStaff = null) {
     try { localStorage.setItem('billnaw_store_staff', JSON.stringify(staffList)); } catch(e) {}
     const deletedStaffIds = (typeof getDeletedStaffIds === 'function') ? getDeletedStaffIds() : [];
     const sanitizedStaffList = Array.isArray(staffList) ? staffList.map(sanitizeStaffRecordForCloud) : staffList;
-    if(window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
+    if (_shouldDirectWriteFirestoreSdk()) {
         const storeDocRef = getStoreDocRef();
         if (storeDocRef) {
             window.firestoreSetDoc(storeDocRef, { staff: sanitizedStaffList, deletedStaffIds, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
@@ -8114,8 +8214,13 @@ function resetCloudSyncSinceCache(storeCode = null) {
 window.resetCloudSyncSinceCache = resetCloudSyncSinceCache;
 
 let _bgSyncStartedAt = 0;
+let _bgHealthCheckBackoffUntil = 0;
+let _bgHealthCheckBackoffCount = 0;
 
 async function runBackgroundHealthCheck(silent = true, options = {}) {
+    if ((!options || !options.forceFull) && _bgHealthCheckBackoffUntil && Date.now() < _bgHealthCheckBackoffUntil) {
+        return;
+    }
     if (_isBgSyncRunning) {
         // Self-heal orphaned background sync lock on stalled mobile/WhatsApp sockets
         if (_bgSyncStartedAt && (Date.now() - _bgSyncStartedAt) > 15000) {
@@ -8192,7 +8297,19 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
                 const fetchOpts = { headers: reqHeaders };
                 if (controller) fetchOpts.signal = controller.signal;
                 const res = await fetch(syncUrl, fetchOpts);
+                if (res && res.status === 429) {
+                    _bgHealthCheckBackoffCount = Math.min(4, _bgHealthCheckBackoffCount + 1);
+                    const retryAfterHdr = res.headers ? Number(res.headers.get('retry-after') || 0) : 0;
+                    const backoffMs = retryAfterHdr > 0
+                        ? Math.min(180000, retryAfterHdr * 1000)
+                        : Math.min(120000, 15000 * Math.pow(2, _bgHealthCheckBackoffCount - 1));
+                    _bgHealthCheckBackoffUntil = Date.now() + backoffMs;
+                    console.warn(`[SYNC] Backoff applied after HTTP 429 (${backoffMs}ms)`);
+                    return;
+                }
                 if (res && res.ok) {
+                    _bgHealthCheckBackoffCount = 0;
+                    _bgHealthCheckBackoffUntil = 0;
                     data = await res.json();
                 }
             } catch (restErr) {
@@ -8237,14 +8354,60 @@ const SYNC_REALTIME_FALLBACK_INTERVAL = 60000; // 60s low-network heartbeat when
 
 function _hasPendingOfflineQueueForBgSync() {
     try {
+        const activeSc = String(
+            (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) ||
+            (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_store_code') : '') ||
+            ''
+        ).trim().toUpperCase();
         const q = (typeof readOfflineSyncQueueMap === 'function') ? readOfflineSyncQueueMap() : null;
-        if (q && Object.keys(q).length > 0) return true;
-        if (Array.isArray(_inMemoryUnsyncedOrders) && _inMemoryUnsyncedOrders.length > 0) return true;
+        if (q && typeof q === 'object') {
+            const activeStaffObj = (typeof window !== 'undefined' && window.currentStaff) || (typeof currentStaff !== 'undefined' ? currentStaff : null);
+            const rawRole = (activeStaffObj && activeStaffObj.role) ? String(activeStaffObj.role).trim().toLowerCase() : '';
+            const normRole = (typeof _resolveEffectiveSyncRole === 'function') ? _resolveEffectiveSyncRole(rawRole) : rawRole;
+            const isDefaultFallback = Boolean(typeof window !== 'undefined' && window._isDefaultBootStaffFallback === true);
+            const isAdmin = !isDefaultFallback && (normRole === 'admin' || normRole === 'owner' || normRole === 'superadmin');
+            const isMenuAllowed = !isDefaultFallback && (isAdmin || normRole === 'manager' || normRole === 'cashier' || (typeof window !== 'undefined' && Number(window._menuAdminPinAuthorizedUntil || 0) > Date.now()));
+            const isCashierOrAbove = !isDefaultFallback && (isAdmin || normRole === 'manager' || normRole === 'cashier');
+            const isManagerOrAbove = !isDefaultFallback && (isAdmin || normRole === 'manager');
+            const isFloorAllowed = !isDefaultFallback && (isCashierOrAbove || normRole === 'floor server' || normRole === 'server' || normRole === 'waiter');
+
+            for (const [bucketKey, bucket] of Object.entries(q)) {
+                if (!bucket || typeof bucket !== 'object') continue;
+                const bucketSc = String(bucket.storeCode || bucketKey || '').trim().toUpperCase();
+                if (activeSc && bucketSc && bucketSc !== 'DEFAULT' && bucketSc !== activeSc) continue;
+                const filtered = isAdmin ? { ...bucket } : stripRestrictedSyncPayloadKeys(bucket);
+                if (!isFloorAllowed) delete filtered.tables;
+                if (!isCashierOrAbove) {
+                    delete filtered.history;
+                    delete filtered.khata;
+                    delete filtered.stockUpdates;
+                    delete filtered.stockDeltas;
+                    delete filtered.customers;
+                }
+                if (!isManagerOrAbove) {
+                    delete filtered.expenses;
+                    delete filtered.dailyReport;
+                }
+                if (isMenuAllowed && !isAdmin) {
+                    ['menu', 'menuVersion', 'deletedMenuIds', 'deletedMenuNames', 'categories'].forEach(k => {
+                        if (bucket[k] !== undefined) filtered[k] = bucket[k];
+                    });
+                }
+                const hasFlushable = Object.keys(filtered).some(k => k !== 'storeCode' && k !== 'ownerEmail' && filtered[k] !== undefined);
+                if (hasFlushable) return true;
+            }
+        }
+        const _matchesActiveOrderStore = (o) => {
+            if (!o || typeof o !== 'object') return false;
+            const oSc = String(o._storeCode || o.storeCode || '').trim().toUpperCase();
+            return !activeSc || !oSc || oSc === 'DEFAULT' || oSc === activeSc;
+        };
+        if (Array.isArray(_inMemoryUnsyncedOrders) && _inMemoryUnsyncedOrders.some(_matchesActiveOrderStore)) return true;
         if (typeof localStorage !== 'undefined') {
             const rawUnsynced = localStorage.getItem('billnaw_unsynced_orders');
             if (rawUnsynced) {
                 const list = JSON.parse(rawUnsynced);
-                if (Array.isArray(list) && list.length > 0) return true;
+                if (Array.isArray(list) && list.some(_matchesActiveOrderStore)) return true;
             }
         }
         return false;
@@ -8487,7 +8650,7 @@ window.stopBackgroundSync = stopBackgroundSync;
 const TENANT_CACHE_LOCALSTORAGE_KEYS = [
     // R1.4 mandatory keys
     'billnaw_menu_version', 'billnaw_deleted_menu_ids', 'billnaw_deleted_menu_names',
-    'billnaw_menu_customized', 'billnaw_offline_sync_queue',
+    'billnaw_menu_customized', 'billnaw_offline_sync_queue', 'billnaw_pending_pos_deduct_queue',
     // Tombstones & KOT/Menu/History/POS caches
     'billnaw_deleted_staff_ids', 'billnaw_active_kots', 'billnaw_last_kot_no', 'billnaw_last_bill_no',
     'billnaw_daily_summary_v1', 'billnaw_unsynced_orders',
@@ -10176,6 +10339,7 @@ function initStaffSystem() {
     if (!restoredFromSavedStaff) {
         if (isTerminalLockedStored) {
             currentStaff = null;
+            if (typeof window !== 'undefined') window.isTerminalLocked = true;
         } else {
             currentStaff = staffList[0];
             selectedLoginStaffId = staffList[0].id;
@@ -10238,6 +10402,48 @@ function initStaffSystem() {
     }
 }
 window.initStaffSystem = initStaffSystem;
+
+function enforcePostCloudSyncStaffLock() {
+    try {
+        if (typeof window === 'undefined') return false;
+        const isLocked = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true') ||
+            window.isTerminalLocked === true;
+        const lastPin = typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_pin_verified_at') : null;
+        const is24hShiftValid = Boolean(lastPin && (Date.now() - Number(lastPin)) < (24 * 60 * 60 * 1000));
+        const noActiveStaff = !window.currentStaff;
+        if (!(window._isDefaultBootStaffFallback === true || isLocked || !is24hShiftValid || noActiveStaff)) return false;
+        const isAuthStoreNow = (typeof isStoreAuthenticated === 'function')
+            ? isStoreAuthenticated()
+            : Boolean(localStorage.getItem('billnaw_auth_token'));
+        const isRealAuthMode = typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'authenticated';
+        if (!isAuthStoreNow || !isRealAuthMode || window._justCompletedV3CleanResync) return false;
+
+        const hasAuthLoginParam = Boolean(window.location && window.location.search && window.location.search.includes('auth=login'));
+        if (hasAuthLoginParam) return false;
+
+        const activeOverlayNow = (typeof window.getActiveAuthOverlay === 'function') ? window.getActiveAuthOverlay() : null;
+        if (['shopAuthModal', 'cloudSyncOverlay', 'staffProfileSelector', 'loginOverlay', 'deviceRevokedOverlay', 'deviceLockedOverlay', 'subscriptionRevokedOverlay', 'devicePairingOverlay', 'appUpdateInstallOverlay'].includes(activeOverlayNow)) {
+            return false;
+        }
+        const isExpired = (typeof checkDeviceAuthExpiration === 'function') ? checkDeviceAuthExpiration() : false;
+        if (isExpired) return false;
+
+        if (typeof showStaffProfileSelector === 'function') {
+            window.isTerminalLocked = true;
+            showStaffProfileSelector((typeof shopProfile !== 'undefined' && shopProfile && shopProfile.name) || '');
+            return true;
+        }
+        if (typeof lockTerminal === 'function') {
+            window.isTerminalLocked = true;
+            lockTerminal(false);
+            return true;
+        }
+        return false;
+    } catch (_) {
+        return false;
+    }
+}
+if (typeof window !== 'undefined') window.enforcePostCloudSyncStaffLock = enforcePostCloudSyncStaffLock;
 
 function start24hShiftMonitor() {
     if (typeof window === 'undefined') return;

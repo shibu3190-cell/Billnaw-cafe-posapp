@@ -19,6 +19,16 @@
             .replace(/[\r\n\u2028\u2029]/g, '');
     }
 
+    function _escHtml(val) {
+        if (typeof escapeHtml === 'function') return escapeHtml(val);
+        return String(val ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#039;');
+    }
+
     function _safeImgUrl(url) {
         const s = String(url ?? '').trim();
         if (!s) return 'assets/default-food.png';
@@ -136,7 +146,130 @@
     }
 
     // Load initial state from backend or local fallback (with 8s low-network timeout)
+    let _isFlushingPosDeductQueue = false;
+    function _getActiveCulinaryStoreCode() {
+        try {
+            if (typeof getActiveStoreIdentifier === 'function') {
+                const c = getActiveStoreIdentifier();
+                if (c) return String(c).trim().toUpperCase();
+            }
+            if (typeof localStorage !== 'undefined') {
+                const ls = localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_shop_code') || '';
+                if (ls) return String(ls).trim().toUpperCase();
+            }
+        } catch (_) {}
+        return '';
+    }
+    function _isRealAuthenticatedCulinarySession() {
+        try {
+            if (typeof localStorage === 'undefined') return false;
+            const authMode = localStorage.getItem('billnaw_auth_mode');
+            if (authMode !== 'authenticated') return false;
+            const tok = localStorage.getItem('billnaw_auth_token') ||
+                (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_auth_token') : '');
+            return Boolean(tok && _getActiveCulinaryStoreCode());
+        } catch (_) {
+            return false;
+        }
+    }
+    function _queuePendingPosDeduct(orderPayload) {
+        if (!orderPayload || typeof localStorage === 'undefined') return;
+        if (!_isRealAuthenticatedCulinarySession()) return;
+        const activeCode = _getActiveCulinaryStoreCode();
+        if (!activeCode) return;
+        try {
+            const raw = localStorage.getItem('billnaw_pending_pos_deduct_queue') || '[]';
+            const arr = JSON.parse(raw);
+            const list = Array.isArray(arr) ? arr : [];
+            const oid = String(orderPayload.id || orderPayload.orderId || '');
+            const alreadyQueued = oid && list.some(entry => {
+                const entryOrder = entry && entry.order ? entry.order : entry;
+                const entryStore = entry && entry._storeCode ? String(entry._storeCode).trim().toUpperCase() : activeCode;
+                return entryStore === activeCode && String(entryOrder?.id || entryOrder?.orderId || '') === oid;
+            });
+            if (!alreadyQueued) {
+                list.push({ _storeCode: activeCode, order: orderPayload });
+                localStorage.setItem('billnaw_pending_pos_deduct_queue', JSON.stringify(list.slice(-100)));
+            }
+        } catch (_) {}
+    }
+
+    async function flushPendingPosDeductQueue() {
+        if (_isFlushingPosDeductQueue || !canDeductPosInventoryRemote() || !_isRealAuthenticatedCulinarySession() || typeof localStorage === 'undefined') return;
+        _isFlushingPosDeductQueue = true;
+        try {
+            const activeCode = _getActiveCulinaryStoreCode();
+            const raw = localStorage.getItem('billnaw_pending_pos_deduct_queue');
+            if (!raw) return;
+            const list = JSON.parse(raw);
+            if (!Array.isArray(list) || list.length === 0) return;
+            const remaining = [];
+            const attemptedOrderKeys = new Set();
+            const _entryDedupKey = (storeCode, orderObj) => {
+                const oid = String(orderObj?.id || orderObj?.orderId || '').trim();
+                return oid ? `${storeCode}:${oid}` : '';
+            };
+            for (const entry of list) {
+                if (!entry) continue;
+                const entryStore = entry._storeCode ? String(entry._storeCode).trim().toUpperCase() : '';
+                if (!entryStore) continue; // Discard untagged/corrupt entries cleanly
+                if (entryStore !== activeCode) {
+                    remaining.push(entry);
+                    continue; // Preserve other store's pending queue untouched without cross-tenant dispatch
+                }
+                const queuedOrder = entry.order || entry;
+                if (!queuedOrder || typeof queuedOrder !== 'object') continue;
+                const dedupKey = _entryDedupKey(activeCode, queuedOrder);
+                if (dedupKey) attemptedOrderKeys.add(dedupKey);
+                try {
+                    const res = await fetch('/api/inventory/pos-deduct', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ order: queuedOrder })
+                    });
+                    const retryableStatus = res && (res.status === 401 || res.status === 408 || res.status === 429 || res.status >= 500);
+                    if (!res || retryableStatus) {
+                        remaining.push({ _storeCode: activeCode, order: queuedOrder });
+                    }
+                } catch (_) {
+                    remaining.push({ _storeCode: activeCode, order: queuedOrder });
+                }
+            }
+            // Merge any concurrent entries queued while async network flush was in flight
+            const merged = [...remaining];
+            const seenKeys = new Set(merged.map(e => _entryDedupKey(String(e?._storeCode || '').trim().toUpperCase(), e?.order || e)).filter(Boolean));
+            try {
+                const latestRaw = localStorage.getItem('billnaw_pending_pos_deduct_queue');
+                const latestList = latestRaw ? JSON.parse(latestRaw) : [];
+                if (Array.isArray(latestList)) {
+                    for (const cur of latestList) {
+                        if (!cur || !cur._storeCode) continue;
+                        const curStore = String(cur._storeCode).trim().toUpperCase();
+                        const curOrder = cur.order || cur;
+                        const curKey = _entryDedupKey(curStore, curOrder);
+                        if (curKey) {
+                            if (seenKeys.has(curKey) || (curStore === activeCode && attemptedOrderKeys.has(curKey))) continue;
+                            seenKeys.add(curKey);
+                            merged.push(cur);
+                        } else if (curStore !== activeCode) {
+                            merged.push(cur);
+                        }
+                    }
+                }
+            } catch (_) {}
+            if (merged.length > 0) {
+                localStorage.setItem('billnaw_pending_pos_deduct_queue', JSON.stringify(merged.slice(-100)));
+            } else {
+                localStorage.removeItem('billnaw_pending_pos_deduct_queue');
+            }
+        } catch (_) {
+        } finally {
+            _isFlushingPosDeductQueue = false;
+        }
+    }
+
     async function loadAllInventoryData() {
+        await flushPendingPosDeductQueue();
         if (!canManageInventoryRemote()) {
             try { hydrateLocalInventoryFallback(); } catch (_) {}
             return;
@@ -968,7 +1101,7 @@
 
                                 ${hasShortage ? `
                                     <div style="margin-bottom: 12px; padding: 8px 12px; background: #FEF2F2; border: 1px solid #FCA5A5; border-radius: 8px; font-size: 11px; color: #991B1B; line-height: 1.4;">
-                                        <strong>⚠️ Shortage Alert:</strong> Insufficient raw ingredients (${shortages.map(s => `${s.name} short by ${s.short} ${s.unit}`).join(', ')}). Restock before batching.
+                                        <strong>⚠️ Shortage Alert:</strong> Insufficient raw ingredients (${shortages.map(s => `${_escHtml(s.name)} short by ${_escHtml(s.short)} ${_escHtml(s.unit)}`).join(', ')}). Restock before batching.
                                     </div>
                                 ` : ''}
 
@@ -1396,7 +1529,7 @@
                                         : (comp.type === 'sub_recipe' || comp.id === 'SUB-GRAVY-BASE' || comp.id === 'SUB-BROWN-01'
                                         ? '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:3px;vertical-align:middle;"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg>'
                                         : '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:3px;vertical-align:middle;"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>');
-                                    pills.push(`<span class="rtr-recipe-pill" style="display:inline-flex;align-items:center;">${pillSvg}<span>${escapeHtml(comp.name || comp.id)}: ${comp.exact_quantity}${comp.unit || (comp.type === 'sub_recipe' ? 'L' : '')}</span></span>`);
+                                    pills.push(`<span class="rtr-recipe-pill" style="display:inline-flex;align-items:center;">${pillSvg}<span>${_escHtml(comp.name || comp.id)}: ${_escHtml(comp.exact_quantity)}${_escHtml(comp.unit || (comp.type === 'sub_recipe' ? 'L' : ''))}</span></span>`);
                                 });
                                 pillsHtml = pills.join(' ');
 
@@ -2117,7 +2250,7 @@
                                 </div>
                                 <div style="display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted); margin-bottom: 8px;">
                                     <span>${pct}% Remaining</span>
-                                    <span>${isBeer ? `Tap Froth Buffer: <strong>${s.default_froth_buffer || 6}%</strong>` : 'Exact 1:1 deduction'}</span>
+                                    <span>${isBeer ? `Tap Froth Buffer: <strong>${_escHtml(s.default_froth_buffer ?? 6)}%</strong>` : 'Exact 1:1 deduction'}</span>
                                 </div>
 
                                 <div style="display: flex; justify-content: space-between; align-items: center; padding-top: 8px; border-top: 1px dashed #E5E7EB; font-size: 11px;">
@@ -2172,10 +2305,10 @@
 
                                 <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px;">
                                     <div style="font-size: 22px; font-weight: 800; color: ${isLow ? 'var(--danger)' : '#143832'};">
-                                        ${item.current_stock} <span style="font-size: 12px; color: var(--text-muted);">${item.consumption_unit}</span>
+                                        ${_escHtml(item.current_stock)} <span style="font-size: 12px; color: var(--text-muted);">${_escHtml(item.consumption_unit)}</span>
                                     </div>
                                     <div style="font-size: 11px; color: var(--text-muted);">
-                                        Safety Min: <strong>${item.min_threshold} ${item.consumption_unit}</strong>
+                                        Safety Min: <strong>${_escHtml(item.min_threshold)} ${_escHtml(item.consumption_unit)}</strong>
                                     </div>
                                 </div>
 
@@ -2226,21 +2359,21 @@
                                     </div>
                                     <div style="text-align: right;">
                                         <div style="font-size: 20px; font-weight: 800; color: ${isLow ? 'var(--danger)' : '#143832'};">
-                                            ${sub.current_stock} <span style="font-size: 12px;">${sub.yield_unit}</span>
+                                            ${_escHtml(sub.current_stock)} <span style="font-size: 12px;">${_escHtml(sub.yield_unit)}</span>
                                         </div>
-                                        <div style="font-size: 10px; color: var(--text-muted);">Safety Min: ${sub.min_threshold} ${sub.yield_unit}</div>
+                                        <div style="font-size: 10px; color: var(--text-muted);">Safety Min: ${_escHtml(sub.min_threshold)} ${_escHtml(sub.yield_unit)}</div>
                                     </div>
                                 </div>
 
                                 <div style="background: #FAF7F4; border-radius: 10px; padding: 12px; margin: 10px 0;">
                                     <div style="font-size: 11px; font-weight: 800; color: #143832; margin-bottom: 6px; text-transform: uppercase;">
-                                        Ingredients for ${sub.yield_quantity} ${sub.yield_unit} Batch:
+                                        Ingredients for ${_escHtml(sub.yield_quantity)} ${_escHtml(sub.yield_unit)} Batch:
                                     </div>
                                     <div style="max-height: 120px; overflow-y: auto; font-size: 11px;">
                                         ${ingredientsList.map(ing => `
                                             <div style="display: flex; justify-content: space-between; padding: 2px 0; color: var(--text-dark);">
                                                 <span>• ${escapeHtml(ing.material_name || ing.material_id)}</span>
-                                                <span style="font-weight: 600;">${ing.quantity} ${ing.unit}</span>
+                                                <span style="font-weight: 600;">${_escHtml(ing.quantity)} ${_escHtml(ing.unit)}</span>
                                             </div>
                                         `).join('')}
                                     </div>
@@ -2634,15 +2767,15 @@
                         <div class="card" style="padding: 16px; border: 1.5px solid #E5E7EB; border-radius: 12px;">
                             <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px; flex-wrap: wrap; gap: 6px;">
                                 <div>
-                                    <div style="font-size: 15px; font-weight: 800; color: #143832;">${po.po_number || po.id} • ${escapeHtml(po.vendor_name)}</div>
-                                    <div style="font-size: 11px; color: var(--text-muted);">Expected Delivery: ${po.expected_delivery || 'Tomorrow'}</div>
+                                    <div style="font-size: 15px; font-weight: 800; color: #143832;">${_escHtml(po.po_number || po.id)} • ${escapeHtml(po.vendor_name || po.supplier || '')}</div>
+                                    <div style="font-size: 11px; color: var(--text-muted);">Expected Delivery: ${_escHtml(po.expected_delivery || 'Tomorrow')}</div>
                                 </div>
                                 <div style="display: flex; align-items: center; gap: 10px;">
                                     <span style="font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 10px; background: ${po.status === 'Received' ? '#D1FAE5' : '#FEF3C7'}; color: ${po.status === 'Received' ? '#047857' : '#D97706'};">
-                                        ${po.status}
+                                        ${_escHtml(po.status)}
                                     </span>
                                     ${po.status !== 'Received' ? `
-                                        <button class="btn btn-success" style="padding: 4px 12px; font-size: 11px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;" onclick="window.culinaryInventory.receivePO('${po.id}')">
+                                        <button class="btn btn-success" style="padding: 4px 12px; font-size: 11px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;" onclick="window.culinaryInventory.receivePO('${_escJs(po.id)}')">
                                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/></svg>
                                             <span>Receive &amp; Restock</span>
                                         </button>
@@ -2654,13 +2787,13 @@
                                 <div style="font-weight: 700; color: #143832; margin-bottom: 4px;">Line Items:</div>
                                 ${(po.items || []).map(i => `
                                     <div style="display: flex; justify-content: space-between; padding: 2px 0;">
-                                        <span>• ${escapeHtml(i.name)} (${i.quantity} ${i.unit} @ ₹ ${i.unit_price})</span>
-                                        <span style="font-weight: 600;">₹ ${i.line_total}</span>
+                                        <span>• ${escapeHtml(i.name)} (${_escHtml(i.quantity)} ${_escHtml(i.unit)} @ ₹ ${_escHtml(i.unit_price)})</span>
+                                        <span style="font-weight: 600;">₹ ${_escHtml(i.line_total)}</span>
                                     </div>
                                 `).join('')}
                                 <div style="display: flex; justify-content: space-between; margin-top: 6px; padding-top: 4px; border-top: 1px dashed #E6DCCD; font-weight: 800; color: #143832;">
                                     <span>Total PO Value:</span>
-                                    <span>₹ ${po.total}</span>
+                                    <span>₹ ${_escHtml(po.total ?? po.total_amount ?? 0)}</span>
                                 </div>
                             </div>
                         </div>
@@ -2712,13 +2845,13 @@
                             <div style="display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; background: #FAF7F4; border-radius: 8px; border: 1px solid #E6DCCD; font-size: 12px; flex-wrap: wrap; gap: 6px;">
                                 <div>
                                     <span style="font-weight: 700; color: #143832;">${escapeHtml(f.name)}</span>
-                                    <span style="color: var(--text-muted); margin-left: 6px;">(Burn: ${f.daily_burn_rate} • ${f.days_of_inventory_left} days left)</span>
+                                    <span style="color: var(--text-muted); margin-left: 6px;">(Burn: ${_escHtml(f.daily_burn_rate)} • ${_escHtml(f.days_of_inventory_left)} days left)</span>
                                 </div>
                                 <div style="display: flex; align-items: center; gap: 10px;">
                                     <span style="font-weight: 700; color: ${f.urgency === 'CRITICAL' ? '#DC2626' : (f.urgency === 'Overstocked' ? '#6B7280' : '#047857')};">
-                                        ${f.recommendation}
+                                        ${_escHtml(f.recommendation)}
                                     </span>
-                                    ${f.suggested_reorder !== 'None' ? `<span class="badge" style="background: #143832; color: #FFF; font-size: 10px;">${f.suggested_reorder}</span>` : ''}
+                                    ${f.suggested_reorder !== 'None' ? `<span class="badge" style="background: #143832; color: #FFF; font-size: 10px;">${_escHtml(f.suggested_reorder)}</span>` : ''}
                                 </div>
                             </div>
                         `).join('')}
@@ -2770,12 +2903,12 @@
                         <tbody>
                             ${rawMaterials.map(m => `
                                 <tr style="border-bottom: 1px solid #F3F4F6;">
-                                    <td style="padding: 10px 14px; font-weight: 700; color: var(--text-dark);">${escapeHtml(m.name)}</td>
-                                    <td style="padding: 10px 14px; color: var(--text-muted);">${m.current_stock} ${m.consumption_unit}</td>
+                                    <td style="padding: 10px 14px; font-weight: 700; color: var(--text-dark);">${_escHtml(m.name)}</td>
+                                    <td style="padding: 10px 14px; color: var(--text-muted);">${_escHtml(m.current_stock ?? 0)} ${_escHtml(m.consumption_unit ?? '')}</td>
                                     <td style="padding: 10px 14px;">
-                                        <input type="number" step="0.1" class="audit-count-input form-control" data-matid="${m.id}" data-sys="${m.current_stock}" value="${m.current_stock}" style="width: 100px; padding: 4px 8px; font-size: 12px;" oninput="window.culinaryInventory.updateAuditVariance(this)">
+                                        <input type="number" step="0.1" class="audit-count-input form-control" data-matid="${_escHtml(m.id ?? '')}" data-sys="${_escHtml(m.current_stock ?? 0)}" value="${_escHtml(m.current_stock ?? 0)}" style="width: 100px; padding: 4px 8px; font-size: 12px;" oninput="window.culinaryInventory.updateAuditVariance(this)">
                                     </td>
-                                    <td style="padding: 10px 14px; font-weight: 700;" id="var_${m.id}">0.0</td>
+                                    <td style="padding: 10px 14px; font-weight: 700;" id="var_${_escHtml(m.id ?? '')}">0.0</td>
                                 </tr>
                             `).join('')}
                         </tbody>
@@ -3171,13 +3304,24 @@
                 renderRtrTrackerTab(contentArea);
             }
 
-            // Sync with backend engine only when terminal is unlocked & authorized (prevents 401/403 bursts)
+            // Sync with backend engine or queue cleanly (scoped by storeCode) when offline/locked so culinary stock never drifts silently
             if (canDeductPosInventoryRemote()) {
-                await fetch('/api/inventory/pos-deduct', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ order })
-                });
+                try {
+                    const deductRes = await fetch('/api/inventory/pos-deduct', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ order })
+                    });
+                    if (!deductRes || (!deductRes.ok && (deductRes.status === 401 || deductRes.status === 408 || deductRes.status === 429 || deductRes.status >= 500))) {
+                        _queuePendingPosDeduct(order);
+                    } else if (deductRes.ok) {
+                        flushPendingPosDeductQueue().catch(() => {});
+                    }
+                } catch (_) {
+                    _queuePendingPosDeduct(order);
+                }
+            } else {
+                _queuePendingPosDeduct(order);
             }
             if (canManageInventoryRemote()) {
                 loadAllInventoryData();
@@ -3560,8 +3704,8 @@
         const select = document.getElementById('wasteItemSelect');
         if (select) {
             select.innerHTML = [
-                ...rawMaterials.map(m => `<option value="${m.id}">${escapeHtml(m.name)} (Current: ${m.current_stock} ${m.consumption_unit})</option>`),
-                ...subRecipes.map(s => `<option value="${s.id}">[Base] ${escapeHtml(s.name)} (Current: ${s.current_stock} ${s.yield_unit})</option>`)
+                ...rawMaterials.map(m => `<option value="${_escHtml(m.id ?? '')}">${_escHtml(m.name ?? '')} (Current: ${_escHtml(m.current_stock ?? 0)} ${_escHtml(m.consumption_unit ?? '')})</option>`),
+                ...subRecipes.map(s => `<option value="${_escHtml(s.id ?? '')}">[Base] ${_escHtml(s.name ?? '')} (Current: ${_escHtml(s.current_stock ?? 0)} ${_escHtml(s.yield_unit ?? '')})</option>`)
             ].join('');
         }
         recalcWasteCost();
@@ -3693,17 +3837,17 @@
             const estCost = Math.round(suggested * item.cost_per_unit * 100) / 100;
 
             return `
-                <tr data-po-id="${item.id}">
+                <tr data-po-id="${_escHtml(item.id ?? '')}">
                     <td style="padding: 8px 10px;">
-                        <div style="font-weight: 700; color: var(--text-dark);">${escapeHtml(item.name)}</div>
-                        <div style="font-size: 10px; color: var(--text-muted);">${escapeHtml(item.id)}</div>
+                        <div style="font-weight: 700; color: var(--text-dark);">${_escHtml(item.name ?? '')}</div>
+                        <div style="font-size: 10px; color: var(--text-muted);">${_escHtml(item.id ?? '')}</div>
                     </td>
                     <td style="padding: 8px 10px; font-size: 11.5px;">
-                        <span style="color: ${isLow ? '#DC2626' : '#143832'}; font-weight: 700;">${item.current_stock}</span> / ${item.min_threshold} ${item.purchase_unit}
+                        <span style="color: ${isLow ? '#DC2626' : '#143832'}; font-weight: 700;">${_escHtml(item.current_stock ?? 0)}</span> / ${_escHtml(item.min_threshold ?? 0)} ${_escHtml(item.purchase_unit ?? '')}
                     </td>
                     <td style="padding: 8px 10px;">
-                        <input type="number" class="po-qty-input form-input" data-rate="${item.cost_per_unit}" value="${suggested}" min="0" step="any" oninput="window.culinaryInventory.recalcPoTotal()" style="width: 70px; padding: 4px 6px; font-weight: 700; font-size: 12px;">
-                        <span style="font-size: 10px; color: var(--text-muted);">${item.purchase_unit}</span>
+                        <input type="number" class="po-qty-input form-input" data-rate="${_escHtml(item.cost_per_unit ?? 0)}" value="${_escHtml(suggested ?? 0)}" min="0" step="any" oninput="window.culinaryInventory.recalcPoTotal()" style="width: 70px; padding: 4px 6px; font-weight: 700; font-size: 12px;">
+                        <span style="font-size: 10px; color: var(--text-muted);">${_escHtml(item.purchase_unit ?? '')}</span>
                     </td>
                     <td style="padding: 8px 10px; text-align: right; font-weight: 800; color: #143832;" class="po-line-cost">
                         ₹ ${estCost.toFixed(2)}
@@ -3777,32 +3921,68 @@
             if (qty > 0 && item) {
                 const line = Math.round(qty * item.cost_per_unit * 100) / 100;
                 total += line;
-                items.push({ material_id: id, name: item.name, quantity: qty, unit: item.purchase_unit, cost: line });
+                items.push({
+                    material_id: id,
+                    name: item.name,
+                    quantity: qty,
+                    unit: item.purchase_unit,
+                    unit_price: item.cost_per_unit,
+                    line_total: line,
+                    cost: line
+                });
             }
         });
 
+        if (items.length === 0) {
+            if (typeof showToast === 'function') showToast('Please enter a quantity greater than 0 for at least one item.', 'warning');
+            return;
+        }
+
+        const genPoId = 'PO-' + Date.now().toString().slice(-5);
+        const expectedDelivery = new Date(Date.now() + 86400000).toISOString().split('T')[0];
         const newPo = {
-            id: 'PO-' + Date.now().toString().slice(-5),
+            id: genPoId,
+            po_number: genPoId,
+            vendor_name: supplier,
             supplier,
             date: 'Today',
+            expected_delivery: expectedDelivery,
             items,
-            total_amount: total,
+            total: Math.round(total * 100) / 100,
+            total_amount: Math.round(total * 100) / 100,
             status: 'Draft / Sent to Supplier'
         };
-        purchaseOrders.unshift(newPo);
 
         try {
-            await fetch('/api/inventory/purchase-orders', {
+            const poRes = await fetch('/api/inventory/purchase-orders', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(newPo)
             });
+            const poData = await poRes.json().catch(() => ({}));
+            if (!poRes.ok || poData?.success === false) {
+                if (typeof showToast === 'function') {
+                    showToast(poData?.error || `Failed to save Purchase Order (${poRes.status}).`, 'error');
+                }
+                return;
+            }
+            const createdPo = (poData && poData.purchase_order && typeof poData.purchase_order === 'object')
+                ? poData.purchase_order
+                : newPo;
+            purchaseOrders.unshift(createdPo);
+            persistLocalSnapshot();
+            const contentArea = document.getElementById('culinarySubTabContent');
+            if (contentArea && activeSubTab === 'purchase_orders' && typeof renderPurchaseOrdersTab === 'function') {
+                renderPurchaseOrdersTab(contentArea);
+            }
+            closePurchaseOrderModal();
+            if (typeof showToast === 'function') showToast(`✓ Purchase Order ${createdPo.po_number || createdPo.id} created for ${supplier}!`);
         } catch (e) {
-            console.warn('[Culinary] PO saved offline:', e);
+            console.warn('[Culinary] PO save failed (network):', e);
+            if (typeof showToast === 'function') {
+                showToast('Network error saving Purchase Order. Please retry once back online.', 'error');
+            }
         }
-
-        closePurchaseOrderModal();
-        if (typeof showToast === 'function') showToast(`✓ Purchase Order ${newPo.id} created for ${supplier}!`);
     }
 
     // Public API
@@ -3873,8 +4053,10 @@
         closePurchaseOrderModal,
         renderPoItemsForSupplier,
         recalcPoTotal,
+        savePurchaseOrder,
         sharePoWhatsApp,
-        renderDishRecipes
+        renderDishRecipes,
+        flushPendingPosDeductQueue
     };
 
     window.toggleItemRow = toggleItemRow;
@@ -3899,6 +4081,12 @@
             if (Array.isArray(cachedMats) && cachedMats.length > 0) rawMaterials = cachedMats;
             if (Array.isArray(cachedSubs) && cachedSubs.length > 0) subRecipes = cachedSubs;
         } catch (_) {}
+        if (typeof window !== 'undefined' && !window._culinaryOnlineFlushBound) {
+            window._culinaryOnlineFlushBound = true;
+            window.addEventListener('online', () => {
+                flushPendingPosDeductQueue().catch(() => {});
+            });
+        }
         setTimeout(() => {
             const canSync = (typeof window.canAccessStoreData === 'function' && window.canAccessStoreData()) &&
                 (typeof document === 'undefined' || document.visibilityState !== 'hidden');

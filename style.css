@@ -383,7 +383,6 @@ pointer-events: auto;
 #quickExpenseModal { z-index: 1000030 !important; }
 #quickDiscountModal { z-index: 1000030 !important; }
 #clientQuotaModal { z-index: 1000030 !important; }
-#staffSwitchModal { z-index: 1000030 !important; }
 #dishRecipeConfigModal, #itemAlertModal, #restockExpenseModal { z-index: 1000035 !important; }
 #staffModal { z-index: 1000040 !important; }
 #aiMenuZoomModal { z-index: 1000050 !important; }
@@ -1230,11 +1229,26 @@ color: #0F172A;
 #staffProfileSelector { z-index: 1000001 !important; }
 #loginOverlay { z-index: 1000005 !important; }
 #staffSwitchModal { z-index: 1000015 !important; }
-#spotManagerOverrideModal { z-index: 1000035 !important; }
 #devicePairingOverlay { z-index: 1000025 !important; }
 #shopAuthModal { z-index: 1000030 !important; }
+#spotManagerOverrideModal { z-index: 1000035 !important; }
+#deviceRevokedOverlay { z-index: 1000038 !important; }
 #cloudSyncOverlay { z-index: 1000040 !important; }
+#deviceLockedOverlay { z-index: 1000042 !important; }
+#subscriptionRevokedOverlay { z-index: 1000043 !important; }
+#appUpdatePopup { z-index: 1000045 !important; }
 #appUpdateInstallOverlay { z-index: 1000050 !important; }
+#appToastContainer {
+position: fixed;
+top: 20px;
+left: 50%;
+transform: translateX(-50%);
+z-index: 1000060;
+pointer-events: none;
+display: flex;
+flex-direction: column;
+gap: 8px;
+}
 .btn-whatsapp-bill {
 color: #047857 !important;
 border-color: rgba(16, 185, 129, 0.35) !important;

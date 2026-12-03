@@ -1247,7 +1247,7 @@ async function ensureChartJsLoaded() {
     if (window.Chart) return true;
     if (typeof loadLazyScript !== 'function') return false;
     try {
-        await loadLazyScript('js/vendor/chart.umd.min.js?v=3012');
+        await loadLazyScript('js/vendor/chart.umd.min.js?v=3014');
         return Boolean(window.Chart);
     } catch (localErr) {
         try {

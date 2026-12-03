@@ -52,17 +52,26 @@ function hideCloudSyncOverlay(immediate = false) {
         clearTimeout(_cloudSyncHideTimer);
         _cloudSyncHideTimer = null;
     }
+    const finalizeOverlayHide = () => {
+        if (typeof window !== 'undefined' && typeof window.enforcePostCloudSyncStaffLock === 'function') {
+            try { window.enforcePostCloudSyncStaffLock(); } catch (_) {}
+        }
+    };
     const overlay = document.getElementById('cloudSyncOverlay');
     if (overlay) {
         setCloudSyncProgress(100, 'Cloud Sync Complete');
         if (immediate) {
             overlay.style.display = 'none';
+            finalizeOverlayHide();
         } else {
             _cloudSyncHideTimer = setTimeout(() => {
                 _cloudSyncHideTimer = null;
                 overlay.style.display = 'none';
+                finalizeOverlayHide();
             }, 250);
         }
+    } else {
+        finalizeOverlayHide();
     }
 }
 
@@ -108,14 +117,9 @@ function showStaffProfileSelector(shopName = '', options = {}) {
     // Reset any stale inline PIN prompt so user picks a profile cleanly
     _cancelStaffPinEntry();
 
-    // Hide the "Skip" link whenever terminal is locked or 24h PIN shift expired (prevents post-login / post-upgrade / expired-shift PIN bypass)
+    // Hide the "Skip" link whenever terminal is locked, 24h PIN shift expired, or booted via unverified default fallback
     const skipBtn = overlay.querySelector('button[onclick*="hideStaffProfileSelector"]');
-    const pinVerifiedRaw = (typeof localStorage !== 'undefined') ? localStorage.getItem('billnaw_pin_verified_at') : null;
-    const isShiftPinValid = Boolean(pinVerifiedRaw && (Date.now() - Number(pinVerifiedRaw)) < (24 * 60 * 60 * 1000));
-    const mustVerifyPin = (typeof localStorage !== 'undefined') && (
-        localStorage.getItem('billnaw_terminal_locked') === 'true' ||
-        !isShiftPinValid
-    );
+    const mustVerifyPin = _mustForceStaffPinEntry();
     if (skipBtn) {
         skipBtn.style.display = mustVerifyPin ? 'none' : '';
     }
@@ -129,13 +133,20 @@ function showStaffProfileSelector(shopName = '', options = {}) {
     }
 }
 
-function hideStaffProfileSelector(force = false) {
+function _mustForceStaffPinEntry() {
     const pinVerifiedRaw = (typeof localStorage !== 'undefined') ? localStorage.getItem('billnaw_pin_verified_at') : null;
     const isShiftPinValid = Boolean(pinVerifiedRaw && (Date.now() - Number(pinVerifiedRaw)) < (24 * 60 * 60 * 1000));
-    const mustVerifyPin = !force && (typeof localStorage !== 'undefined') && (
-        localStorage.getItem('billnaw_terminal_locked') === 'true' ||
-        !isShiftPinValid
+    const isTerminalLocked = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true') ||
+        (typeof window !== 'undefined' && window.isTerminalLocked === true);
+    const hasUnverifiedBootFallback = (typeof window !== 'undefined') && (
+        window._isDefaultBootStaffFallback === true ||
+        !window.currentStaff
     );
+    return isTerminalLocked || !isShiftPinValid || hasUnverifiedBootFallback;
+}
+
+function hideStaffProfileSelector(force = false) {
+    const mustVerifyPin = !force && _mustForceStaffPinEntry();
     if (mustVerifyPin) {
         if (typeof showToast === 'function') {
             showToast('Please select your staff profile and enter your 4-digit PIN.', 'warning');

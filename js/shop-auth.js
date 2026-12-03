@@ -1680,7 +1680,7 @@
                 'billnaw_session_revoked', 'billnaw_last_device_email', 'billnaw_last_store_code',
                 // R1.4 & tombstone / queue keys
                 'billnaw_menu_version', 'billnaw_deleted_menu_ids', 'billnaw_deleted_menu_names',
-                'billnaw_menu_customized', 'billnaw_offline_sync_queue', 'billnaw_deleted_staff_ids',
+                'billnaw_menu_customized', 'billnaw_offline_sync_queue', 'billnaw_pending_pos_deduct_queue', 'billnaw_deleted_staff_ids',
                 'billnaw_active_kots', 'billnaw_last_kot_no', 'billnaw_last_bill_no', 'billnaw_daily_summary_v1', 'billnaw_unsynced_orders',
                 // Shop profile & legacy keys
                 'billnaw_shop_name', 'billnaw_store_profile', 'billnaw_shop_phone', 'billnaw_shop_address',
@@ -2602,12 +2602,19 @@
                 ]);
             }
 
+            if (window.culinaryInventory && typeof window.culinaryInventory.flushPendingPosDeductQueue === 'function') {
+                await Promise.race([
+                    window.culinaryInventory.flushPendingPosDeductQueue().catch(() => false),
+                    new Promise(resolve => setTimeout(resolve, 2500))
+                ]);
+            }
+
             // Double-check localStorage offline queue strictly for the active storeCode before wiping anything
             try {
                 const rawQueue = localStorage.getItem('billnaw_offline_sync_queue');
+                const activeCode = String((typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || localStorage.getItem('billnaw_store_code') || '').trim().toUpperCase();
                 if (rawQueue) {
                     const parsedQ = JSON.parse(rawQueue);
-                    const activeCode = String((typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || localStorage.getItem('billnaw_store_code') || '').trim().toUpperCase();
                     const hasActiveStorePending = parsedQ && typeof parsedQ === 'object' && Object.keys(parsedQ).some(k => {
                         const entry = parsedQ[k];
                         if (!entry || typeof entry !== 'object') return false;
@@ -2622,8 +2629,14 @@
                 const rawUnsynced = localStorage.getItem('billnaw_unsynced_orders');
                 if (rawUnsynced) {
                     const unsyncedList = JSON.parse(rawUnsynced);
-                    const activeCode = String((typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || localStorage.getItem('billnaw_store_code') || '').trim().toUpperCase();
                     if (Array.isArray(unsyncedList) && unsyncedList.some(o => o && (!activeCode || !o._storeCode || String(o._storeCode).trim().toUpperCase() === activeCode))) {
+                        queueDrained = false;
+                    }
+                }
+                const rawPosDeduct = localStorage.getItem('billnaw_pending_pos_deduct_queue');
+                if (rawPosDeduct) {
+                    const deductList = JSON.parse(rawPosDeduct);
+                    if (Array.isArray(deductList) && deductList.some(e => e && e._storeCode && (!activeCode || String(e._storeCode).trim().toUpperCase() === activeCode))) {
                         queueDrained = false;
                     }
                 }
@@ -2696,13 +2709,7 @@
                 }
             } catch (_) {}
 
-            try {
-                if ('caches' in window && typeof caches.keys === 'function') {
-                    const keys = await caches.keys();
-                    await Promise.all(keys.map(k => caches.delete(k).catch(() => {})));
-                }
-            } catch (_) {}
-
+            // Preserve active CacheStorage until the incoming SW activates and purges old cache versions safely.
             try {
                 localStorage.clear();
                 Object.entries(preservedSnapshot).forEach(([k, v]) => {

@@ -1724,7 +1724,10 @@ function persistKhata(explicitList = null, options = {}) {
             ))
         );
         if (isAuthenticatedShop) {
-            if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc && typeof getStoreDocRef === 'function') {
+            const directSdkAllowed = (typeof window !== 'undefined' && typeof window._shouldDirectWriteFirestoreSdk === 'function')
+                ? window._shouldDirectWriteFirestoreSdk()
+                : Boolean(window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc && (typeof dispatchBackendStoreSync !== 'function' || window.BILLNAW_ALLOW_DUAL_SDK_WRITE === true));
+            if (directSdkAllowed && typeof getStoreDocRef === 'function') {
                 const storeDocRef = getStoreDocRef();
                 if (storeDocRef) {
                     window.firestoreSetDoc(storeDocRef, { khata: khataList, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});

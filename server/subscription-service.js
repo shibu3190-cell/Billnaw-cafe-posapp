@@ -6,7 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import { CONFIG } from './config.js';
 import { normalizeEmail, isValidEmail, generateStoreCode } from './auth-service.js';
-import { getFirestoreAuthHeaders } from './sync-service.js';
+import { getFirestoreAuthHeaders, getStoreCollectionName } from './sync-service.js';
 import { getDbClient } from '../src/core/db-client.js';
 
 const isServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
@@ -15,6 +15,10 @@ const AUTH_FILE = path.join(DATA_DIR, 'auth_store.json');
 
 // In-memory subscription map: shopId -> subscription & email -> subscription
 const subscriptionStore = new Map();
+
+export function resetSubscriptionMemoryStore() {
+  subscriptionStore.clear();
+}
 
 /**
  * Creates default active subscription for a store.
@@ -203,28 +207,68 @@ export async function getShopSubscription(shopId, shopEmail) {
       return null;
     };
     const fsAuthHeaders = await getFirestoreAuthHeaders();
-    for (const coll of ['shops', 'cafes']) {
-      try {
-        const res = await fetch(`${base}/${coll}/${encodeURIComponent(cleanShopId)}`, {
-          headers: { ...fsAuthHeaders }
-        });
-        if (!res || !res.ok) continue;
-        const doc = await res.json().catch(() => null);
-        const subObj = decodeFsField(doc?.fields?.subscription);
-        if (subObj && typeof subObj === 'object' && subObj.status) {
-          const authoritativeSub = {
-            ...createDefaultSubscription(cleanShopId, subObj.shopEmail || cleanEmail),
-            ...subObj,
-            shopId: subObj.shopId || cleanShopId
-          };
-          subscriptionStore.set(cleanShopId, authoritativeSub);
-          return JSON.parse(JSON.stringify(authoritativeSub));
+    const isProdSub = Boolean((process.env.NETLIFY || process.env.K_SERVICE || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
+    const primaryColl = getStoreCollectionName(upperShopId || cleanShopId);
+    const collectionsToTry = Array.from(new Set([primaryColl, 'shops', 'cafes', 'clients']));
+    const fsDocIds = Array.from(new Set([
+      ...( /^[A-Za-z0-9_-]{3,64}$/.test(cleanShopId) ? [cleanShopId] : []),
+      ...(upperShopId && /^[A-Za-z0-9_-]{3,64}$/.test(upperShopId) ? [upperShopId] : [])
+    ]));
+    const SUBSCRIPTION_FIRESTORE_TIMEOUT_MS = 8000;
+    let cloudTransientStatus = 0;
+
+    for (const coll of collectionsToTry) {
+      for (const docId of fsDocIds) {
+        let tid = null;
+        try {
+          const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          if (ctrl) tid = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, SUBSCRIPTION_FIRESTORE_TIMEOUT_MS);
+          const res = await fetch(`${base}/${coll}/${encodeURIComponent(docId)}`, {
+            headers: { ...fsAuthHeaders },
+            ...(ctrl ? { signal: ctrl.signal } : {})
+          });
+          if (!res) {
+            if (isProdSub || (fsAuthHeaders && fsAuthHeaders.Authorization)) cloudTransientStatus = 503;
+            continue;
+          }
+          if (res.status === 404) {
+            continue;
+          }
+          if (!res.ok) {
+            cloudTransientStatus = res.status === 429 ? 429 : 503;
+            continue;
+          }
+          const doc = await res.json().catch(() => null);
+          const subObj = decodeFsField(doc?.fields?.subscription);
+          if (subObj && typeof subObj === 'object' && subObj.status) {
+            const authoritativeSub = {
+              ...createDefaultSubscription(docId, subObj.shopEmail || cleanEmail),
+              ...subObj,
+              shopId: subObj.shopId || docId
+            };
+            subscriptionStore.set(docId, authoritativeSub);
+            if (upperShopId) subscriptionStore.set(upperShopId, authoritativeSub);
+            return JSON.parse(JSON.stringify(authoritativeSub));
+          }
+        } catch (_) {
+          if (isProdSub || (fsAuthHeaders && fsAuthHeaders.Authorization)) {
+            cloudTransientStatus = 503;
+          }
+        } finally {
+          if (tid) clearTimeout(tid);
         }
-      } catch (_) {}
+      }
+    }
+
+    if (cloudTransientStatus > 0) {
+      const err = new Error('Unable to verify store subscription status cleanly from cloud Firestore.');
+      err.status = cloudTransientStatus;
+      err.temporaryUnavailable = true;
+      throw err;
     }
   }
 
-  // 4. Read-only fallback for unidentified/unseeded shops (avoids unbounded memory pollution)
+  // 4. Read-only fallback ONLY when unseeded/404 or non-prod local offline mode (never after explicit Firestore 403/429/503 failure)
   if (cleanShopId || cleanEmail) {
     return createDefaultSubscription(cleanShopId, cleanEmail);
   }
@@ -277,7 +321,7 @@ export async function persistSubscriptionToFirestore(shopId, subscription) {
   };
 
   // Skip synthetic test shop IDs from polluting live Cloud Firestore (disabled in production runtime)
-  const isProdSubRuntime = Boolean((process.env.NETLIFY || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
+  const isProdSubRuntime = Boolean((process.env.NETLIFY || process.env.K_SERVICE || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
   const idStr = String(shopId || '');
   if (
     !isProdSubRuntime && (
@@ -296,7 +340,8 @@ export async function persistSubscriptionToFirestore(shopId, subscription) {
   }
 
   const fsAuthHeaders = await getFirestoreAuthHeaders();
-  const shopsOk = await fetch(`${base}/shops/${encodeURIComponent(shopId)}?${updateMask}`, {
+  const primaryColl = getStoreCollectionName(shopId);
+  const shopsOk = await fetch(`${base}/${primaryColl}/${encodeURIComponent(shopId)}?${updateMask}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', ...fsAuthHeaders },
     body: JSON.stringify(firestorePayload)

@@ -1,6 +1,10 @@
 // server/inventory-service.js - Production-Grade Restaurant Inventory & Indian Culinary Logic Engine
 // Supports Nested Sub-Recipe Batching, Morning Commissary Production, Bar Liquid Telemetry (Exact Pegs & Draft Beer Froth Buffering),
-// Dynamic Food Costing & Margin Recalculation, Central Kitchen Inter-Outlet Transfers, PO Management, and Predictive Forecasting.
+// Dynamic Food Costing & Margin Recalculation, Central Kitchen Inter-Outlet Transfers, PO Management, Predictive Forecasting,
+// and Lazy Firestore Persistence (/shops|{cafes,clients}/{storeCode}/culinary/state).
+
+import { CONFIG } from './config.js';
+import { getFirestoreAuthHeaders, getStoreCollectionName } from './sync-service.js';
 
 // ==========================================
 // 1. DATA REPOSITORIES (In-Memory with Defaults)
@@ -335,7 +339,78 @@ const DEFAULT_RECIPES = [
 // Multi-tenant In-Memory Inventory Stores (LRU bounded)
 const MAX_TENANT_INVENTORY_STORES = 500;
 const MAX_PROCESSED_ORDER_IDS = 2000;
+const MAX_CULINARY_HISTORY_ENTRIES = 200;
+const MAX_CULINARY_PO_COUNT = 100;
+const MAX_CULINARY_TRANSFER_COUNT = 100;
+const INVENTORY_FIRESTORE_TIMEOUT_MS = 8000;
+const INVENTORY_HYDRATION_TTL_MS = 15000;
+const ALLOWED_PO_STATUSES = ['Draft', 'Draft / Sent to Supplier', 'Dispatched', 'Received', 'Cancelled'];
 const tenantInventoryStores = new Map();
+const hydratedTenants = new Set();
+const hydrationInFlight = new Map();
+const tenantInventoryLocks = new Map();
+
+function _sanitizeInventoryText(val, maxLen = 80) {
+  if (val === null || val === undefined) return '';
+  return String(val).replace(/[<>"'&`]/g, '').trim().slice(0, maxLen);
+}
+
+function _cloneInvValue(val) {
+  if (val === null || val === undefined || typeof val !== 'object') return val;
+  if (typeof structuredClone === 'function') return structuredClone(val);
+  return JSON.parse(JSON.stringify(val));
+}
+
+function _captureTenantStateSnapshot(state) {
+  return {
+    firestoreCollection: state.firestoreCollection,
+    firestoreDocId: state.firestoreDocId,
+    firestoreUpdateTime: state.firestoreUpdateTime,
+    hydratedAt: state.hydratedAt,
+    _dirty: state._dirty,
+    rawMaterialsStore: new Map(Array.from(state.rawMaterialsStore.entries(), ([k, v]) => [k, _cloneInvValue(v)])),
+    subRecipesStore: new Map(Array.from(state.subRecipesStore.entries(), ([k, v]) => [k, _cloneInvValue(v)])),
+    recipesStore: new Map(Array.from(state.recipesStore.entries(), ([k, v]) => [k, _cloneInvValue(v)])),
+    purchaseOrdersStore: new Map(Array.from(state.purchaseOrdersStore.entries(), ([k, v]) => [k, _cloneInvValue(v)])),
+    transfersStore: new Map(Array.from(state.transfersStore.entries(), ([k, v]) => [k, _cloneInvValue(v)])),
+    batchHistory: _cloneInvValue(state.batchHistory || []),
+    deductionHistory: _cloneInvValue(state.deductionHistory || []),
+    wastageHistory: _cloneInvValue(state.wastageHistory || []),
+    restockExpensesHistory: _cloneInvValue(state.restockExpensesHistory || []),
+    processedOrderIds: new Set(state.processedOrderIds || [])
+  };
+}
+
+function _restoreTenantStateSnapshot(state, snap) {
+  if (!state || !snap) return;
+  state.firestoreCollection = snap.firestoreCollection;
+  state.firestoreDocId = snap.firestoreDocId;
+  state.firestoreUpdateTime = snap.firestoreUpdateTime;
+  state.hydratedAt = snap.hydratedAt;
+  state._dirty = snap._dirty;
+  state.rawMaterialsStore = snap.rawMaterialsStore;
+  state.subRecipesStore = snap.subRecipesStore;
+  state.recipesStore = snap.recipesStore;
+  state.purchaseOrdersStore = snap.purchaseOrdersStore;
+  state.transfersStore = snap.transfersStore;
+  state.batchHistory = snap.batchHistory;
+  state.deductionHistory = snap.deductionHistory;
+  state.wastageHistory = snap.wastageHistory;
+  state.restockExpensesHistory = snap.restockExpensesHistory;
+  state.processedOrderIds = snap.processedOrderIds;
+}
+
+function _withTenantLock(key, fn) {
+  const prev = tenantInventoryLocks.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const tail = next.then(() => {}, () => {});
+  tenantInventoryLocks.set(key, tail);
+  return next.finally(() => {
+    if (tenantInventoryLocks.get(key) === tail) {
+      tenantInventoryLocks.delete(key);
+    }
+  });
+}
 
 function normalizeTenantInventoryKey(storeCode = 'DEFAULT') {
   if (storeCode === null || storeCode === undefined || storeCode === '') return 'DEFAULT';
@@ -350,6 +425,11 @@ function normalizeTenantInventoryKey(storeCode = 'DEFAULT') {
 function createEmptyTenantInventoryState(key) {
   return {
     storeCode: key,
+    firestoreCollection: null,
+    firestoreDocId: null,
+    firestoreUpdateTime: null,
+    hydratedAt: 0,
+    _dirty: false,
     rawMaterialsStore: new Map(),
     subRecipesStore: new Map(),
     recipesStore: new Map(),
@@ -379,6 +459,7 @@ function getTenantState(storeCode = 'DEFAULT') {
     for (const k of tenantInventoryStores.keys()) {
       if (k !== 'DEFAULT') {
         tenantInventoryStores.delete(k);
+        hydratedTenants.delete(k);
         evicted = true;
         break;
       }
@@ -391,11 +472,355 @@ function getTenantState(storeCode = 'DEFAULT') {
   return created;
 }
 
+function _shouldSyncInventoryWithFirestore(storeCode) {
+  const key = normalizeTenantInventoryKey(storeCode);
+  if (!key || key === 'DEFAULT') return false;
+  if (!CONFIG?.firebase?.projectId || !CONFIG?.firebase?.firestoreDatabaseId || typeof fetch !== 'function') {
+    return false;
+  }
+  const isProd = Boolean(
+    (process.env.NETLIFY || process.env.K_SERVICE || process.env.NODE_ENV === 'production') &&
+    process.env.NODE_ENV !== 'test'
+  );
+  if (!isProd && process.env.NODE_ENV === 'test' && process.env.BILLNAW_ALLOW_TEST_INVENTORY_FIRESTORE !== '1') {
+    return false;
+  }
+  return true;
+}
+
+function _serializeTenantInventory(state, caps = {}) {
+  const poCap = caps.po ?? MAX_CULINARY_PO_COUNT;
+  const trCap = caps.tr ?? MAX_CULINARY_TRANSFER_COUNT;
+  const histCap = caps.hist ?? MAX_CULINARY_HISTORY_ENTRIES;
+  const orderCap = caps.order ?? MAX_PROCESSED_ORDER_IDS;
+  const poEntries = Array.from(state.purchaseOrdersStore.values()).slice(-poCap);
+  const trEntries = Array.from(state.transfersStore.values()).slice(-trCap);
+  const orderIdsArr = Array.from(state.processedOrderIds).slice(-orderCap);
+  return {
+    version: 1,
+    storeCode: state.storeCode,
+    updatedAt: new Date().toISOString(),
+    rawMaterials: Array.from(state.rawMaterialsStore.values()),
+    subRecipes: Array.from(state.subRecipesStore.values()),
+    recipes: Array.from(state.recipesStore.values()),
+    batchHistory: (state.batchHistory || []).slice(0, histCap),
+    deductionHistory: (state.deductionHistory || []).slice(0, histCap),
+    purchaseOrders: poEntries,
+    transfers: trEntries,
+    wastageHistory: (state.wastageHistory || []).slice(0, histCap),
+    restockExpensesHistory: (state.restockExpensesHistory || []).slice(0, histCap),
+    processedOrderIds: orderIdsArr
+  };
+}
+
+function _applyTenantInventorySnapshot(state, snapshot) {
+  if (!state || !snapshot || typeof snapshot !== 'object') return;
+  if (Array.isArray(snapshot.rawMaterials)) {
+    state.rawMaterialsStore.clear();
+    snapshot.rawMaterials.forEach(item => {
+      if (item && item.id) state.rawMaterialsStore.set(String(item.id), item);
+    });
+  }
+  if (Array.isArray(snapshot.subRecipes)) {
+    state.subRecipesStore.clear();
+    snapshot.subRecipes.forEach(item => {
+      if (item && item.id) state.subRecipesStore.set(String(item.id), item);
+    });
+  }
+  if (Array.isArray(snapshot.recipes)) {
+    state.recipesStore.clear();
+    snapshot.recipes.forEach(item => {
+      if (item && item.id) state.recipesStore.set(String(item.id), item);
+    });
+  }
+  if (Array.isArray(snapshot.purchaseOrders)) {
+    state.purchaseOrdersStore.clear();
+    snapshot.purchaseOrders.forEach(po => {
+      if (po && po.id) state.purchaseOrdersStore.set(String(po.id), po);
+    });
+  }
+  if (Array.isArray(snapshot.transfers)) {
+    state.transfersStore.clear();
+    snapshot.transfers.forEach(tr => {
+      if (tr && tr.id) state.transfersStore.set(String(tr.id), tr);
+    });
+  }
+  if (Array.isArray(snapshot.batchHistory)) state.batchHistory = snapshot.batchHistory;
+  if (Array.isArray(snapshot.deductionHistory)) state.deductionHistory = snapshot.deductionHistory;
+  if (Array.isArray(snapshot.wastageHistory)) state.wastageHistory = snapshot.wastageHistory;
+  if (Array.isArray(snapshot.restockExpensesHistory)) state.restockExpensesHistory = snapshot.restockExpensesHistory;
+  if (Array.isArray(snapshot.processedOrderIds)) {
+    state.processedOrderIds = new Set(snapshot.processedOrderIds.map(String));
+  }
+}
+
+export function resetAllInventoryMemoryForTest() {
+  tenantInventoryStores.clear();
+  hydratedTenants.clear();
+  hydrationInFlight.clear();
+  clearInventoryStore('DEFAULT');
+}
+
+/**
+ * Lazy per-tenant Firestore hydration (runs ONLY when authorized Admin/Manager/Cashier hits /api/inventory/*).
+ * Supports shops/*, cafes/*, and clients/* existing store collections cleanly.
+ */
+export async function ensureTenantInventoryHydrated(storeCode = 'DEFAULT') {
+  const key = normalizeTenantInventoryKey(storeCode);
+  if (!key || key === 'DEFAULT') return false;
+
+  const isServerlessRuntime = Boolean(process.env.NETLIFY || process.env.K_SERVICE);
+  if (hydratedTenants.has(key)) {
+    const existingState = getTenantState(key);
+    const staleServerless = isServerlessRuntime &&
+      !existingState._dirty &&
+      existingState.hydratedAt > 0 &&
+      (Date.now() - existingState.hydratedAt) > INVENTORY_HYDRATION_TTL_MS;
+    if (!staleServerless) return true;
+    hydratedTenants.delete(key);
+  }
+  if (!_shouldSyncInventoryWithFirestore(key)) {
+    hydratedTenants.add(key);
+    return false;
+  }
+  if (hydrationInFlight.has(key)) {
+    return hydrationInFlight.get(key);
+  }
+
+  const work = (async () => {
+    const state = getTenantState(key);
+    const rawClean = (storeCode !== null && storeCode !== undefined) ? String(storeCode).trim() : '';
+    const rawLower = rawClean.toLowerCase();
+    const docIds = Array.from(new Set([
+      ...(rawClean && rawLower !== '__proto__' && rawLower !== 'constructor' && rawLower !== 'prototype' && /^[A-Za-z0-9_-]{2,64}$/.test(rawClean)
+        ? [rawClean]
+        : []),
+      key
+    ]));
+    const primaryColl = getStoreCollectionName(key);
+    const colls = Array.from(new Set([primaryColl, 'shops', 'cafes', 'clients']));
+    const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
+
+    try {
+      let fsAuthHeaders = {};
+      try {
+        fsAuthHeaders = await getFirestoreAuthHeaders();
+      } catch (_) {
+        const authErr = new Error('Culinary inventory authentication temporarily unavailable');
+        authErr.status = 503;
+        authErr.temporaryUnavailable = true;
+        authErr.inventoryUnavailable = true;
+        throw authErr;
+      }
+
+      let hadTransientError = false;
+      for (const coll of colls) {
+        for (const docId of docIds) {
+          let tid = null;
+          try {
+            const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            if (ctrl) tid = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, INVENTORY_FIRESTORE_TIMEOUT_MS);
+            const url = `${base}/${coll}/${encodeURIComponent(docId)}/culinary/state`;
+            const res = await fetch(url, {
+              method: 'GET',
+              headers: { ...fsAuthHeaders },
+              ...(ctrl ? { signal: ctrl.signal } : {})
+            });
+            if (!res) {
+              hadTransientError = true;
+              break;
+            }
+            if (res.status === 404) continue;
+            if (!res.ok) {
+              hadTransientError = true;
+              break;
+            }
+            const doc = (res.json && typeof res.json === 'function') ? await res.json().catch(() => null) : null;
+            const payloadStr = doc?.fields?.payloadJson?.stringValue;
+            if (payloadStr) {
+              const parsed = JSON.parse(payloadStr);
+              if (!state._dirty) {
+                _applyTenantInventorySnapshot(state, parsed);
+              }
+              state.firestoreCollection = coll;
+              state.firestoreDocId = docId;
+              state.firestoreUpdateTime = doc?.updateTime || null;
+              state.hydratedAt = Date.now();
+              hydratedTenants.add(key);
+              return true;
+            }
+            state.firestoreCollection = coll;
+            state.firestoreDocId = docId;
+            state.firestoreUpdateTime = doc?.updateTime || null;
+            state.hydratedAt = Date.now();
+            hydratedTenants.add(key);
+            return false;
+          } catch (_) {
+            hadTransientError = true;
+            break;
+          } finally {
+            if (tid) clearTimeout(tid);
+          }
+        }
+        if (hadTransientError) break;
+      }
+
+      const rawValidDocId = (rawClean && rawLower !== '__proto__' && rawLower !== 'constructor' && rawLower !== 'prototype' && /^[A-Za-z0-9_-]{2,64}$/.test(rawClean))
+        ? rawClean
+        : '';
+
+      if (hadTransientError) {
+        const err = new Error('Culinary inventory temporarily unavailable');
+        err.status = 503;
+        err.temporaryUnavailable = true;
+        err.inventoryUnavailable = true;
+        throw err;
+      }
+      if (!state.firestoreDocId && rawValidDocId) {
+        state.firestoreDocId = rawValidDocId;
+      }
+      state.hydratedAt = Date.now();
+      hydratedTenants.add(key);
+      return false;
+    } finally {
+      hydrationInFlight.delete(key);
+    }
+  })();
+
+  hydrationInFlight.set(key, work);
+  return work;
+}
+
+/**
+ * Persists a tenant's Culinary Inventory state to Firestore ({collection}/{storeCode}/culinary/state).
+ */
+export async function persistTenantInventory(storeCode = 'DEFAULT') {
+  const key = normalizeTenantInventoryKey(storeCode);
+  const state = getTenantState(key);
+  const rawClean = (storeCode !== null && storeCode !== undefined) ? String(storeCode).trim() : '';
+  const rawLower = rawClean.toLowerCase();
+  if (!state.firestoreDocId && rawClean && rawLower !== '__proto__' && rawLower !== 'constructor' && rawLower !== 'prototype' && /^[A-Za-z0-9_-]{2,64}$/.test(rawClean)) {
+    state.firestoreDocId = rawClean;
+  }
+  if (!_shouldSyncInventoryWithFirestore(key)) {
+    hydratedTenants.add(key);
+    return false;
+  }
+  state._dirty = true;
+
+  const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
+  const targetColl = state.firestoreCollection || getStoreCollectionName(key);
+  const docId = state.firestoreDocId || key;
+
+  // Enforce true UTF-8 byte cap safely below Firestore's 1 MiB document limit
+  const capTiers = [
+    {},
+    { hist: 50, po: 50, tr: 50, order: 500 },
+    { hist: 20, po: 25, tr: 25, order: 250 },
+    { hist: 5, po: 10, tr: 10, order: 100 }
+  ];
+  let snapshot = null;
+  let payloadJson = '';
+  for (const tier of capTiers) {
+    snapshot = _serializeTenantInventory(state, tier);
+    payloadJson = JSON.stringify(snapshot);
+    if (Buffer.byteLength(payloadJson, 'utf8') <= 900000) break;
+  }
+
+  let tid = null;
+  try {
+    const fsAuthHeaders = await getFirestoreAuthHeaders();
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (ctrl) tid = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, INVENTORY_FIRESTORE_TIMEOUT_MS);
+    const casQuery = state.firestoreUpdateTime
+      ? `?currentDocument.updateTime=${encodeURIComponent(state.firestoreUpdateTime)}`
+      : '';
+    const res = await fetch(`${base}/${targetColl}/${encodeURIComponent(docId)}/culinary/state${casQuery}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...fsAuthHeaders },
+      body: JSON.stringify({
+        fields: {
+          storeCode: { stringValue: docId },
+          updatedAt: { stringValue: snapshot.updatedAt },
+          payloadJson: { stringValue: payloadJson }
+        }
+      }),
+      ...(ctrl ? { signal: ctrl.signal } : {})
+    });
+    if (!res || !res.ok) return false;
+    const savedDoc = (res.json && typeof res.json === 'function') ? await res.json().catch(() => null) : null;
+    state.firestoreCollection = targetColl;
+    state.firestoreDocId = docId;
+    if (savedDoc && savedDoc.updateTime) {
+      state.firestoreUpdateTime = savedDoc.updateTime;
+    }
+    state._dirty = false;
+    state.hydratedAt = Date.now();
+    hydratedTenants.add(key);
+    return true;
+  } catch (err) {
+    console.warn(`[Culinary Persist] Cloud save notice (${key}):`, err?.message || err);
+    return false;
+  } finally {
+    if (tid) clearTimeout(tid);
+  }
+}
+
+export async function persistTenantInventoryOrThrow(storeCode = 'DEFAULT') {
+  const key = normalizeTenantInventoryKey(storeCode);
+  if (!_shouldSyncInventoryWithFirestore(key)) return false;
+  const ok = await persistTenantInventory(storeCode);
+  if (!ok) {
+    const state = getTenantState(key);
+    state._dirty = false;
+    state.firestoreUpdateTime = null;
+    hydratedTenants.delete(key);
+    const err = new Error('Unable to persist culinary inventory update to cloud; please retry.');
+    err.status = 503;
+    err.temporaryUnavailable = true;
+    err.inventoryUnavailable = true;
+    throw err;
+  }
+  return true;
+}
+
+export async function executeTenantInventoryRead(storeCode = 'DEFAULT', readerFn) {
+  const key = normalizeTenantInventoryKey(storeCode);
+  return _withTenantLock(key, async () => {
+    await ensureTenantInventoryHydrated(storeCode);
+    return readerFn(storeCode);
+  });
+}
+
+export async function executeTenantInventoryMutation(storeCode = 'DEFAULT', mutatorFn) {
+  const key = normalizeTenantInventoryKey(storeCode);
+  return _withTenantLock(key, async () => {
+    await ensureTenantInventoryHydrated(storeCode);
+    const state = getTenantState(key);
+    const rollbackSnap = _captureTenantStateSnapshot(state);
+    try {
+      const result = await mutatorFn(storeCode);
+      if (result && result.status >= 200 && result.status < 300 && !result.data?.deduplicated) {
+        await persistTenantInventoryOrThrow(storeCode);
+      }
+      return result;
+    } catch (err) {
+      _restoreTenantStateSnapshot(state, rollbackSnap);
+      state._dirty = false;
+      hydratedTenants.delete(key);
+      throw err;
+    }
+  });
+}
+
 /**
  * Clears inventory stores for a specific tenant to an empty state.
  */
 export function clearInventoryStore(storeCode = 'DEFAULT') {
-  const state = getTenantState(storeCode);
+  const key = normalizeTenantInventoryKey(storeCode);
+  hydratedTenants.delete(key);
+  const state = getTenantState(key);
+  state._dirty = false;
   state.rawMaterialsStore.clear();
   state.subRecipesStore.clear();
   state.recipesStore.clear();
@@ -474,7 +899,12 @@ export function getRawMaterials(storeCode = 'DEFAULT') {
 }
 
 function isValidEntityId(id) {
-  return typeof id === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(id.trim());
+  if (typeof id !== 'string') return false;
+  const clean = id.trim();
+  const lower = clean.toLowerCase();
+  if (!clean || clean === '.' || clean === '..' || clean.includes('..')) return false;
+  if (lower === '__proto__' || lower === 'constructor' || lower === 'prototype') return false;
+  return /^[A-Za-z0-9_.-]{1,64}$/.test(clean);
 }
 
 export function addRawMaterial(material, storeCode = 'DEFAULT') {
@@ -497,22 +927,36 @@ export function addRawMaterial(material, storeCode = 'DEFAULT') {
     }
   }
 
-  const nameStr = String(rawInput.name || rawInput.id || '').trim();
+  const nameStr = _sanitizeInventoryText(rawInput.name || rawInput.id || '', 80);
   const matId = String(
     rawInput.id ||
     ('RM-' + nameStr.toUpperCase().replace(/[^A-Z0-9]/g, '-').slice(0, 20) + '-' + Date.now().toString().slice(-4))
   ).trim();
   if (!matId) return { status: 400, data: { success: false, error: 'Valid material is required' } };
 
+  const safeUnit = _sanitizeInventoryText(rawInput.consumption_unit || rawInput.unit || 'unit', 24) || 'unit';
+  const safePurchaseUnit = _sanitizeInventoryText(rawInput.purchase_unit || safeUnit, 24) || safeUnit;
+  const rawFroth = Number(rawInput.default_froth_buffer);
+  const safeFrothBuffer = (Number.isFinite(rawFroth) && rawFroth >= 0 && rawFroth <= 100) ? rawFroth : 6;
+  const allowedUnitTypes = ['raw', 'spirit', 'draught_beer'];
+  const rawUnitType = String(rawInput.unit_type || '').trim();
+  const isBeerFlag = Boolean(rawInput.is_beer || rawInput.isBeer || rawUnitType === 'draught_beer');
+
   const normalized = {
-    ...rawInput,
     id: matId,
     name: nameStr || matId,
-    consumption_unit: rawInput.consumption_unit || rawInput.unit || 'unit',
-    purchase_unit: rawInput.purchase_unit || rawInput.consumption_unit || rawInput.unit || 'unit',
+    category: _sanitizeInventoryText(rawInput.category || 'Raw Material', 48) || 'Raw Material',
+    unit: safeUnit,
+    unit_type: allowedUnitTypes.includes(rawUnitType) ? rawUnitType : (isBeerFlag ? 'draught_beer' : 'raw'),
+    consumption_unit: safeUnit,
+    purchase_unit: safePurchaseUnit,
+    conversion_factor: parseNonNeg(rawInput.conversion_factor ?? rawInput.conversionFactor, 1) || 1,
     current_stock: parseNonNeg(rawInput.current_stock ?? rawInput.currentStock, 0),
     min_threshold: parseNonNeg(rawInput.min_threshold ?? rawInput.minThreshold, 2),
-    cost_per_unit: parseNonNeg(rawInput.cost_per_unit ?? rawInput.costPerUnit, 0)
+    cost_per_unit: parseNonNeg(rawInput.cost_per_unit ?? rawInput.costPerUnit, 0),
+    default_froth_buffer: safeFrothBuffer,
+    is_beer: isBeerFlag,
+    supplier: _sanitizeInventoryText(rawInput.supplier || rawInput.vendor_name || '', 80)
   };
 
   const state = getTenantState(storeCode);
@@ -521,6 +965,9 @@ export function addRawMaterial(material, storeCode = 'DEFAULT') {
 }
 
 export function updateRawMaterialStock(materialId, adjustment, isAbsolute = false, storeCode = 'DEFAULT') {
+  if (!isValidEntityId(String(materialId || ''))) {
+    return { status: 400, data: { success: false, error: 'Invalid raw material ID' } };
+  }
   const state = getTenantState(storeCode);
   const item = state.rawMaterialsStore.get(materialId);
   if (!item) return { status: 404, data: { success: false, error: 'Raw material not found' } };
@@ -538,6 +985,9 @@ export function updateRawMaterialStock(materialId, adjustment, isAbsolute = fals
 }
 
 export function updateRawMaterialPrice(materialId, newPrice, storeCode = 'DEFAULT') {
+  if (!isValidEntityId(String(materialId || ''))) {
+    return { status: 400, data: { success: false, error: 'Invalid raw material ID' } };
+  }
   const state = getTenantState(storeCode);
   const item = state.rawMaterialsStore.get(materialId);
   if (!item) return { status: 404, data: { success: false, error: 'Raw material not found' } };
@@ -605,6 +1055,9 @@ export function getSubRecipes(storeCode = 'DEFAULT') {
  * Deducts proportional raw ingredients from raw_materials and increments sub-recipe stock.
  */
 export function produceMorningBatch(subRecipeId, produceQuantity, storeCode = 'DEFAULT') {
+  if (!isValidEntityId(String(subRecipeId || ''))) {
+    return { status: 400, data: { success: false, error: 'Invalid sub-recipe ID' } };
+  }
   const state = getTenantState(storeCode);
   const sub = state.subRecipesStore.get(subRecipeId);
   if (!sub) {
@@ -736,7 +1189,7 @@ export const getRecipes = getDishRecipes;
  * Deducts inventory upon live POS dish orders with per-tenant orderId idempotency.
  */
 export function deductOrderInventory(order, storeCode = 'DEFAULT') {
-  if (!order) return { status: 400, data: { success: false, error: 'Order is required' } };
+  if (!order || typeof order !== 'object') return { status: 400, data: { success: false, error: 'Order is required' } };
 
   const state = getTenantState(storeCode);
   const rawOrderId = order.id || order.orderId;
@@ -766,6 +1219,7 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
   const allRecipes = Array.from(state.recipesStore.values());
 
   items.forEach(cartItem => {
+    if (!cartItem || typeof cartItem !== 'object') return;
     const dishName = (cartItem.name || '').toLowerCase().trim();
     const itemId = cartItem.id ? String(cartItem.id) : null;
     const qty = parseInt(cartItem.qty || cartItem.quantity || 1, 10);
@@ -1108,6 +1562,9 @@ export function createTransfer({ from_outlet, to_outlet, items }, storeCode = 'D
   const transferId = 'TRF-' + Date.now().toString().slice(-6);
   const transferItems = [];
   for (const i of items) {
+    if (!i || typeof i !== 'object') {
+      return { status: 400, data: { success: false, error: 'Invalid transfer item payload' } };
+    }
     if (i.id !== undefined && i.id !== null && String(i.id).trim() !== '' && !isValidEntityId(String(i.id))) {
       return { status: 400, data: { success: false, error: 'Invalid transfer item ID characters' } };
     }
@@ -1133,6 +1590,9 @@ export function createTransfer({ from_outlet, to_outlet, items }, storeCode = 'D
 }
 
 export function receiveTransfer(transferId, storeCode = 'DEFAULT') {
+  if (!isValidEntityId(String(transferId || ''))) {
+    return { status: 400, data: { success: false, error: 'Invalid transfer ID' } };
+  }
   const state = getTenantState(storeCode);
   const trf = state.transfersStore.get(transferId);
   if (!trf) return { status: 404, data: { success: false, error: 'Transfer not found' } };
@@ -1166,22 +1626,31 @@ export function getPurchaseOrders(storeCode = 'DEFAULT') {
   return Array.from(state.purchaseOrdersStore.values());
 }
 
-export function createPurchaseOrder({ vendor_name, items, expected_delivery, notes }, storeCode = 'DEFAULT') {
-  if (!vendor_name || !Array.isArray(items) || items.length === 0) {
+export function createPurchaseOrder({ id, vendor_name, supplier, items, expected_delivery, notes, status }, storeCode = 'DEFAULT') {
+  const resolvedVendor = String(vendor_name || supplier || '').trim();
+  if (!resolvedVendor || !Array.isArray(items) || items.length === 0) {
     return { status: 400, data: { success: false, error: 'vendor_name and items required' } };
   }
 
   const state = getTenantState(storeCode);
-  const poNumber = 'PO-2026-' + Date.now().toString().slice(-4);
+  const safeProvidedId = (id && isValidEntityId(String(id))) ? String(id).trim() : '';
+  const poNumber = safeProvidedId || ('PO-2026-' + Date.now().toString().slice(-4));
   let subtotal = 0;
 
   const enrichedItems = [];
   for (const line of items) {
+    if (!line || typeof line !== 'object') {
+      return { status: 400, data: { success: false, error: 'Invalid purchase order line item' } };
+    }
     if (line.material_id !== undefined && line.material_id !== null && String(line.material_id).trim() !== '' && !isValidEntityId(String(line.material_id))) {
       return { status: 400, data: { success: false, error: 'Invalid purchase order material_id characters' } };
     }
     const qty = parseFloat(line.quantity) || 1;
-    const price = parseFloat(line.unit_price) || 0;
+    const rawUnitPrice = parseFloat(line.unit_price);
+    const rawLineCost = parseFloat(line.cost);
+    const price = !isNaN(rawUnitPrice)
+      ? rawUnitPrice
+      : (!isNaN(rawLineCost) && qty > 0 ? Math.round((rawLineCost / qty) * 100) / 100 : 0);
     const total = qty * price;
     subtotal += total;
 
@@ -1197,12 +1666,16 @@ export function createPurchaseOrder({ vendor_name, items, expected_delivery, not
 
   const tax = Math.round(subtotal * 0.05 * 100) / 100; // 5% GST standard estimate
   const total = Math.round((subtotal + tax) * 100) / 100;
+  const normalizedStatus = (typeof status === 'string' && ALLOWED_PO_STATUSES.includes(status))
+    ? status
+    : 'Dispatched';
 
   const po = {
     id: poNumber,
     po_number: poNumber,
-    vendor_name,
-    status: 'Dispatched',
+    vendor_name: resolvedVendor,
+    supplier: resolvedVendor,
+    status: normalizedStatus,
     created_at: new Date().toISOString(),
     expected_delivery: expected_delivery || new Date(Date.now() + 86400000).toISOString().split('T')[0],
     notes: notes || '',
@@ -1217,13 +1690,15 @@ export function createPurchaseOrder({ vendor_name, items, expected_delivery, not
 }
 
 export function updatePurchaseOrderStatus(poId, newStatus, storeCode = 'DEFAULT') {
+  if (!isValidEntityId(String(poId || ''))) {
+    return { status: 400, data: { success: false, error: 'Invalid Purchase Order ID' } };
+  }
   const state = getTenantState(storeCode);
   const po = state.purchaseOrdersStore.get(poId);
   if (!po) return { status: 404, data: { success: false, error: 'Purchase Order not found' } };
 
-  const validStatuses = ['Draft', 'Dispatched', 'Received', 'Cancelled'];
-  if (!validStatuses.includes(newStatus)) {
-    return { status: 400, data: { success: false, error: `Invalid status. Must be one of: ${validStatuses.join(', ')}` } };
+  if (!ALLOWED_PO_STATUSES.includes(newStatus)) {
+    return { status: 400, data: { success: false, error: `Invalid status. Must be one of: ${ALLOWED_PO_STATUSES.join(', ')}` } };
   }
 
   // If transitioned to 'Received', automatically restock items!
@@ -1365,6 +1840,8 @@ export function performStockAudit(auditEntries, storeCode = 'DEFAULT') {
   let totalDiscrepancyValue = 0;
 
   auditEntries.forEach(entry => {
+    if (!entry || typeof entry !== 'object') return;
+    if (!entry.material_id || !isValidEntityId(String(entry.material_id))) return;
     const rm = state.rawMaterialsStore.get(entry.material_id);
     if (rm) {
       const physical = parseFloat(entry.physical_count);
@@ -1601,17 +2078,20 @@ export function saveDishRecipe(recipeData, storeCode = 'DEFAULT') {
 
   if (rawComponents) {
     for (const c of rawComponents) {
+      if (!c || typeof c !== 'object') {
+        return { status: 400, data: { success: false, error: 'Invalid recipe component payload' } };
+      }
       const compId = c.id || c.rawMaterialId || c.material_id;
       if (compId !== undefined && compId !== null && String(compId).trim() !== '' && !isValidEntityId(String(compId))) {
         return { status: 400, data: { success: false, error: 'Invalid recipe component ID characters' } };
       }
     }
     components = rawComponents.map(c => ({
-      ...c,
-      type: c.type || 'raw',
+      type: c.type === 'sub_recipe' ? 'sub_recipe' : 'raw',
       id: c.id || c.rawMaterialId || c.material_id,
+      name: _sanitizeInventoryText(c.name || '', 80),
       exact_quantity: parseFloat(c.exact_quantity ?? c.qty ?? c.quantity ?? 0) || 0,
-      unit: c.unit || 'unit'
+      unit: _sanitizeInventoryText(c.unit || 'unit', 24) || 'unit'
     }));
   } else {
     // Construct components from dedicated portion fields
@@ -1746,6 +2226,7 @@ export function saveDishRecipe(recipeData, storeCode = 'DEFAULT') {
  */
 export function updateAlertThreshold(materialId, minThreshold, storeCode = 'DEFAULT') {
   if (!materialId) return { status: 400, data: { success: false, error: 'material_id is required' } };
+  if (!isValidEntityId(String(materialId))) return { status: 400, data: { success: false, error: 'Invalid material ID' } };
   const thresh = parseFloat(minThreshold);
   if (isNaN(thresh) || thresh < 0) return { status: 400, data: { success: false, error: 'Valid threshold is required' } };
 
@@ -1779,8 +2260,11 @@ export function updateAlertThreshold(materialId, minThreshold, storeCode = 'DEFA
  * Records a shopping / mandi purchase intake & expense, incrementing stock immediately.
  */
 export function recordRestockExpense(data, storeCode = 'DEFAULT') {
-  if (!data || !data.material_id) {
+  if (!data || typeof data !== 'object' || !data.material_id) {
     return { status: 400, data: { success: false, error: 'material_id is required' } };
+  }
+  if (!isValidEntityId(String(data.material_id))) {
+    return { status: 400, data: { success: false, error: 'Invalid material ID' } };
   }
 
   const qty = parseFloat(data.quantity);

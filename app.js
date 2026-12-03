@@ -44,8 +44,11 @@ document.addEventListener('keydown', function(event) {
 
 // Dynamic Top Modal Dismissal (Clean hierarchy stack resolution)
 function dismissTopModal() {
+    const lockedIds = (typeof window !== 'undefined' && Array.isArray(window.NON_DISMISSIBLE_MODAL_IDS))
+        ? window.NON_DISMISSIBLE_MODAL_IDS
+        : ['activationOverlay', 'loginOverlay', 'terminalLockOverlay', 'firstLoginPinModal', 'deviceRevokedOverlay', 'deviceLockedOverlay', 'subscriptionRevokedOverlay', 'shopAuthModal', 'cloudSyncOverlay', 'devicePairingOverlay', 'spotManagerOverrideModal', 'staffProfileSelector', 'adminForgotPinModal', 'appUpdateInstallOverlay'];
     const overlays = Array.from(document.querySelectorAll('.modal-overlay, .drawer-overlay, .action-sheet-overlay')).filter(el => {
-        if (!el || el.id === 'activationOverlay' || el.id === 'loginOverlay' || el.id === 'shopAuthModal') return false;
+        if (!el || lockedIds.includes(el.id)) return false;
         if (el.style.display === 'none') return false;
         const comp = window.getComputedStyle(el);
         return comp.display !== 'none' && comp.visibility !== 'hidden' && comp.opacity !== '0';
@@ -74,10 +77,15 @@ function dismissTopModal() {
 }
 window.dismissTopModal = dismissTopModal;
 
-// Modal Backdrop Click Dismissal
+// Modal Backdrop Click Dismissal (defers locked overlays to unified NON_DISMISSIBLE_MODAL_IDS guard in js/core.js)
 document.addEventListener('click', function(e) {
     if (e.target && e.target.classList && e.target.classList.contains('modal-overlay')) {
-        if (e.target.id === 'activationOverlay' || e.target.id === 'loginOverlay' || e.target.id === 'shopAuthModal') return;
+        const lockedIds = (typeof window !== 'undefined' && Array.isArray(window.NON_DISMISSIBLE_MODAL_IDS))
+            ? window.NON_DISMISSIBLE_MODAL_IDS
+            : ['activationOverlay', 'loginOverlay', 'terminalLockOverlay', 'firstLoginPinModal', 'deviceRevokedOverlay', 'deviceLockedOverlay', 'subscriptionRevokedOverlay', 'shopAuthModal', 'cloudSyncOverlay', 'devicePairingOverlay', 'spotManagerOverrideModal', 'staffProfileSelector', 'adminForgotPinModal', 'appUpdateInstallOverlay'];
+        if (lockedIds.includes(e.target.id)) return;
+        // Operational modals are dismissed safely by the unified js/core.js listener when present
+        if (typeof window !== 'undefined' && window._unifiedModalBackdropGuardActive) return;
         const closeBtn = e.target.querySelector('.modal-close-btn');
         if (closeBtn && typeof closeBtn.click === 'function') {
             closeBtn.click();
@@ -369,7 +377,14 @@ async function initApp() {
         }
 
         if (typeof hideCloudSyncOverlay === 'function') {
-            setTimeout(hideCloudSyncOverlay, 200);
+            setTimeout(() => {
+                hideCloudSyncOverlay();
+                if (typeof enforcePostCloudSyncStaffLock === 'function') {
+                    enforcePostCloudSyncStaffLock();
+                }
+            }, 200);
+        } else if (typeof enforcePostCloudSyncStaffLock === 'function') {
+            enforcePostCloudSyncStaffLock();
         }
         clearTimeout(safetyHideTimer);
 

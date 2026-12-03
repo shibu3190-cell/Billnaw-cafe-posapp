@@ -96,7 +96,11 @@ import {
   updateAlertThreshold,
   recordRestockExpense,
   getApproxAutoFill,
-  getRestockExpenses
+  getRestockExpenses,
+  ensureTenantInventoryHydrated,
+  persistTenantInventoryOrThrow,
+  executeTenantInventoryRead,
+  executeTenantInventoryMutation
 } from './server/inventory-service.js';
 
 import { runDailyDataRetentionRoutine } from './database/server-functions/retention-lifecycle.js';
@@ -2353,7 +2357,8 @@ app.get('/api/subscription/status', async (req, res) => {
     const email = rawEmail ? normalizeEmail(rawEmail) : '';
     const rawTrimmedShop = rawShopId ? String(rawShopId).trim() : '';
     const isAdminPosPlaceholder = rawTrimmedShop.toLowerCase() === 'admin_pos';
-    const shopId = (!rawTrimmedShop || isAdminPosPlaceholder) ? auth.storeCode : rawTrimmedShop;
+    const rawHeaderStore = sanitizeTenantStoreCode(req) || auth.storeCode;
+    const shopId = (!rawTrimmedShop || isAdminPosPlaceholder) ? rawHeaderStore : rawTrimmedShop;
 
     if (email && !isValidEmail(email)) {
       return res.status(400).json({
@@ -2388,7 +2393,8 @@ app.get('/api/subscription/status', async (req, res) => {
       subscription
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to retrieve subscription status' });
+    const status = (err && (err.status === 429 || err.status === 503)) ? err.status : 500;
+    res.status(status).json({ success: false, temporaryUnavailable: Boolean(err && err.temporaryUnavailable), error: err.message || 'Failed to retrieve subscription status' });
   }
 });
 
@@ -2423,7 +2429,7 @@ app.post('/api/subscription/manage', async (req, res) => {
     }
 
     const isSuper = Boolean(auth.isAdminSecret || auth.isSuperAdmin);
-    const lookupStoreId = isSuper ? cleanShopId : auth.storeCode;
+    const lookupStoreId = isSuper ? cleanShopId : (cleanShopId || auth.storeCode);
     const lookupEmail = (!lookupStoreId || isSuper) ? email : '';
     const currentSub = await getShopSubscription(lookupStoreId, lookupEmail);
     if (!currentSub) {
@@ -2490,7 +2496,8 @@ app.post('/api/subscription/manage', async (req, res) => {
       propagated: propagationResult
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to manage subscription' });
+    const status = (err && (err.status === 429 || err.status === 503)) ? err.status : 500;
+    res.status(status).json({ success: false, temporaryUnavailable: Boolean(err && err.temporaryUnavailable), error: err.message || 'Failed to manage subscription' });
   }
 });
 
@@ -2522,95 +2529,114 @@ app.get('/api/subscription/features', (req, res) => {
 // 7. Restaurant Inventory & Indian Culinary Architecture API (Authenticated, Multi-Tenant & RBAC)
 // ==========================================
 
+function sendInventoryError(res, err) {
+  const status = (err && (err.status === 503 || err.inventoryUnavailable)) ? 503 : 500;
+  return res.status(status).json({
+    success: false,
+    error: err?.message || 'Inventory error',
+    ...(status === 503 ? { temporaryUnavailable: true } : {})
+  });
+}
+
+function guardInventoryRoute(req, res, rbacOptions = {}) {
+  const targetStore = sanitizeTenantStoreCode(req) || undefined;
+  const auth = guardRoute(req, res, { targetStoreCode: targetStore, ...rbacOptions });
+  if (!auth) return null;
+  return { auth, storeCode: targetStore || auth.storeCode };
+}
+
 // Raw materials
-app.get('/api/inventory/raw-materials', (req, res) => {
+app.get('/api/inventory/raw-materials', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    res.json({ success: true, materials: getRawMaterials(auth.storeCode) });
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const materials = await executeTenantInventoryRead(ctx.storeCode, (sc) => getRawMaterials(sc));
+    res.json({ success: true, materials });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
-app.post('/api/inventory/raw-materials', (req, res) => {
+app.post('/api/inventory/raw-materials', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    const result = addRawMaterial(req.body, auth.storeCode);
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => addRawMaterial(req.body, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
-app.post('/api/inventory/raw-materials/stock', (req, res) => {
+app.post('/api/inventory/raw-materials/stock', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
     const { materialId, id, adjustment, stock, isAbsolute } = req.body || {};
-    const result = updateRawMaterialStock(materialId || id, adjustment ?? stock, isAbsolute, auth.storeCode);
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => updateRawMaterialStock(materialId || id, adjustment ?? stock, isAbsolute, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
-app.post('/api/inventory/raw-materials/price', (req, res) => {
+app.post('/api/inventory/raw-materials/price', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
     const { materialId, id, price, newPrice } = req.body || {};
-    const result = updateRawMaterialPrice(materialId || id, newPrice ?? price, auth.storeCode);
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => updateRawMaterialPrice(materialId || id, newPrice ?? price, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
 // Sub-recipes (Nested batching & morning commissary)
-app.get('/api/inventory/sub-recipes', (req, res) => {
+app.get('/api/inventory/sub-recipes', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    res.json({ success: true, sub_recipes: getSubRecipes(auth.storeCode) });
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const sub_recipes = await executeTenantInventoryRead(ctx.storeCode, (sc) => getSubRecipes(sc));
+    res.json({ success: true, sub_recipes });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
-app.post('/api/inventory/batch-produce', (req, res) => {
+app.post('/api/inventory/batch-produce', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
     const { subRecipeId, id, quantity, produceQuantity } = req.body || {};
-    const result = produceMorningBatch(subRecipeId || id, produceQuantity ?? quantity, auth.storeCode);
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => produceMorningBatch(subRecipeId || id, produceQuantity ?? quantity, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
 // Dish recipes mapping (Allowed for manage_inventory or manage_menu including elevated Cashier)
-app.get('/api/inventory/recipes', (req, res) => {
+app.get('/api/inventory/recipes', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { allowedPermissions: ['manage_inventory', 'manage_menu'] });
-    if (!auth) return;
-    res.json({ success: true, recipes: getDishRecipes(auth.storeCode) });
+    const ctx = guardInventoryRoute(req, res, { allowedPermissions: ['manage_inventory', 'manage_menu'] });
+    if (!ctx) return;
+    const recipes = await executeTenantInventoryRead(ctx.storeCode, (sc) => getDishRecipes(sc));
+    res.json({ success: true, recipes });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
 // Configure / Save dish recipe
-app.post(['/api/inventory/recipes', '/api/inventory/save-recipe'], (req, res) => {
+app.post(['/api/inventory/recipes', '/api/inventory/save-recipe'], async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { allowedPermissions: ['manage_inventory', 'manage_menu'] });
-    if (!auth) return;
-    const result = saveDishRecipe(req.body, auth.storeCode);
+    const ctx = guardInventoryRoute(req, res, { allowedPermissions: ['manage_inventory', 'manage_menu'] });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => saveDishRecipe(req.body, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
@@ -2622,181 +2648,186 @@ app.get('/api/inventory/auto-fill', (req, res) => {
     const suggestion = getApproxAutoFill(req.query.dish_name || req.query.name, req.query.category);
     res.json({ success: true, auto_fill: suggestion });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
 // Update item alert threshold
-app.post('/api/inventory/alert-threshold', (req, res) => {
+app.post('/api/inventory/alert-threshold', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    const result = updateAlertThreshold(
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => updateAlertThreshold(
       req.body?.material_id || req.body?.materialId || req.body?.id,
       req.body?.min_threshold ?? req.body?.minThreshold ?? req.body?.threshold,
-      auth.storeCode
-    );
+      sc
+    ));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
 // Record shopping expense & restock stock
-app.post('/api/inventory/restock', (req, res) => {
+app.post('/api/inventory/restock', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    const result = recordRestockExpense(req.body, auth.storeCode);
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => recordRestockExpense(req.body, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
 // Restock / Mandi purchase expense history
-app.get('/api/inventory/restock-history', (req, res) => {
+app.get('/api/inventory/restock-history', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    res.json({ success: true, expenses: getRestockExpenses(auth.storeCode) });
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const expenses = await executeTenantInventoryRead(ctx.storeCode, (sc) => getRestockExpenses(sc));
+    res.json({ success: true, expenses });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
 // Live order deduction (Cashier settle_bills OR manage_inventory, per-tenant idempotent)
-app.post('/api/inventory/pos-deduct', (req, res) => {
+app.post('/api/inventory/pos-deduct', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { allowedPermissions: ['settle_bills', 'manage_inventory'] });
-    if (!auth) return;
-    const result = deductOrderInventory(req.body?.order || req.body, auth.storeCode);
+    const ctx = guardInventoryRoute(req, res, { allowedPermissions: ['settle_bills', 'manage_inventory'] });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => deductOrderInventory(req.body?.order || req.body, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
 // Live food costing & real-time gross margin calculation
-app.get('/api/inventory/costing', (req, res) => {
+app.get('/api/inventory/costing', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    const costing = calculateDishCosting(auth.storeCode);
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const costing = await executeTenantInventoryRead(ctx.storeCode, (sc) => calculateDishCosting(sc));
     res.json({ success: true, costing });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
 // Central kitchen inter-outlet transfers
-app.get('/api/inventory/transfers', (req, res) => {
+app.get('/api/inventory/transfers', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    res.json({ success: true, transfers: getTransfers(auth.storeCode) });
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const transfers = await executeTenantInventoryRead(ctx.storeCode, (sc) => getTransfers(sc));
+    res.json({ success: true, transfers });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
-app.post('/api/inventory/transfers', (req, res) => {
+app.post('/api/inventory/transfers', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    const result = createTransfer(req.body || {}, auth.storeCode);
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => createTransfer(req.body || {}, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
-app.post('/api/inventory/transfers/:id/receive', (req, res) => {
+app.post('/api/inventory/transfers/:id/receive', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    const result = receiveTransfer(req.params.id, auth.storeCode);
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => receiveTransfer(req.params.id, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
 // Purchase Order (PO) management
-app.get('/api/inventory/purchase-orders', (req, res) => {
+app.get('/api/inventory/purchase-orders', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    res.json({ success: true, purchase_orders: getPurchaseOrders(auth.storeCode) });
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const purchase_orders = await executeTenantInventoryRead(ctx.storeCode, (sc) => getPurchaseOrders(sc));
+    res.json({ success: true, purchase_orders });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
-app.post('/api/inventory/purchase-orders', (req, res) => {
+app.post('/api/inventory/purchase-orders', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    const result = createPurchaseOrder(req.body || {}, auth.storeCode);
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => createPurchaseOrder(req.body || {}, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
-app.post(['/api/inventory/purchase-orders/:id/status', '/api/inventory/purchase-orders/:id'], (req, res) => {
+app.post(['/api/inventory/purchase-orders/:id/status', '/api/inventory/purchase-orders/:id'], async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    const result = updatePurchaseOrderStatus(req.params.id, req.body?.status, auth.storeCode);
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => updatePurchaseOrderStatus(req.params.id, req.body?.status, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
 // Predictive inventory forecasting & wastage
-app.get('/api/inventory/forecast', (req, res) => {
+app.get('/api/inventory/forecast', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    res.json({ success: true, forecast: getPredictiveForecast(auth.storeCode) });
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const forecast = await executeTenantInventoryRead(ctx.storeCode, (sc) => getPredictiveForecast(sc));
+    res.json({ success: true, forecast });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
-app.get('/api/inventory/wastage', (req, res) => {
+app.get('/api/inventory/wastage', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    res.json({ success: true, ...getWastageHistory(auth.storeCode) });
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const wasteData = await executeTenantInventoryRead(ctx.storeCode, (sc) => getWastageHistory(sc));
+    res.json({ success: true, ...wasteData });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
-app.post('/api/inventory/wastage', (req, res) => {
+app.post('/api/inventory/wastage', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
-    const result = logWastage(req.body || {}, auth.storeCode);
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => logWastage(req.body || {}, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
 // Speed & Efficiency (<15 min stock audit)
-app.post('/api/inventory/audit', (req, res) => {
+app.post('/api/inventory/audit', async (req, res) => {
   try {
-    const auth = guardRoute(req, res, { requiredPermission: 'manage_inventory' });
-    if (!auth) return;
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
     const entries = Array.isArray(req.body?.entries) ? req.body.entries : (Array.isArray(req.body) ? req.body : []);
-    const result = performStockAudit(entries, auth.storeCode);
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => performStockAudit(entries, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendInventoryError(res, err);
   }
 });
 
