@@ -115,7 +115,9 @@ flowchart TD
 | **Firestore Free/Blaze Quota Spike (`HTTP 429`)** | Cloud patch returns 429 during peak Friday night | Server caches 100% LWW state in Netlify Blobs / local persistent cache, keeps returning live data to all 10 devices, and automatically flushes dirty fields on first `200` recovery. |
 | **2 Staff Edit Same Table Simultaneously** | Server A adds Fries at `t=2000`; Server B has older `t=1500` snapshot | Server `mergeTableEntry()` applies LWW on `updatedAt`, unions `kotPrintedMap` max values, preserves earliest `priceSnapshotAt`, and prevents stale overwrites. |
 | **Cashier Opens Checkout While Waiter Adds Item** | Remote `ITEM ADDED` arrives while `#checkoutModal` is open | `syncTableUI()` updates `#checkoutTotal`, `#checkoutTotalItems`, `#checkoutAddonNoticeBanner`, and Cash change preview live in real time. |
-| **New App Version Deployed During Dinner Rush** | Service Worker installs updated assets | `js/sw-register.js` detects open `#checkoutModal` / `#kotModal` / `#editOrderModal` or in-flight sync and **defers reload** until transaction settles. |
+| **New App Version Deployed During Dinner Rush** | Service Worker installs updated assets (static `/version.json` + Network-First `index.html` in P2) | `js/sw-register.js` detects open `#checkoutModal` / `#kotModal` / `#editOrderModal` or in-flight sync and **defers reload** until idle, running silent boot cache/schema migration so devices **never** need manual "Clear Data" while keeping shop login & 24h shift intact. |
+| **Locked / Revoked Terminal Bypass Attempt** | Staff presses `Escape`, browser Back, backdrop click, or onboarding Skip on security overlay | P1 (`139eea2`) makes `#terminalLockOverlay`, `#loginOverlay`, `#staffProfileSelector`, `#deviceRevokedOverlay`, `#subscriptionRevokedOverlay`, and `#firstLoginPinModal` strictly non-dismissible; subscription checks fail closed on `503`/`429`. |
+| **Offline Checkout Culinary Stock Deduction** | Cashier settles order while cafe Wi-Fi is down | Order settles locally immediately and queues `/api/inventory/pos-deduct` into the offline retry queue, flushing to Firestore `/culinary/state` via CAS `updateTime` on reconnect. |
 | **Browser Popup Blocker Blocks Checkout WhatsApp** | `window.open(waUrl, '_blank')` returns `null` | Renders a persistent `#waFallbackToastHost` 1-tap green button (`Tap to open WhatsApp for Bill #XXXX`) isolated from `showToast()` clears for 12s. |
 | **Staff Fired / Phone Lost Mid-Shift** | Admin clicks Delete Staff or Revoke Device | Target device receives real-time snapshot -> `lockTerminalByRemote()` / `handleDeviceRevocation()` wipes local tenant data & locks screen immediately. |
 
@@ -138,6 +140,7 @@ Run these checks before committing to `main` or deploying to existing customer c
    ```
 2. **Core Feature, Cost Optimization & Security Regression Suites**:
    ```powershell
+   node scratch/test_p1_introspection_remediations.cjs
    node scratch/test_phase1_2_multidevice_sync.cjs
    node scratch/test_prod_fixes_1_2_3_5.cjs
    node scratch/test_fix4_legacy_otp_discovery.cjs

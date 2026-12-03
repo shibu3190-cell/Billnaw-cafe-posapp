@@ -1,6 +1,6 @@
 # BILLNAW CAFE POS — DATABASE SCHEMA SPECIFICATION
 
-> Target Engine: Google Cloud Firestore | Isolation: Multi-Tenant Scoped by Store Code (`storeCode` / `cafe_id`) | Version: 2.1.0 (`v4.5.1`)
+> Target Engine: Google Cloud Firestore (`asia-southeast1`, Named DB `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda`) | Isolation: Multi-Tenant Scoped by Store Code (`storeCode` / `cafe_id`) | Version: 2.2.0 (`v4.5.2`)
 
 > **Live Production vs. Target Spec Note:** Section 1 below reflects the active production Firestore hierarchy (`shops/{code}`, `cafes/{code}`, `clients/{code}` + `clients/_auth/users/{email}`), while Section 2 preserves the normalized TypeScript reference interfaces for each entity domain.
 
@@ -23,9 +23,9 @@ Production tenant data supports `shops/{storeCode}` (primary), `cafes/{cafe_id}`
   ├── devices/{deviceId}      # Approved terminals, active/revoked status, lastHeartbeat
   ├── staffSessions/{sessId}  # 24-hour shift locks & active terminal binding
   ├── quota/menu_scans        # Daily Gemini OCR scan usage counters & reset timestamps
-  ├── print_jobs/{jobId}      # Remote KOT / Bill print spooler queue
-  └── [Planned] culinary/*    # Durable Culinary Inventory (materials, recipes, purchase_orders, stock_logs;
-                              # lazy-loaded for Admin/Manager only, replacing in-memory Map)
+  ├── print_queue/{jobId}     # Remote KOT / Bill print spooler queue (live subcollection name)
+  └── culinary/state          # Durable Culinary Inventory (materials, subRecipes, recipes, POs, wastage,
+                              # transfers; CAS updateTime persisted in P1; lazy-loaded for Admin/Manager only)
 
 /clients/_auth/users/{email}  # Reverse index mapping ownerEmail -> storeCode for fast Fix #4 legacy recovery
 ```
@@ -33,7 +33,7 @@ Production tenant data supports `shops/{storeCode}` (primary), `cafes/{cafe_id}`
 Security guarantees (enforced identically by `firestore.rules` and `database/firestore.rules`):
 1. One store can never read or query another store's documents (`request.auth.token.cafe_id` / `storeCode` scoped).
 2. Staff terminals obtain short-lived RS256 Firebase Custom Tokens minted after device validation (`GET /api/auth/firebase-token`).
-3. Settled `invoices/{invId}` documents disallow client `DELETE` operations.
+3. Settled `invoices/{invId}` documents disallow client `DELETE` operations; Priority 2 updates `isWithinVoidWindow()` (in Git) to handle ISO-8601 string `created_at` values observed on live shop invoices and adds `/clients/{clientId}` coverage in `storage.rules`.
 
 ### 1.1 Media Offload & Multi-App Hub Isolation (Approved Migration Plan `2026-12-02`)
 - **Cloudflare R2 (`*.r2.dev`) Public Media Offload (Phase 3):** Currently `/api/food-images/upload` returns inline `data:image/` strings while `sanitizeMenuItemForStorage()` strips >2,048 chars back to Unsplash, and `profile.logo` (`<= 35.8 KB`) still sits inside `/shops/{storeCode}`. Under the migration plan, authenticated server uploads store WebP dish images & logos in R2 under non-guessable UUID keys (`/stores/{storeCode}/menu/{uuid}.webp`) and save only short `https://` URLs in Firestore—keeping private `/invoices` and `/reports` strictly inside Firestore.

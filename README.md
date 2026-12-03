@@ -1,22 +1,22 @@
 # Billnaw Cafe POS & Culinary Operations Manual
 
-This document provides a technical and operational overview of **Billnaw Cafe POS**, featuring a 6-hub navigation system (including Culinary Inventory), offline-first PWA support (`v4.5.1`), real-time Cloud Firestore synchronization, dual-target Express + Netlify Functions backend, loyalty/Khata CRM, AI menu scanning, and multi-device staff workflows.
+This document provides a technical and operational overview of **Billnaw Cafe POS**, featuring a 6-hub navigation system (POS, Tables, Menu, Reports, Customers/Khata, Culinary Inventory & Settings), offline-first PWA support (`v4.5.2` / `ASSET_VER = '3014'`), real-time Cloud Firestore synchronization, dual-target Express + Netlify Functions backend, 5-role multi-staff RBAC, AI menu scanning, and multi-device staff workflows.
 
-> For deep technical blueprints and current costing/architecture decisions, see [architecture.md](architecture.md), [workflow.md](workflow.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
+> For deep technical blueprints and current costing/architecture decisions, see [architecture.md](architecture.md), [workflow.md](workflow.md), [memory.md](memory.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ---
 
-## 1. Five-Hub Core Architecture
+## 1. Six-Hub Core Architecture
 
-The user interface is structured around 5 central operational hubs:
+The user interface is structured around 6 operational hubs (with secondary hubs grouped cleanly under **More** on mobile):
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                             ROYAL CAFE POS SHELL                            │
-├───────────────┬───────────────┬───────────────┬───────────────┬─────────────┤
-│ 📊 DASHBOARD  │ 👥 CUSTOMERS  │    🛒 POS     │   🍽️ MENU     │ ⚙️ SETTINGS │
-│  & Analytics  │   & Loyalty   │ (Default/Home)│ & Dish Manager│ & Team Mgt  │
-└───────────────┴───────────────┴───────────────┴───────────────┴─────────────┘
+┌───────────────────────────────────────────────────────────────────────────────────────────┐
+│                                 BILLNAW CAFE POS SHELL                                    │
+├──────────────┬──────────────┬──────────────┬──────────────┬──────────────┬────────────────┤
+│ 🛒 POS       │ 🪑 TABLES    │ 🍽️ MENU      │ 📊 REPORTS   │ 👥 CRM/KHATA │ 📦 CULINARY /  │
+│ (Home/Cart)  │ (Floor/KOT)  │ & AI OCR     │ & Z-Report   │ & Loyalty    │ ⚙️ SETTINGS    │
+└──────────────┴──────────────┴──────────────┴──────────────┴──────────────┴────────────────┘
 ```
 
 1. **📊 Dashboard & Analytics (`#dashboard`)**:
@@ -64,22 +64,25 @@ The user interface is structured around 5 central operational hubs:
 
 All store data syncs automatically across terminals and devices using Google Cloud Firestore with hardened tenant & email boundaries (`firestore.rules` and `database/firestore.rules`):
 
-- **Database ID**: `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda`
-- **Primary Store Scope**: `/shops/{shopId}` and `/cafes/{cafeId}` (tagged with `shopEmail` and `shopId`)
+- **Database ID**: `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda` (Region: `asia-southeast1`)
+- **Primary Store Scope**: `/shops/{shopId}` (active production), `/cafes/{cafeId}`, and `/clients/{shopId}` plus `/clients/_auth/users/{email}` reverse index
 
 ### Data Collections
 | Collection Path | Purpose |
 | :--- | :--- |
-| `/shops/{shopId}` & `/cafes/{cafeId}` | Store profile (name, logo, address, phone, FSSAI, GSTIN, UPI ID), tax settings, subscription status (`ACTIVE`, `PAUSED`, `RESUMED`, `REVOKED`). |
-| `/shops/{shopId}/menu` | Menu categories, dish details, pricing, GST rates, dietary tags, stock counts. |
-| `/shops/{shopId}/staff` | Authorized staff profiles (max 10/shop: `Admin`, `Cashier`, `Floor Server`, `Kitchen Chef`), temporary 4-digit onboarding OTPs, salted SHA-256 PIN hashes (`billnaw_pin_v2`). |
-| `/shops/{shopId}/sessions` | Real-time active cloud presence (`ONLINE`, `OFFLINE`, `REVOKED`), device binding, last-seen heartbeats, and remote terminal lock flags. |
-| `/shops/{shopId}/tables` | Real-time dine-in table states (`T1`, `T2`, ...), occupied item lists, and Delta-KOT print counters (`qtyKotPrinted`). |
-| `/shops/{shopId}/invoices` | Immutable settled customer tax invoices (30-day audit-logged `PAID -> VOID` transition; physical deletion forbidden). |
-| `/shops/{shopId}/printQueue` | Isolated remote KOT print queue (`jobType == 'KOT'`). |
+| `/shops/{shopId}` (Root Doc) | Store profile (name, logo, address, phone, FSSAI, GSTIN, UPI ID), `menu`, `categories`, `menuVersion`, `deletedMenuIds`, `customers`, `expenses`, `khata`, tax settings, and subscription status (`ACTIVE`, `PAUSED`, `RESUMED`, `REVOKED`). |
+| `/shops/{shopId}/tables/{tableId}` | Real-time dine-in table states (`T1`, `T2`, ...), occupied item lists, Delta-KOT print counters (`kotPrintedMap`), `addonAddedAt` glow telemetry, and `clearedAt` LWW guards. |
+| `/shops/{shopId}/invoices/{invId}` | Immutable settled customer tax invoices (audit-logged `PAID -> VOID` transition; physical deletion forbidden). |
+| `/shops/{shopId}/reports/{date}` | Pre-aggregated daily Z-report summaries (`YYYY-MM-DD`) and role-redacted Cashier Today Shift Summaries. |
+| `/shops/{shopId}/inventory_stock/levels` | High-frequency POS stock levels updated via Firestore `updateTime` CAS retries without triggering menu re-downloads. |
+| `/shops/{shopId}/menu_meta/version` | Lightweight version token triggering multi-device menu refresh only on actual catalog changes. |
+| `/shops/{shopId}/culinary/state` | Durable Culinary Inventory (raw materials, sub-recipes, dish recipes, POs, wastage, transfers) persisted in Firestore with CAS (`updateTime`) + offline `pos-deduct` queue (Admin/Manager only; `0` Waiter reads). |
+| `/shops/{shopId}/staff/{staffId}` | Authorized staff profiles (max 10/shop across 5 canonical roles: `Admin`, `Manager`, `Cashier`, `Floor Server`, `Kitchen Chef`), temporary 4-digit onboarding OTPs, salted SHA-256 PIN hashes (`billnaw_pin_v2`). |
+| `/shops/{shopId}/devices/{deviceId}` | Registered terminal audit records (`AUTHORIZED` / `REVOKED`) and last-seen heartbeats for 1-click Admin revocation. |
+| `/shops/{shopId}/staffSessions/{id}` & `/sessions/{id}` | Real-time 24h shift locks, active cloud presence (`ONLINE`, `OFFLINE`, `REVOKED`), and remote terminal lock flags. |
+| `/shops/{shopId}/print_queue/{jobId}` | Isolated remote KOT print queue (`jobType == 'KOT'`) for iOS / non-BLE Floor Server phones. |
 | `/shops/{shopId}/quota/menu_scans` | Monthly Gemini AI menu scan quota tracker (15 scans/month/shop with automatic `YYYY-MM` rollover and BYOK key masking). |
-| `/shops/{shopId}/expenses` | Daily operational expense vouchers with categories and payment methods. |
-| `/shops/{shopId}/customers` | Customer CRM records, Khata due ledger, loyalty points, and visit logs. |
+| `/clients/_auth/users/{email}` | Fast owner email -> `storeCode` reverse index (legacy OTP-only shops also fall back to `findExistingStoreByOwnerEmailREST`). |
 
 ---
 
@@ -155,7 +158,7 @@ The global `GEMINI_API_KEY` powers AI Menu OCR scanning and image synthesis.
 4. An automated thermal or PDF print preview is triggered.
 
 ### Staff Onboarding (4-Digit OTP -> Salted PIN) & Role-Based Access
-- **Up to 10 Staff Profiles per Shop**: Admin creates staff profiles (`Admin`, `Cashier`, `Floor Server`, `Kitchen Chef`) with an auto-generated 4-digit temporary OTP.
+- **Up to 10 Staff Profiles per Shop**: Admin creates staff profiles across 5 canonical roles (`Admin`, `Manager`, `Cashier`, `Floor Server`, `Kitchen Chef`) with an auto-generated 4-digit temporary OTP.
 - **Secondary Terminal Login**: Staff log into a secondary device using the shop email, select their profile from the picker, validate their 4-digit temporary OTP, and create their own private salted SHA-256 PIN (`#firstLoginPinModal`).
 - **Active Cloud Presence & Remote Revocation**: Admin views live staff status (`Active (Active now)`, `Offline (Active Xm ago)`, or `Inactive (Never Logged In)`). Removing a staff member immediately revokes their cloud session and locks their active POS terminal.
 - **Floor Server Bluetooth KOT Lock**: Floor Servers can access Settings solely to pair a Bluetooth thermal printer for KOT printing; all administrative settings tiles are shielded.

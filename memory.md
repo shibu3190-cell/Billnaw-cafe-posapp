@@ -7,7 +7,7 @@
 ## 1. 📌 Project Identity & Overview
 
 - **Project Name**: Billnaw Cafe POS & Culinary Management Suite
-- **Repository**: `https://github.com/shibu3190-cell/Billnaw-cafe-posapp.git` (Production: `main` | Service Worker: `v4.5.1` / `ASSET_VER = '3013'`)
+- **Repository**: `https://github.com/shibu3190-cell/Billnaw-cafe-posapp.git` (Production: `main` | Active Hardening Branch: `fix/p2-backend-hardening` stacked on `fix/p1-live-security-lockout-culinary` | Service Worker: `v4.5.2` / `ASSET_VER = '3014'`)
 - **Working Directory**: `c:\Users\abhij\OneDrive\Desktop\Billnaw-cafe-posapp-main`
 - **Default Local Port**: `http://localhost:5000` (Network host: `0.0.0.0:5000`)
 - **Primary Mission**: Deliver a lightning-fast, low-RAM-friendly, multi-device synced Cafe & Restaurant POS with integrated CRM, dual debt Khata ledger, culinary batching inventory telemetry, and AI-powered WhatsApp marketing.
@@ -463,6 +463,27 @@ Previously, the reports section offered a confusing toggle between cards and tab
     3. `server/inventory-service.js` (`Map`) must persist Culinary Inventory lazily to Firestore `/shops/{code}/culinary/*` (Admin/Manager only) alongside Cloud Run deployment (`server.js` also needs an explicit CORS allowlist).
     4. `service-worker.js:263` only caches `type === 'basic'` (update to cache R2 `cors` images); `js/dashboard.js:1250` requests `chart.umd.min.js?v=3012` instead of `3013`; runtime Firebase Storage SDK and FCM (`firebase-messaging`) are not currently wired in JS.
     5. Netlify cutover puts `GET /* -> 301` (`*.pages.dev`) **below** `/api/* -> Cloud Run 200` in `netlify.toml` and locks auto-builds (`0` credits) so cached Chrome PWA tabs finish in-flight `POST` requests while shops log in once via Email+OTP on `*.pages.dev`.
+
+---
+
+## 21. 🛡️ Priority 1 Completed (`139eea2`) & Locked Priority 2 Plan (`2026-12-03`)
+
+- **Priority 1 — Live Security, Lockout, Polling, Photo Loss & Culinary Firestore (`fix/p1-live-security-lockout-culinary`, commit `139eea2`, `v4.5.2` / `ASSET_VER = '3014'`)**:
+  - **Non-Dismissible Security Overlays (`app.js`, `js/shop-auth.js`, `js/staff.js`, `index.html`)**: Blocked backdrop clicks, `Escape`/Back key dismissal, and onboarding "Skip" buttons on `#terminalLockOverlay`, `#loginOverlay`, `#staffProfileSelector`, `#deviceRevokedOverlay`, `#subscriptionRevokedOverlay`, and `#firstLoginPinModal`.
+  - **Fail-Closed Subscription Checks (`server/subscription-service.js`, `js/shop-auth.js`)**: Subscription verification fails closed on Firestore `503`/`429` or malformed responses instead of silently granting `ACTIVE`; blocks operational tabs while revoked/paused.
+  - **Polling & Chart.js Cache Parity (`js/core.js`, `js/dashboard.js`, `service-worker.js`, `public/sw.js`, `index.html`)**: Aligned `chart.umd.min.js?v=3014`, bumped `SW` to `v4.5.2` / `ASSET_VER = '3014'`, and preserved uploaded menu photos safely without silent Unsplash clobbering.
+  - **Durable Culinary Inventory Firestore Persistence (`server/inventory-service.js`, `server.js`, `netlify/functions/api.js`, `js/culinary_inventory.js`, `js/pos.js`)**: Migrated volatile in-memory `tenantInventoryStores` `Map` to tenant-scoped Firestore `/shops|cafes|clients/{code}/culinary/state` via `executeTenantInventoryRead()` and CAS (`updateTime`) `executeTenantInventoryMutation()`, with offline-queued `/api/inventory/pos-deduct` flushes on reconnect.
+  - **Verification**: `npm run build` (`style.css` `231.7 KB`), `scratch/test_p1_introspection_remediations.cjs` (**18/18 PASS**), full **58-script `npm test` PASS**, `npm run test:refactor` PASS, `449` JS files `node --check` PASS, `SW_PARITY: MATCH`, `RULES_PARITY: MATCH`, `CLOSE_BTN_COUNT: 26`, and dual `code-reviewer` + `security-reviewer` `APPROVE`.
+- **Live Infrastructure Audit Findings (`2026-12-03`, Read-Only)**:
+  - **Production Database (`abhi-pro-cafe-pos`)**: Named Firestore DB `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda` in `asia-southeast1` with **5 active real stores** in `shops/*` (`SHOP-AMBEROAK-9AE7`, `SHOP_ABHIJITMODAK`, `SHOP_BAPI92HALDER`, `SHOP-B89E1EFC`, `PRO-CAFESK-0441`; `cafes` empty). `SHOP-B89E1EFC` and `PRO-CAFESK-0441` are NOT in `clients/_auth/users`, confirming legacy `findExistingStoreByOwnerEmailREST` discovery MUST stay intact.
+  - **Real Subcollections**: `devices`, `inventory_stock`, `invoices`, `menu_meta`, `print_queue` (not `print_jobs`/`printQueue`), `quota`, `sessions`, `staff`, `staffSessions`, `tables`, plus `culinary/state` (P1).
+  - **Live Bugs & Cost Drivers Identified**: (1) Live invoices store `created_at` as an ISO-8601 string, breaking `isWithinVoidWindow()` (`created_at is timestamp`) in deployed `firestore.rules`; (2) `storage.rules` covers `/shops/*` & `/cafes/*` but omits `/clients/*`; (3) App version is hardcoded to `3.0.0` / `2.4.0` in 6 files; (4) Netlify 24h metrics showed `1,885` `api` invocations (`p50=1.1s`, `p75=3.17s` due to `us-east-1` <-> `asia-southeast1`), `179` calls to `/api/version`, `92` calls to `/api/ai/quota`, and `54` commits to `main` in 14 days with no `netlify.toml` `ignore` rule.
+- **Locked Priority 2 Plan (`fix/p2-backend-hardening`, 4 `/grill-me` Decisions Confirmed)**:
+  1. **Auth Safety (Q1)**: Fail-closed **both** `JWT_SECRET` and `REQUIRE_SIGNED_STAFF_TOKEN` immediately in production (active devices re-enter 4-digit staff PIN once after deploy; verify `JWT_SECRET` is set in Netlify site env vars before merging to `main`).
+  2. **Auto-Version & Zero-"Clear Data" Updates (Q2)**: Single-source `package.json` version -> build-generated static `/version.json` (`0` function invocations) + auto-sync UI badges/SW; Network-First `index.html` in SW + precache 18 missing `/src/**/*.js` files; silent boot cache/schema migration + non-intrusive "Update Ready" banner that auto-applies only when idle (never interrupts checkout/KOT; keeps shop login & 24h shift intact).
+  3. **Branching & Netlify Credit Reduction (Q3)**: Implement & commit all P2 changes on `fix/p2-backend-hardening` (keeping `main` untouched for ONE combined deploy); add `netlify.toml` `ignore` rule for docs/tests; lazy-load `/api/ai/quota` only on Menu/Settings; remove duplicate 12s `/api/version` polling.
+  4. **Cloud Run Readiness & Firebase Rules (Q4)**: Fix `isProductionRuntime()` for Cloud Run (`K_SERVICE`), `trust proxy`, explicit CORS allowlist, `keepAliveTimeout`/`headersTimeout`, `12mb` JSON limit, `/api/*` 404 JSON, `no-store` on `/sw.js`, `api.js` `isBase64Encoded`, gate `/api/print/network` behind `ENABLE_LAN_PRINTER_PROXY=true`, validate `handleSheetsRelay`, wire `RESEND_API_KEY` + SMTP timeouts, persist `revokedTokenHashes`/`reportTokens`, async `pbkdf2`/disk writes, remove sync `bundleStylesheets()` from prod boot. Update `firestore.rules` (ISO-string `created_at` void window), `database/firestore.rules`, and `storage.rules` (`/clients/*`) in Git only (deploy later; leave live Firestore test docs untouched).
+
 
 
 
