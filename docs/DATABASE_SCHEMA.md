@@ -1,6 +1,6 @@
 # BILLNAW CAFE POS — DATABASE SCHEMA SPECIFICATION
 
-> Target Engine: Google Cloud Firestore (`asia-southeast1`, Named DB `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda`) | Isolation: Multi-Tenant Scoped by Store Code (`storeCode` / `cafe_id`) | Version: 2.2.0 (`v4.5.2`)
+> Target Engine: Google Cloud Firestore (`asia-southeast1`, Named DB `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda`) | Isolation: Multi-Tenant Scoped by Store Code (`storeCode` / `cafe_id`) | Version: 2.3.0 (`v4.5.4` / `ASSET_VER = '3016'`)
 
 > **Live Production vs. Target Spec Note:** Section 1 below reflects the active production Firestore hierarchy (`shops/{code}`, `cafes/{code}`, `clients/{code}` + `clients/_auth/users/{email}`), while Section 2 preserves the normalized TypeScript reference interfaces for each entity domain.
 
@@ -13,7 +13,8 @@ Production tenant data supports `shops/{storeCode}` (primary), `cafes/{cafe_id}`
 ```text
 /shops/{storeCode}  (also mirrored / resolved for cafes/{cafe_id}, clients/{storeCode})
   ├── (root doc)              # Store config, ownerEmail, normalizedOwnerEmail, settings, menu, customers,
-  │                           # expenses, categories, loyalty; dual-write legacy tables/history to be phased out
+  │                           # expenses, categories, loyalty, kots (capped at 50, server-side LWW merged);
+  │                           # dual-write legacy tables/history to be phased out after v4.5.4+
   ├── tables/{tableId}        # Individual table states (status, cart, kotSentCount, addonBannerAck, updatedAt)
   ├── invoices/{invId}        # Immutable settled billing ledger & item totals
   ├── reports/{date}          # Daily operational aggregates & Z-report summaries
@@ -23,7 +24,7 @@ Production tenant data supports `shops/{storeCode}` (primary), `cafes/{cafe_id}`
   ├── devices/{deviceId}      # Approved terminals, active/revoked status, lastHeartbeat
   ├── staffSessions/{sessId}  # 24-hour shift locks & active terminal binding
   ├── quota/menu_scans        # Daily Gemini OCR scan usage counters & reset timestamps
-  ├── print_queue/{jobId}     # Remote KOT / Bill print spooler queue (live subcollection name)
+  ├── print_queue/{jobId}     # Remote KOT-only print relay queue (jobType == 'KOT'; billing keys forbidden at rules + consumer)
   └── culinary/state          # Durable Culinary Inventory (materials, subRecipes, recipes, POs, wastage,
                               # transfers; CAS updateTime persisted in P1; lazy-loaded for Admin/Manager only)
 
@@ -33,7 +34,7 @@ Production tenant data supports `shops/{storeCode}` (primary), `cafes/{cafe_id}`
 Security guarantees (enforced identically by `firestore.rules` and `database/firestore.rules`):
 1. One store can never read or query another store's documents (`request.auth.token.cafe_id` / `storeCode` scoped).
 2. Staff terminals obtain short-lived RS256 Firebase Custom Tokens minted after device validation (`GET /api/auth/firebase-token`).
-3. Settled `invoices/{invId}` documents disallow client `DELETE` operations; Priority 2 updates `isWithinVoidWindow()` (in Git) to handle ISO-8601 string `created_at` values observed on live shop invoices and adds `/clients/{clientId}` coverage in `storage.rules`.
+3. Settled `invoices/{invId}` documents disallow client `DELETE` operations; **deployed live (`2026-12-07`)** `firestore.rules` == `database/firestore.rules` enforces `isWithin30DayEditWindow()` + `isIsoDateStringWithin30Days()` (supporting ISO-8601 `created_at` strings & numeric timestamps) and `isValidInvoiceCreate()` date upper bounds, while **deployed live (`2026-12-07`)** `storage.rules` == `database/storage.rules` covers `/cafes/{cafeId}`, `/shops/{shopId}`, and `/clients/{clientId}` (`id != '_auth'`) with `isReservedFolder()` blocking OR-semantics bypass on `invoices`/`logos`/`reports`.
 
 ### 1.1 Media Offload & Multi-App Hub Isolation (Approved Migration Plan `2026-12-02`)
 - **Cloudflare R2 (`*.r2.dev`) Public Media Offload (Phase 3):** Currently `/api/food-images/upload` returns inline `data:image/` strings while `sanitizeMenuItemForStorage()` strips >2,048 chars back to Unsplash, and `profile.logo` (`<= 35.8 KB`) still sits inside `/shops/{storeCode}`. Under the migration plan, authenticated server uploads store WebP dish images & logos in R2 under non-guessable UUID keys (`/stores/{storeCode}/menu/{uuid}.webp`) and save only short `https://` URLs in Firestore—keeping private `/invoices` and `/reports` strictly inside Firestore.
@@ -183,7 +184,8 @@ interface InvoiceDocument {
 }
 ```
 
-### 2.5. Kitchen Order Ticket (`/cafes/{cafe_id}/kot/{kot_id}`)
+### 2.5. Kitchen Order Ticket (`/cafes/{cafe_id}/kot/{kot_id}` — Reference Interface)
+> **Live Production Storage Note:** Active KDS KOTs are currently persisted in `localStorage.billnaw_active_kots` and root `/shops/{storeCode}.kots` (capped at 50, server-side LWW merged by `kot_id` in `server/sync-service.js`), while remote waiter-to-cashier print jobs use `/shops/{storeCode}/print_queue/{jobId}`. Dedicated `/kots` subcollection listeners are tracked in Priority 4.
 ```typescript
 interface KotDocument {
   kot_id: string;               // UUIDv4
@@ -235,7 +237,9 @@ interface RecipeDocument {
 
 ---
 
-## 3. FIRESTORE SECURITY RULES ARCHITECTURE
+## 3. FIRESTORE & STORAGE SECURITY RULES ARCHITECTURE (LIVE DEPLOYED `2026-12-07`)
+
+> **Authoritative Deployed Files:** [firestore.rules](../firestore.rules) (`== database/firestore.rules`, deployed to named DB `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda`) and [storage.rules](../storage.rules) (`== database/storage.rules`, deployed to `abhi-pro-cafe-pos.firebasestorage.app`). Both cover `/shops/{storeId}`, `/cafes/{cafeId}`, and `/clients/{clientId}` while blocking `_auth`, enforcing `preservesOwnerEmailOnUpdate()`, `isValidInvoiceCreate()`, `isWithin30DayEditWindow()` (`isIsoDateStringWithin30Days()`), KOT-only `print_queue` (`hasNoBillingFields()`), and Storage `isReservedFolder()` anti-OR-bypass rules. The snippet below is the simplified conceptual baseline:
 
 ```javascript
 rules_version = '2';

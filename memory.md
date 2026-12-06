@@ -7,7 +7,7 @@
 ## 1. 📌 Project Identity & Overview
 
 - **Project Name**: Billnaw Cafe POS & Culinary Management Suite
-- **Repository**: `https://github.com/shibu3190-cell/Billnaw-cafe-posapp.git` (Production: `main` | Active Hardening Branch: `fix/p2-backend-hardening` stacked on `fix/p1-live-security-lockout-culinary` | Service Worker: `v4.5.3` / `ASSET_VER = '3015'`)
+- **Repository**: `https://github.com/shibu3190-cell/Billnaw-cafe-posapp.git` (Production `main` LIVE at `v4.5.4` / `ASSET_VER = '3016'`, commit `19878d4` — P1 + P2 + Cashier Cloud KOT fix merged & Firebase `firestore.rules` + `storage.rules` deployed live)
 - **Working Directory**: `c:\Users\abhij\OneDrive\Desktop\Billnaw-cafe-posapp-main`
 - **Default Local Port**: `http://localhost:5000` (Network host: `0.0.0.0:5000`)
 - **Primary Mission**: Deliver a lightning-fast, low-RAM-friendly, multi-device synced Cafe & Restaurant POS with integrated CRM, dual debt Khata ledger, culinary batching inventory telemetry, and AI-powered WhatsApp marketing.
@@ -62,8 +62,8 @@ Any modification to this codebase must strictly preserve the following four syst
 - Responsive changes across viewport breakpoints (`320px`, `640px`, `900px`, `1080px`, `1200px`) must rely exclusively on CSS Media Queries and toggled classes.
 
 ### Invariant 4: 100% Automated Test Suite Pass Rate & Firestore Rules Binary Parity
-- `firestore.rules` and `database/firestore.rules` must remain **100% byte-for-byte identical** (`cmd /c fc /b firestore.rules database\firestore.rules`).
-- Running `npm test` (CSS bundle + all **57** automated regression suites under `scratch/`) must pass with **0 errors**.
+- `firestore.rules` == `database/firestore.rules` and `storage.rules` == `database/storage.rules` must remain **100% byte-for-byte identical** (`cmd /c fc /b firestore.rules database\firestore.rules` & `cmd /c fc /b storage.rules database\storage.rules`).
+- Running `npm test` (CSS bundle + all **60** automated regression suites under `scratch/`) must pass with **0 errors**.
 - Running `npm run test:refactor` (`test_phase3_core_backbone.cjs`, `test_phase4_features.cjs`, `test_phase5_packaging.cjs`) must pass with **0 errors**.
 
 ---
@@ -178,6 +178,10 @@ The `#customers` view unifies customer management into 3 clean segmented tabs:
 | [`js/settings.js`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/js/settings.js) | Store profile, subscription tiers, cashier PIN management, cloud sync status, store reset |
 | [`server/auth-service.js`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/server/auth-service.js) | Email + OTP generation, verification, password hashing, session tokens, Demo POS mode |
 | [`server/gemini-service.js`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/server/gemini-service.js) | Gemini API interface for menu OCR digitization and gourmet food photography prompt expansion |
+| [`src/core/platform-bridge.js`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/src/core/platform-bridge.js) | Dual thermal printer bridge (BLE/USB/Serial/Network/System Dialog), ESC/POS generator, Cloud KOT `print_queue` producer/leasing/completion (`ServiceResult` envelope) |
+| [`src/features/kot/kot.service.js`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/src/features/kot/kot.service.js) | KDS active KOT reconciliation, unique sequential `KOT-TBL-*` numbering, and status transitions |
+| [`scripts/sync-version.cjs`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/scripts/sync-version.cjs) | Single-source version & `ASSET_VER` sync (`package.json` → `version.json`, `service-worker.js`, `public/sw.js`, `index.html`, `js/dashboard.js`, `js/shop-auth.js`) |
+| [`version.json`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/version.json) | Static CDN version manifest (`0` serverless invocations; `no-store` cache header) |
 | [`architecture.md`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/architecture.md) | Authoritative system architecture, sync/LWW rules, RBAC matrix, modal z-index ladder, device performance budget & feature-adjustment guide |
 | [`workflow.md`](file:///c:/Users/abhij/OneDrive/Desktop/Billnaw-cafe-posapp-main/workflow.md) | End-to-end single-device & 10-device workflows, full Login-to-Invoice CRUD matrix, device/network stress playbook & release QA checklist |
 
@@ -187,11 +191,11 @@ The `#customers` view unifies customer management into 3 clean segmented tabs:
 
 Run these commands from PowerShell in `c:\Users\abhij\OneDrive\Desktop\Billnaw-cafe-posapp-main`:
 
-### 1. Canonical Full Test Suite (12 Suites, 313 Tests)
+### 1. Canonical Full Test Suite (CSS Bundle + 60 Suites)
 ```powershell
 npm test
 ```
-*Expected Result*: Exits with code 0; all 12 suites pass with 0 failures.
+*Expected Result*: Exits with code 0; CSS bundle + all 60 regression suites pass with 0 failures.
 
 ### 2. Consolidated Hub E2E Suite (100 Tests)
 ```powershell
@@ -488,9 +492,22 @@ Previously, the reports section offered a confusing toggle between cards and tab
      - **Spot Manager Override Tab Bypass (`js/settings.js`)**: Pass explicit verified override bypass into `switchTabDirect()` so approved Admin/Manager PIN overrides actually open restricted tabs instead of bouncing with `"Access restricted"`.
      - **Cashier Spot-Override VOID Token (`js/dashboard.js`, `js/staff.js`, `server/auth-service.js`)**: Mint a short-lived signed supervisor override token on Manager/Admin PIN approval so Cashier spot-override VOID syncs cleanly to Firestore without HTTP `403` split-brain.
      - **Expanded Update Idle Guard (`js/sw-register.js`)**: Guard open Menu/Customer/Staff/Expense/Settings modals, PIN/auth overlays, and focused inputs in `_isPosTransactionActive()` so background updates never interrupt active data entry.
-- **Priority 2 Completion & Verification (`fix/p2-backend-hardening`, `v4.5.3` / `ASSET_VER = '3015'`, `2026-12-06`)**:
-  - **Implemented All P2-A → P2-F Deliverables**: Fail-closed `JWT_SECRET` & `REQUIRE_SIGNED_STAFF_TOKEN` in production (including Cloud Run `K_SERVICE`), `trust proxy` + explicit CORS allowlist (`server.js`), Manager Full Reports + Daily Z-Report statements + RBAC parity, `switchTabDirect` verified override bypass, least-privilege 5-min `elevateVoid` supervisor token with `allowVoidOnly` financial immutability & non-refreshable guard, Cloud Run keep-alive timeouts + `12mb` JSON limit + `/api/*` JSON 404 + `no-store` SW/`/version.json` + gated `/api/print/network` + `relayGoogleSheetsAction` validation + `isBase64Encoded` + RFC 5322 `RESEND_API_KEY`/SMTP timeouts + atomic tmp+rename disk persistence (`auth_store.json`, `report_tokens`), `netlify.toml` docs/tests build-ignore + lazy `/api/ai/quota`, single-source `package.json` → `scripts/sync-version.cjs` → static `/version.json`, all 43 `/src/**/*.js` precached in byte-identical `service-worker.js` == `public/sw.js`, silent boot migration + `<24h` shift preservation + idle-only update banner, Git-only `firestore.rules` == `database/firestore.rules` (ISO-string `created_at` void window + create upper bounds) & `storage.rules` == `database/storage.rules` (`/clients/{clientId}`), non-prod `bundleStylesheets`, async `hashPasswordAsync`, and `npm audit fix` (`0` vulnerabilities).
-  - **Verification**: `npm run build` (`style.css` `231.7 KB`, `v4.5.3`/`3015`), `scratch/test_p2_hardening_rbac_and_updates.cjs` (**19/19 PASS**), full **59-script `npm test` PASS** (`0` failures), `npm run test:refactor` (**62/62 PASS**), `npm audit` (**0 vulnerabilities**), `firebase_validate_security_rules` (`OK: No errors detected.` for both `firestore.rules` and `storage.rules`), `SW_PARITY=True`, `RULES_PARITY=True`, `STORAGE_RULES_PARITY=True`, `CLOSE_BTN_COUNT=26`, `CSS_BRACES=1666/1666`, and dual `code-reviewer` + `security-reviewer` **`APPROVE`**. (`main` untouched at `20b349a` pending user approval for ONE combined merge/deploy.)
+- **Priority 2 Completion & Production Merge (`6783719` → `19878d4` on `main`, `2026-12-06` / `2026-12-07`)**:
+  - **Implemented & Merged All P2-A → P2-F Deliverables**: Fail-closed `JWT_SECRET` & `REQUIRE_SIGNED_STAFF_TOKEN` in production (including Cloud Run `K_SERVICE`), `trust proxy` + explicit CORS allowlist (`server.js`), Manager Full Reports + Daily Z-Report statements + RBAC parity, `switchTabDirect` verified override bypass, least-privilege 5-min `elevateVoid` supervisor token with `allowVoidOnly` financial immutability & non-refreshable guard, Cloud Run keep-alive timeouts + `12mb` JSON limit + `/api/*` JSON 404 + `no-store` SW/`/version.json` + gated `/api/print/network` + `relayGoogleSheetsAction` validation + `isBase64Encoded` + RFC 5322 `RESEND_API_KEY`/SMTP timeouts + atomic tmp+rename disk persistence (`auth_store.json`, `report_tokens`), `netlify.toml` docs/tests build-ignore + lazy `/api/ai/quota`, single-source `package.json` → `scripts/sync-version.cjs` → static `/version.json`, all 43 `/src/**/*.js` precached in byte-identical `service-worker.js` == `public/sw.js`, silent boot migration + `<24h` shift preservation + idle-only update banner, non-prod `bundleStylesheets`, async `hashPasswordAsync`, and `npm audit fix` (`0` vulnerabilities).
+  - **Firebase Rules Deployed Live (`2026-12-07`, Project `abhi-pro-cafe-pos`)**:
+    - **`firestore.rules` == `database/firestore.rules` DEPLOYED LIVE** (`Job ID: 1796584635988`, `Status: success`, `100%`) to named DB `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda` — enforces ISO-8601 `created_at` & int `timestamp` 30-day void window (`isWithin30DayEditWindow`, `isIsoDateStringWithin30Days`), create date upper bounds (`isValidInvoiceCreate`), KOT-only `print_queue` (`hasNoBillingFields`), and `_auth` block.
+    - **`storage.rules` == `database/storage.rules` DEPLOYED LIVE** (`Job ID: 1796584859604`, `Status: success`, `100%`) to bucket `abhi-pro-cafe-pos.firebasestorage.app` — covers `/cafes/{cafeId}`, `/shops/{shopId}`, and `/clients/{clientId}` (`id != '_auth'`), AND adds `isReservedFolder(segment)` excluding `['menu', 'logos', 'invoices', 'reports']` from general tenant fallback to close the Firebase Rules OR-semantics bypass.
+
+---
+
+## 22. 🖨️ `v4.5.4` (`ASSET_VER = '3016'`, Commit `19878d4`) — Cashier Cloud KOT Print Relay & LWW Sync Fix (`2026-12-07`)
+
+- **Root Cause (Observed Live on `SHOP_ABHIJITMODAK/print_queue`)**: `ThermalPrinterBridge.dispatchToPrinterSlot()` returns `ServiceResult` (`{ data: { printed: true, method, slot }, error: null }`, **no `.success` field**), causing `processCloudKotJob()` (`js/pos.js`) to always fail with `"Dispatch returned failure"` and re-queue/loop KOTs; `SYSTEM_DIALOG` Cashier stations also skipped `executeHtmlPrint('print-kot')`, `clearTable()` did not sync cancelled `kots` to Firestore, and synthetic `KOT-TBL-*` entries duplicated `KOT #73`.
+- **Fixes Merged Live to `main` (`19878d4`)**:
+  - **`js/pos.js`**: Fixed `ServiceResult` checks (`!res.error && res.success !== false && res.data?.printed === true`) across `processCloudKotJob()`, `pairPrinterSlot()` (USB), `testPrinterSlot()`, and `sendKotToPrinter()`; extracted shared XSS-safe `populateKotPrintDom()` (`.textContent` + `safeEsc` + `Number()` qty coercion) and triggered `executeHtmlPrint('print-kot')` for `SYSTEM_DIALOG` / `BROWSER_DIALOG` relayed KOTs; honored `singlePrinterMode`, `bridge.isPrinterReady()`, hardware `skipBrowserFallback`, `slot1.serialPort`, and consumer-side non-KOT/billing payload rejection; updated `clearTable()` with case-insensitive `table_id`/`tableNo` matching and immediate 50-capped `persistKots()` sync.
+  - **`server/sync-service.js`**: Replaced blind `fieldsToPatch.kots = payload.kots` overwrite with server-side LWW `kots` merge by `kot_id`/`id`/`kotId` (terminal `SERVED`/`CANCELLED` priority + recency LWW, capped at 50).
+  - **`src/features/kot/kot.service.js` & `index.html`**: Fixed `getActiveKOTs()` sequential `kotDisplayNo` numbering across successive calls and removed `?v=` from `./src/core/platform-bridge.js` in `index.html` for a single shared ESM singleton.
+  - **Verification**: `scratch/test_cashier_kot_print_relay_fix.cjs` (**9/9 PASS**), `scratch/test_adversarial_m3_iter2_stress.cjs` (**21/21 PASS**), full **60-script `npm test` PASS**, `npm run test:refactor` (**62/62 PASS**), live production probe (`https://billnawcafepos.netlify.app/version.json` → `4.5.4`, `/api/health` → `ok`), and dual `code-reviewer` + `security-reviewer` **`APPROVE`**.
 
 
 

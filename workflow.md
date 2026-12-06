@@ -18,7 +18,7 @@ flowchart TD
 
     L7 --> M1["5. Menu & Catalog Ready\n(Add / Edit / Delete / AI OCR Scan / Stock Sync)"]
     L7 --> O1["6. Select Table (POS Strip or Tables Page)\nAdd Items (Windowed 200+ Grid, Frozen Price Snapshot)"]
-    O1 --> K1["7. Print / Save KOT\n(Delta-KOT -> BLE Printer / Cloud Relay / KDS)\nTable = Normal KOT"]
+    O1 --> K1["7. Print / Save KOT\n(Delta-KOT -> BLE / USB / Cloud Relay + SYSTEM_DIALOG HTML / KDS)\nTable = Normal KOT"]
     K1 --> K2{"Add-On Item Taken?"}
     K2 -->|"Yes (+new dish or +qty)"| K3["Table Glows Yellow: ITEM ADDED\n(POS + Tables View + Cashier Toast, No Bell)\nClears BILL READY if set"]
     K3 -->|"Deducted back OR Add-On KOT Printed"| K1
@@ -89,7 +89,7 @@ flowchart TD
 | **Deduct Add-On Back to Printed Qty** | Admin, Manager, Cashier, Floor Server | Reverts immediately to normal `.kot` | Clears `addonAddedAt/By/Item`, decrements add-on KOTs newest-first without inflating sibling items | Deleting a printed item down to 0 prunes it from `kotPrintedMap` across client & server so re-adding it later properly triggers `ITEM ADDED` + Delta-KOT. |
 | **Print Add-On KOT** | Admin, Manager, Cashier, Floor Server | Reverts immediately to normal `.kot` | Prints ONLY delta (`qty - qtyKotPrinted`), updates `kotPrintedMap`, clears `addonAddedAt` | Prevents duplicate kitchen preparation of already-printed dishes. |
 | **Mark `Ready for Billing`** | Floor Server (or Staff) | **Orange Pulsing `BILL READY`** | Fires **Audio Bell + Toast** on Cashier/Admin/Manager (`triggerBillingReadyAlert`) | Un-KOTed counter items marked `BILL READY` stay `BILL READY` (never falsely overridden by `ITEM ADDED`). |
-| **Transfer / Clear Table / Day Rollover** | Cashier, Manager, Admin | Vacated table resets to `empty` (`VACANT`) | Stamps `clearedAt`, clears `items`, `kotPrintedMap`, `addonAdded*`, `readyForBilling*` | `clearedAt` LWW guard prevents lagging devices from resurrecting cleared/settled tables. |
+| **Transfer / Clear Table / Day Rollover** | Cashier, Manager, Admin | Vacated table resets to `empty` (`VACANT`) | Stamps `clearedAt`, clears `items`, `kotPrintedMap`, `addonAdded*`, `readyForBilling*`, cancels matching `billnaw_active_kots` (case-insensitive) & syncs via `persistKots()` into server-side LWW `kots` merge | `clearedAt` LWW guard prevents lagging devices from resurrecting cleared/settled tables; server-side LWW `kots` merge prevents clobbering concurrent new KOTs from other tables. |
 
 ### 3.4 Checkout, Settlement, Printing, WhatsApp & Reports CRUD
 
@@ -100,7 +100,7 @@ flowchart TD
 | **View Invoice Details (Reports / Total Orders)** | Admin, Manager (Full Reports); Cashier (Today Shift Summary; Full via Admin/Manager PIN) | Clicking underlined `#BillNo` or card opens `#billInvoiceModal` **ON TOP** (`z-index: 1000022 > 1000015`) | Reads live `orderHistory` (plus `loadOlderInvoicesFromCloud()` for >50 bills) | `Escape` & Back button dismiss modals strictly top-down (`#waBillPhoneModal` -> `#billInvoiceModal` -> `#ordersLogModal`). |
 | **WhatsApp Share from Reports / Invoice** | Admin, Manager, Cashier | If phone exists -> opens `wa.me/{phone}` immediately; if walk-in -> opens `#waBillPhoneModal` (`Save & Send` or `Pick Contact`) | Persists `customerPhone`, `whatsappSharedAt`, `whatsappShareCount` to root `history` & `/invoices/{invId}` (`updateMask`) | **RBAC-Safe**: Server allows Cashier to backfill missing phone & share telemetry while keeping financial fields immutable and blocking stale phone overwrites or VOID bill sharing. |
 | **Edit Settled Invoice** | Admin, Manager (Cashier requires Supervisor PIN) | Updates `items`, `rawItems`, `paymentMode`, `amount`, increments `editVersion++` | LWW `editVersion` beats clock skew across all devices | Non-supervisor attempts rejected with HTTP `403` on backend. |
-| **Void Settled Invoice** | Admin, Manager (Cashier via signed Supervisor PIN override in P2) | Marks `status: 'VOID'`, records `void_audit`, excludes from revenue KPIs | Permanent `VOID` tombstone synced with `updateMask` to `/invoices/{invId}` (P2 mints short-lived supervisor override token so Cashier spot-override VOID never fails with HTTP `403`) | Cannot be un-voided by lagging devices; refused on WhatsApp share. |
+| **Void Settled Invoice** | Admin, Manager (Cashier via signed 5-min `elevateVoid` Supervisor PIN override) | Marks `status: 'VOID'`, records `void_audit`, excludes from revenue KPIs | Permanent `VOID` tombstone synced with `updateMask` to `/invoices/{invId}` using least-privilege `allowVoidOnly` token (rolls back cleanly if offline/rejected) | Cannot be un-voided by lagging devices; financial fields stay immutable; refused on WhatsApp share. |
 | **Add / Delete Expense & Khata Payment** | Admin, Manager (Khata payments: Cashier+) | Updates KPI net profit & customer/supplier balance | Synced via `dispatchBackendStoreSync` + IDB | Stored safely offline when network drops. |
 
 ---
@@ -110,12 +110,12 @@ flowchart TD
 | Real-World Condition | What Happens in Billnaw POS | Built-In Safeguard |
 |---|---|---|
 | **Old 2 GB RAM Android Phone + 220+ Menu Items** | Menu renders smoothly without freezing or OOM crash | Windowed DOM slicing (max 36 initial mobile cards), in-place `+`/`-` DOM patching, `backdrop-filter: none`, static zero-repaint golden `ITEM ADDED` glow (`<=640px`). |
-| **iPhone / iOS Safari Floor Server (No Web Bluetooth)** | Waiter takes order & taps Print KOT | Automatically detects missing BLE printer -> prompts **Cloud KOT Relay** -> queues job to Counter Cashier's paired BLE printer (rolls back cleanly if cancelled). |
+| **iPhone / iOS Safari Floor Server (No Web Bluetooth)** | Waiter takes order & taps Print KOT | Automatically detects missing BLE printer -> prompts **Cloud KOT Relay** -> queues KOT-only job to Counter Cashier's station (`processCloudKotJob()` validates `ServiceResult`, honors `singlePrinterMode`/`isPrinterReady`, prints via BLE/USB/Serial or `SYSTEM_DIALOG` HTML via `populateKotPrintDom` + `executeHtmlPrint('print-kot')`, and rolls back cleanly if cancelled). |
 | **Sudden Cafe Wi-Fi Drop Mid-Checkout** | Cashier taps Pay & Print while offline | Bill settles locally immediately with monotonic bill #, toast confirms `"saved locally (Offline — will auto-sync)"`, table clears, and `online` listener flushes queue with backoff bypass on reconnect. |
 | **Firestore Free/Blaze Quota Spike (`HTTP 429`)** | Cloud patch returns 429 during peak Friday night | Server caches 100% LWW state in Netlify Blobs / local persistent cache, keeps returning live data to all 10 devices, and automatically flushes dirty fields on first `200` recovery. |
 | **2 Staff Edit Same Table Simultaneously** | Server A adds Fries at `t=2000`; Server B has older `t=1500` snapshot | Server `mergeTableEntry()` applies LWW on `updatedAt`, unions `kotPrintedMap` max values, preserves earliest `priceSnapshotAt`, and prevents stale overwrites. |
 | **Cashier Opens Checkout While Waiter Adds Item** | Remote `ITEM ADDED` arrives while `#checkoutModal` is open | `syncTableUI()` updates `#checkoutTotal`, `#checkoutTotalItems`, `#checkoutAddonNoticeBanner`, and Cash change preview live in real time. |
-| **New App Version Deployed During Dinner Rush** | Service Worker installs updated assets (static `/version.json` + Network-First `index.html` in P2) | `js/sw-register.js` detects open `#checkoutModal` / `#kotModal` / `#editOrderModal` or in-flight sync and **defers reload** until idle, running silent boot cache/schema migration so devices **never** need manual "Clear Data" while keeping shop login & 24h shift intact. |
+| **New App Version Deployed During Dinner Rush** | Service Worker installs updated assets (`v4.5.4` / `3016`, static `/version.json` + Network-First `index.html`) | `js/sw-register.js` detects open modals, PIN/auth overlays, focused inputs, or in-flight sync and **defers reload** until idle, running silent boot cache/schema migration so devices **never** need manual "Clear Data" while keeping shop login & `<24h` shift intact. |
 | **Locked / Revoked Terminal Bypass Attempt** | Staff presses `Escape`, browser Back, backdrop click, or onboarding Skip on security overlay | P1 (`139eea2`) makes `#terminalLockOverlay`, `#loginOverlay`, `#staffProfileSelector`, `#deviceRevokedOverlay`, `#subscriptionRevokedOverlay`, and `#firstLoginPinModal` strictly non-dismissible; subscription checks fail closed on `503`/`429`. |
 | **Offline Checkout Culinary Stock Deduction** | Cashier settles order while cafe Wi-Fi is down | Order settles locally immediately and queues `/api/inventory/pos-deduct` into the offline retry queue, flushing to Firestore `/culinary/state` via CAS `updateTime` on reconnect. |
 | **Browser Popup Blocker Blocks Checkout WhatsApp** | `window.open(waUrl, '_blank')` returns `null` | Renders a persistent `#waFallbackToastHost` 1-tap green button (`Tap to open WhatsApp for Bill #XXXX`) isolated from `showToast()` clears for 12s. |
@@ -140,6 +140,8 @@ Run these checks before committing to `main` or deploying to existing customer c
    ```
 2. **Core Feature, Cost Optimization & Security Regression Suites**:
    ```powershell
+   node scratch/test_p2_hardening_rbac_and_updates.cjs
+   node scratch/test_cashier_kot_print_relay_fix.cjs
    node scratch/test_p1_introspection_remediations.cjs
    node scratch/test_phase1_2_multidevice_sync.cjs
    node scratch/test_prod_fixes_1_2_3_5.cjs
@@ -159,7 +161,7 @@ Run these checks before committing to `main` or deploying to existing customer c
 3. **Invariants & Rules Parity**:
    - Confirm **exactly 26** `.modal-close-btn` SVGs and **0** raw button emojis in `index.html`.
    - Confirm balanced `{` / `}` braces in `style.css`.
-   - Confirm byte-for-byte parity: `cmd /c fc /b firestore.rules database\firestore.rules`.
+   - Confirm byte-for-byte parity (and live Firebase deployment): `cmd /c fc /b firestore.rules database\firestore.rules`, `cmd /c fc /b storage.rules database\storage.rules`, and `cmd /c fc /b service-worker.js public\sw.js`.
 4. **Live Browser & Multi-Device Smoke Check**:
    - Test on both desktop (`1280x820`) and mobile (`390x844`, Slow 3G + 4x CPU throttle via `scratch/test_slow_device_browser_cdp.cjs`).
    - Verify 2-device flow: Floor Server adds item after KOT -> Cashier sees yellow `ITEM ADDED` + toast -> Cashier settles with/without phone -> Invoice opens on top in Total Orders Log -> WhatsApp button sends cleanly.

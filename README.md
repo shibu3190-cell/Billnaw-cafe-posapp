@@ -1,6 +1,6 @@
 # Billnaw Cafe POS & Culinary Operations Manual
 
-This document provides a technical and operational overview of **Billnaw Cafe POS**, featuring a 6-hub navigation system (POS, Tables, Menu, Reports, Customers/Khata, Culinary Inventory & Settings), offline-first PWA support (`v4.5.2` / `ASSET_VER = '3014'`), real-time Cloud Firestore synchronization, dual-target Express + Netlify Functions backend, 5-role multi-staff RBAC, AI menu scanning, and multi-device staff workflows.
+This document provides a technical and operational overview of **Billnaw Cafe POS**, featuring a 6-hub navigation system (POS, Tables, Menu, Reports, Customers/Khata, Culinary Inventory & Settings), offline-first PWA support (`v4.5.4` / `ASSET_VER = '3016'`), real-time Cloud Firestore synchronization, dual-target Express + Netlify Functions backend, 5-role multi-staff RBAC, AI menu scanning, and multi-device staff workflows.
 
 > For deep technical blueprints and current costing/architecture decisions, see [architecture.md](architecture.md), [workflow.md](workflow.md), [memory.md](memory.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -44,15 +44,15 @@ The user interface is structured around 6 operational hubs (with secondary hubs 
 
 4. **🍽️ Menu & Dish Catalog (`#menu`)**:
    - Complete item and category management.
-   - AI Menu OCR Scanner (via Google Gemini 2.5 Flash) to parse printed or photo menus into catalog items in seconds.
+   - AI Menu OCR Scanner (via **Google Gemini Flash-Lite Vision Cascade**: `gemini-3.5-flash-lite` -> `gemini-3.1-flash-lite` -> `gemini-flash-latest`) to parse printed or photo menus into catalog items in seconds.
    - AI Dish Image Generator with automatic high-res fallback visuals.
    - Stock inventory tracking with low-stock alerts.
 
 5. **⚙️ Settings, Staff & Store Profile (`#settings`)**:
    - Streamlined horizontal grid featuring modular detail modals:
      - 🏢 **Store Profile & Branding**: Shop name, address, FSSAI number, GSTIN, and custom logo.
-     - 👥 **Staff & Team Management**: Multi-staff authorization, role assignment (Cashier, Waiter, Manager), and custom PIN codes.
-     - 💎 **Subscription & Billing**: Active Free Pro tier with zero billing locks and enterprise cloud sync.
+     - 👥 **Staff & Team Management**: Multi-staff authorization across 5 canonical roles (`Admin`, `Manager`, `Cashier`, `Floor Server`, `Kitchen Chef`) and custom salted SHA-256 PIN codes.
+     - 💎 **Subscription & Billing**: Fail-closed subscription status (`ACTIVE`, `PAUSED`, `RESUMED`, `REVOKED`) with enterprise cloud sync.
      - 🧾 **GST & Tax Configuration**: Configurable CGST/SGST rates, inclusive/exclusive pricing modes, and start invoice number.
      - 💳 **Payment & UPI QR**: Dynamic QR code generation for payments directly to merchant VPA.
      - 🔄 **Cloud Sync & Terminals**: Firestore bidirectional sync state and custom Shop Store Code (`SHOP-BILLNAW-01`).
@@ -62,7 +62,7 @@ The user interface is structured around 6 operational hubs (with secondary hubs 
 
 ## 2. Real-Time Cloud Firestore Sync & Multi-Tenant Security
 
-All store data syncs automatically across terminals and devices using Google Cloud Firestore with hardened tenant & email boundaries (`firestore.rules` and `database/firestore.rules`):
+All store data syncs automatically across terminals and devices using Google Cloud Firestore and Cloud Storage with live-deployed hardened tenant & email boundaries (`firestore.rules` == `database/firestore.rules` and `storage.rules` == `database/storage.rules`):
 
 - **Database ID**: `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda` (Region: `asia-southeast1`)
 - **Primary Store Scope**: `/shops/{shopId}` (active production), `/cafes/{cafeId}`, and `/clients/{shopId}` plus `/clients/_auth/users/{email}` reverse index
@@ -80,7 +80,7 @@ All store data syncs automatically across terminals and devices using Google Clo
 | `/shops/{shopId}/staff/{staffId}` | Authorized staff profiles (max 10/shop across 5 canonical roles: `Admin`, `Manager`, `Cashier`, `Floor Server`, `Kitchen Chef`), temporary 4-digit onboarding OTPs, salted SHA-256 PIN hashes (`billnaw_pin_v2`). |
 | `/shops/{shopId}/devices/{deviceId}` | Registered terminal audit records (`AUTHORIZED` / `REVOKED`) and last-seen heartbeats for 1-click Admin revocation. |
 | `/shops/{shopId}/staffSessions/{id}` & `/sessions/{id}` | Real-time 24h shift locks, active cloud presence (`ONLINE`, `OFFLINE`, `REVOKED`), and remote terminal lock flags. |
-| `/shops/{shopId}/print_queue/{jobId}` | Isolated remote KOT print queue (`jobType == 'KOT'`) for iOS / non-BLE Floor Server phones. |
+| `/shops/{shopId}/print_queue/{jobId}` | Isolated remote KOT-only print queue (`jobType == 'KOT'`, billing keys blocked at rules + consumer) for Floor Server → Cashier relay with `ServiceResult` handling, `SYSTEM_DIALOG` HTML KOT fallback, and server-side LWW `kots` merge. |
 | `/shops/{shopId}/quota/menu_scans` | Monthly Gemini AI menu scan quota tracker (15 scans/month/shop with automatic `YYYY-MM` rollover and BYOK key masking). |
 | `/clients/_auth/users/{email}` | Fast owner email -> `storeCode` reverse index (legacy OTP-only shops also fall back to `findExistingStoreByOwnerEmailREST`). |
 
@@ -167,9 +167,9 @@ The global `GEMINI_API_KEY` powers AI Menu OCR scanning and image synthesis.
 
 ## 6. Summary of Backend API Endpoints (Express `server.js` — Target Cloud Run + Cloudflare Pages Proxy / Legacy Netlify Functions)
 
-- `GET /api/version` & `GET /api/health` — Application version, build timestamp, and server health.
+- `GET /version.json` (static CDN, `0` serverless calls), `GET /api/version`, & `GET /api/health` — Single-source `package.json` version manifest (`v4.5.4` / `3016`), build timestamp, and server health.
 - `POST /api/auth/send-otp`, `POST /api/auth/verify-otp`, `POST /api/auth/login`, `POST /api/auth/signup` — Shop Email/OTP + Password authentication with legacy custom-prefix store discovery (`PRO-*`, `SHOP_*`) and `clients/_auth/users/{email}` persistence.
-- `POST /api/auth/staff-token` & `POST /api/auth/staff-first-login-pin` — Masked Firestore staff PIN/OTP verification minting 24h signed HS256 `staff_session` JWTs (and least-privilege menu elevation tokens).
+- `POST /api/auth/staff-token` & `POST /api/auth/staff-first-login-pin` — Fail-closed `JWT_SECRET` / `REQUIRE_SIGNED_STAFF_TOKEN` Firestore staff PIN/OTP verification minting 24h signed HS256 `staff_session` JWTs, plus 5-min least-privilege `elevateVoid` (`allowVoidOnly`) and `elevateMenu` supervisor override tokens.
 - `GET /api/auth/firebase-token` — Mints 1-hour RS256 Firebase Custom Tokens for authenticated multi-device `onSnapshot` listeners.
 - `GET/POST /api/sync/store-data`, `GET /api/sync/invoices`, `GET /api/sync/reports` — Tenant-isolated LWW sync with `?since=` `notModified` cache short-circuit, per-table dot masks, CAS `stockDeltas`, role-filtered reports/invoices, and `403` `reason` codes (`TENANT_MISMATCH` / `PERMISSION_DENIED`).
 - `GET /api/subscription/status` & `POST /api/subscription/manage` — Inspect/transition shop subscription (`ACTIVE`, `PAUSED`, `RESUMED`, `REVOKED`).
@@ -177,4 +177,4 @@ The global `GEMINI_API_KEY` powers AI Menu OCR scanning and image synthesis.
 - `POST /api/ai/scan-menu` (and `/api/extract-menu`) — Fast vision cascade AI extraction for menu images and PDFs.
 - `POST /api/generate-image` — AI dish image generator with curated gourmet fallback.
 - `GET/POST /api/inventory/*` — Culinary materials, sub-recipes, recipes, costing, batching, POs, wastage, and Cashier/Admin `/api/inventory/pos-deduct`.
-- `POST /api/print/network` & `POST /api/sync-sheets` & `POST /api/shop/export` — Thermal TCP 9100 relay, Google Sheets bridge, and full JSON store backup.
+- `POST /api/print/network` (cloud-gated behind `ENABLE_LAN_PRINTER_PROXY=true`), `POST /api/sync-sheets`, & `POST /api/shop/export` — Thermal TCP 9100 relay, Google Sheets bridge, and full JSON store backup.
