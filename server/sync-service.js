@@ -1455,7 +1455,40 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       })
       .slice(0, MAX_ROOT_KHATA_COUNT);
   }
-  if (Array.isArray(payload.kots)) fieldsToPatch.kots = payload.kots;
+  if (Array.isArray(payload.kots)) {
+    const existingCloudKots = existingRootFields?.kots ? firestoreValueToJson(existingRootFields.kots) : [];
+    const existingCachedKots = Array.isArray(cachedStore?.kots) ? cachedStore.kots : [];
+    const kotMap = new Map();
+    const getKotKey = (k) => String(k?.kot_id || k?.id || k?.kotId || '').trim();
+    const getKotTs = (k) => {
+      if (!k || typeof k !== 'object') return 0;
+      const raw = k.updated_at || k.updatedAt || k.created_at || k.createdAt || 0;
+      if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+      const parsed = raw ? Date.parse(raw) : 0;
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    const isTerminalKot = (k) => {
+      const s = String(k?.status || '').toUpperCase();
+      return s === 'SERVED' || s === 'CANCELLED';
+    };
+    const mergeKotEntry = (prev, next) => {
+      if (!prev) return next;
+      if (!next) return prev;
+      const prevTerm = isTerminalKot(prev);
+      const nextTerm = isTerminalKot(next);
+      if (nextTerm && !prevTerm) return next;
+      if (prevTerm && !nextTerm) return prev;
+      return getKotTs(next) >= getKotTs(prev) ? next : prev;
+    };
+    [...(Array.isArray(existingCloudKots) ? existingCloudKots : []), ...existingCachedKots, ...payload.kots].forEach((entry) => {
+      const key = getKotKey(entry);
+      if (!key) return;
+      kotMap.set(key, mergeKotEntry(kotMap.get(key), entry));
+    });
+    fieldsToPatch.kots = Array.from(kotMap.values())
+      .sort((a, b) => getKotTs(b) - getKotTs(a))
+      .slice(0, 50);
+  }
   if (payload.subscription) fieldsToPatch.subscription = payload.subscription;
   fieldsToPatch.updatedAt = timestamp;
   fieldsToPatch.storeCode = code;

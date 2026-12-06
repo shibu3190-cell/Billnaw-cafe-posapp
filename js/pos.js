@@ -962,23 +962,36 @@ function clearTable() {
             if (rawKots) {
                 const kotList = JSON.parse(rawKots);
                 let changed = false;
-                kotList.forEach(k => {
-                    const matches = (
-                        k.table_id === currentTName ||
-                        k.table_id === `Table ${activeTable}` ||
-                        k.table_id === String(activeTable) ||
-                        k.kot_id === `KOT-TBL-${activeTable}`
-                    );
-                    if (matches && ['PENDING', 'PREPARING', 'READY'].includes(k.status)) {
-                        k.status = 'CANCELLED';
-                        k.cancellation_reason = 'Table Cleared';
-                        k.updated_at = new Date().toISOString();
-                        changed = true;
-                    }
-                });
+                if (Array.isArray(kotList)) {
+                    const normCurrentName = String(currentTName || '').trim().toLowerCase();
+                    const normTableLabel = `table ${activeTable}`.toLowerCase();
+                    const normTableId = String(activeTable).trim().toLowerCase();
+                    kotList.forEach(k => {
+                        if (!k || typeof k !== 'object') return;
+                        const kTbl = String(k.table_id || k.tableNo || '').trim().toLowerCase();
+                        const matches = (
+                            (normCurrentName && kTbl === normCurrentName) ||
+                            kTbl === normTableLabel ||
+                            kTbl === normTableId ||
+                            k.kot_id === `KOT-TBL-${activeTable}`
+                        );
+                        if (matches && ['PENDING', 'PREPARING', 'READY'].includes(k.status)) {
+                            k.status = 'CANCELLED';
+                            k.cancellation_reason = 'Table Cleared';
+                            k.updated_at = new Date().toISOString();
+                            changed = true;
+                        }
+                    });
+                }
                 if (changed) {
+                    const cappedKots = kotList.slice(0, 50);
                     localStorage.setItem('billnaw_active_kots', JSON.stringify(kotList));
                     window.dispatchEvent(new CustomEvent('billnaw:kot-status-changed', { detail: { table: currentTName, status: 'CANCELLED' } }));
+                    if (typeof persistKots === 'function') {
+                        persistKots();
+                    } else if (typeof dispatchBackendStoreSync === 'function') {
+                        dispatchBackendStoreSync({ kots: cappedKots }, true);
+                    }
                 }
             }
         } catch(kotErr) {
@@ -3614,10 +3627,11 @@ async function pairPrinterSlot(slotKey = 'printer1') {
     } else if (transport === 'USB') {
         if (window.ThermalPrinterBridge && typeof window.ThermalPrinterBridge.connectUsbPrinter === 'function') {
             const res = await window.ThermalPrinterBridge.connectUsbPrinter(slotKey);
-            if (res.success) {
+            const usbConnected = Boolean(res && !res.error && res.success !== false);
+            if (usbConnected) {
                 if (typeof showToast === 'function') showToast(`USB Printer connected on ${slotKey}!`, 'success');
             } else {
-                if (typeof showToast === 'function') showToast(`USB connection failed: ${res.error?.message}`);
+                if (typeof showToast === 'function') showToast(`USB connection failed: ${res?.error?.message || res?.error || 'Connection cancelled'}`);
             }
             updatePrinterSlotBadges();
         }
@@ -3650,9 +3664,42 @@ async function pairPrinterSlot(slotKey = 'printer1') {
 }
 window.pairPrinterSlot = pairPrinterSlot;
 
+function populateKotPrintDom(record) {
+    if (typeof document === 'undefined' || !record) return;
+    const safeEsc = (typeof escapeHtml === 'function')
+        ? escapeHtml
+        : (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[c]));
+    const isAddonRec = Boolean(record.isAddon);
+    const setTxt = (el, val) => {
+        if (!el) return;
+        const s = String(val ?? '');
+        if ('textContent' in el) el.textContent = s;
+        el.innerText = s;
+    };
+    setTxt(document.getElementById('printKotHeaderTitle'), isAddonRec ? 'KITCHEN TICKET (ADD-ON)' : 'KITCHEN TICKET');
+    setTxt(document.getElementById('printKotTableNo'), record.tableNo || record.table || 'T1');
+    setTxt(document.getElementById('printKotDisplayNo'), record.kotDisplayNo || record.kotId || 'KOT');
+    setTxt(document.getElementById('printKotTime'), record.date || new Date().toLocaleTimeString());
+    const bn = record.billerName || record.biller || 'Staff';
+    const br = record.billerRole || 'Staff';
+    setTxt(document.getElementById('printKotBiller'), `${bn} (${br})`);
+    const itemsEl = document.getElementById('printKotItems');
+    if (itemsEl) {
+        const recItems = Array.isArray(record.items) ? record.items : (Array.isArray(record.rawItems) ? record.rawItems : []);
+        let html = '';
+        recItems.forEach(item => {
+            const qty = Number(item?.qty ?? item?.quantity ?? 1) || 1;
+            const addonBadge = isAddonRec ? ' [ADD-ON]' : '';
+            html += `<div style="display:flex; justify-content:space-between; margin-bottom: 8px; border-bottom: 1px dashed #ccc; padding-bottom: 4px;"><span>${safeEsc(item?.name || 'Item')}${addonBadge}</span><span style="font-size:18px;">x${qty}</span></div>`;
+        });
+        itemsEl.innerHTML = html;
+    }
+}
+
 async function testPrinterSlot(slotKey = 'printer1') {
     const isKot = slotKey === 'printer2';
     const dummyPayload = isKot ? {
+        kotDisplayNo: 'TEST-KOT',
         table: 'T1',
         tableNo: 'T1',
         items: [
@@ -3660,6 +3707,8 @@ async function testPrinterSlot(slotKey = 'printer1') {
             { name: "Club Sandwich", qty: 1, notes: "No onions" }
         ],
         biller: 'Counter Test',
+        billerName: 'Counter Test',
+        billerRole: 'Test',
         created_at: new Date().toISOString()
     } : {
         billNo: 'TEST-999',
@@ -3678,11 +3727,31 @@ async function testPrinterSlot(slotKey = 'printer1') {
         const slotConfig = window.ThermalPrinterBridge.printers[slotKey] || {};
         const width = slotConfig.paperWidth || (isKot ? '58mm' : '80mm');
         const bytes = window.ThermalPrinterBridge.generateEscPosCommands(dummyPayload, width, { isKot });
-        const res = await window.ThermalPrinterBridge.dispatchToPrinterSlot(slotKey, bytes);
-        if (res && res.success) {
+        const res = await window.ThermalPrinterBridge.dispatchToPrinterSlot(slotKey, bytes, {
+            skipBrowserFallback: slotConfig.transport !== 'SYSTEM_DIALOG'
+        });
+        const testPrinted = Boolean(res && !res.error && res.success !== false && res.data?.printed === true);
+        if (testPrinted) {
+            if (res.data?.method === 'BROWSER_DIALOG' && typeof executeHtmlPrint === 'function') {
+                if (isKot) {
+                    populateKotPrintDom(dummyPayload);
+                    await executeHtmlPrint('print-kot');
+                } else {
+                    const receiptEl = typeof document !== 'undefined' ? document.getElementById('print-receipt') : null;
+                    const prevHtml = receiptEl ? receiptEl.innerHTML : null;
+                    if (receiptEl) {
+                        receiptEl.innerHTML = '<div class="print-center"><strong>PRINTER TEST SLIP</strong><div>Receipt Slot Ready (TEST-999)</div></div>';
+                    }
+                    try {
+                        await executeHtmlPrint('print-receipt');
+                    } finally {
+                        if (receiptEl && prevHtml !== null) receiptEl.innerHTML = prevHtml;
+                    }
+                }
+            }
             if (typeof showToast === 'function') showToast(`Test print dispatched to ${slotKey}!`, 'success');
         } else {
-            if (typeof showToast === 'function') showToast(`Test print to ${slotKey} failed: ${res?.error?.message || 'Disconnected'}`);
+            if (typeof showToast === 'function') showToast(`Test print to ${slotKey} failed: ${res?.error?.message || res?.error || 'Disconnected'}`);
         }
     } else {
         testThermalPrinter();
@@ -4297,18 +4366,7 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
     };
 
     // 1. Route KOT print job through ThermalPrinterBridge if available
-    const kotHeaderEl = document.getElementById('printKotHeaderTitle'); if (kotHeaderEl) kotHeaderEl.innerText = isAddon ? 'KITCHEN TICKET (ADD-ON)' : 'KITCHEN TICKET';
-    const kotTable = document.getElementById('printKotTableNo'); if (kotTable) kotTable.innerText = tableNo;
-    const kotDisplayEl = document.getElementById('printKotDisplayNo'); if (kotDisplayEl) kotDisplayEl.innerText = kotDisplayNo;
-    const kotTime = document.getElementById('printKotTime'); if (kotTime) kotTime.innerText = new Date().toLocaleTimeString();
-    const kotBiller = document.getElementById('printKotBiller'); if (kotBiller) kotBiller.innerText = `${billerName} (${billerRole})`;
-    let itemsHtml = '';
-    items.forEach(item => {
-        const addonBadge = isAddon ? ' [ADD-ON]' : '';
-        itemsHtml += `<div style="display:flex; justify-content:space-between; margin-bottom: 8px; border-bottom: 1px dashed #ccc; padding-bottom: 4px;"><span>${escapeHtml(item.name)}${addonBadge}</span><span style="font-size:18px;">x${item.qty}</span></div>`;
-    });
-    const kotItems = document.getElementById('printKotItems');
-    if (kotItems) kotItems.innerHTML = itemsHtml;
+    populateKotPrintDom(kotJobPayload);
 
     if (typeof document !== 'undefined' && document.body && document.body.classList) {
         document.body.classList.add('printing-kot');
@@ -4332,7 +4390,7 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
             }
 
             // If routeResult indicates failure to print (e.g. printer disconnected or out of range)
-            if (routeResult && !routeResult.success) {
+            if (routeResult && (routeResult.error || routeResult.success === false || !routeResult.data?.printed)) {
                 const relayMode = _resolveKotRelayMode();
                 if (relayMode === 'ASK_ON_FAILURE' && typeof promptKotRelayFallback === 'function') {
                     if (typeof document !== 'undefined' && document.body && document.body.classList) document.body.classList.remove('printing-kot');
@@ -4398,18 +4456,7 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
         }
 
         // Secondary fallback to browser HTML print dialog if cloud relay unavailable
-        const kotHeaderEl2 = document.getElementById('printKotHeaderTitle'); if (kotHeaderEl2) kotHeaderEl2.innerText = isAddon ? 'KITCHEN TICKET (ADD-ON)' : 'KITCHEN TICKET';
-        const kotTable = document.getElementById('printKotTableNo'); if (kotTable) kotTable.innerText = tableNo;
-        const kotDisplayEl = document.getElementById('printKotDisplayNo'); if (kotDisplayEl) kotDisplayEl.innerText = kotDisplayNo;
-        const kotTime = document.getElementById('printKotTime'); if (kotTime) kotTime.innerText = new Date().toLocaleTimeString();
-        const kotBiller = document.getElementById('printKotBiller'); if (kotBiller) kotBiller.innerText = `${billerName} (${billerRole})`;
-        let itemsHtml = '';
-        items.forEach(item => {
-            const addonBadge = isAddon ? ' [ADD-ON]' : '';
-            itemsHtml += `<div style="display:flex; justify-content:space-between; margin-bottom: 8px; border-bottom: 1px dashed #ccc; padding-bottom: 4px;"><span>${escapeHtml(item.name)}${addonBadge}</span><span style="font-size:18px;">x${item.qty}</span></div>`;
-        });
-        const kotItems = document.getElementById('printKotItems');
-        if (kotItems) kotItems.innerHTML = itemsHtml;
+        populateKotPrintDom(kotJobPayload);
         await executeHtmlPrint('print-kot');
         if (typeof document !== 'undefined' && document.body && document.body.classList) document.body.classList.remove('printing-kot');
         return { success: true, method: 'BROWSER_DIALOG' };
@@ -4504,6 +4551,7 @@ function isKitchenPrinterConnected() {
     if (slot1 && (
         Boolean(slot1.characteristic) ||
         Boolean(slot1.device && (!slot1.device.gatt || slot1.device.gatt.connected)) ||
+        Boolean(slot1.serialPort) ||
         (slot1.transport === 'NETWORK' && Boolean(slot1.host)) ||
         slot1.transport === 'SYSTEM_DIALOG'
     )) {
@@ -4529,6 +4577,16 @@ window.isKitchenPrinterConnected = isKitchenPrinterConnected;
 async function processCloudKotJob(job, shopId, options = {}) {
     if (!job || (!job.id && !job.jobId)) return { success: false, error: 'Invalid job' };
     const jobId = job.id || job.jobId;
+    const FORBIDDEN_BILLING_KEYS = ['billNo', 'bill_no', 'invoice', 'invoice_id', 'final_payable_paise', 'final_total_paise', 'amount', 'total', 'upiId', 'qrPayload'];
+    const isForbiddenNonKotPayload = (rec) => {
+        if (!rec || typeof rec !== 'object') return false;
+        if (rec.jobType && String(rec.jobType).toUpperCase() !== 'KOT') return true;
+        return FORBIDDEN_BILLING_KEYS.some(k => rec[k] !== undefined && rec[k] !== null && rec[k] !== '');
+    };
+    if (isForbiddenNonKotPayload(job)) {
+        console.warn(`[CloudKotConsumer] Rejected non-KOT or billing payload for job ${jobId}`);
+        return { success: false, jobId, status: 'rejected', error: 'Forbidden non-KOT payload' };
+    }
     if (_kotJobProcessingSet.has(jobId) && !options.force) {
         return { success: false, jobId, error: 'Job already in processing cache' };
     }
@@ -4617,6 +4675,12 @@ async function processCloudKotJob(job, shopId, options = {}) {
         _kotJobProcessingSet.delete(jobId);
         return { success: false, jobId, error: 'Claim returned null record' };
     }
+    if (isForbiddenNonKotPayload(claimedRecord)) {
+        console.warn(`[CloudKotConsumer] Rejected claimed non-KOT/billing record for job ${jobId}`);
+        try { await completeFn(targetDb, resolvedShopId, jobId, false, 'Forbidden non-KOT payload', { ...options, attempts: 99 }); } catch (_) {}
+        _kotJobProcessingSet.delete(jobId);
+        return { success: false, jobId, status: 'failed', error: 'Forbidden non-KOT payload' };
+    }
 
     const recCreatedRaw = claimedRecord.created_at || claimedRecord.createdAt || jobCreatedAtPre || 0;
     const recCreatedTs = typeof recCreatedRaw === 'number' ? recCreatedRaw : (Date.parse(recCreatedRaw) || 0);
@@ -4635,10 +4699,41 @@ async function processCloudKotJob(job, shopId, options = {}) {
         showToast(`Auto-Printing KOT for Table ${claimedRecord.tableNo || job.tableNo || '1'} (from Floor Server)...`, 'info');
     }
 
-    // Resolve target kitchen printer slot and paper width
-    const kotSlot = bridge?.routing?.defaultKotPrinter || 'printer2';
-    const slotConfig = bridge?.printers?.[kotSlot] || window.posPrinters?.[kotSlot] || {};
+    // Resolve target kitchen printer slot and paper width (honor singlePrinterMode & ready fallback)
+    const isSinglePrinter = Boolean(
+        bridge?.routing?.singlePrinterMode ||
+        (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function' && localStorage.getItem('billnaw_single_printer_mode') === 'true')
+    );
+    const rawKotSlot = isSinglePrinter ? 'printer1' : (bridge?.routing?.defaultKotPrinter || 'printer2');
+    const kotSlot = (rawKotSlot === 'printer1' || rawKotSlot === 'printer2') ? rawKotSlot : 'printer1';
+    const fallbackSlot = kotSlot === 'printer2' ? 'printer1' : 'printer2';
+    const effectiveFallbackSlot = isSinglePrinter ? null : fallbackSlot;
+    const isSlotReady = (slotName) => {
+        if (!slotName) return false;
+        if (bridge && typeof bridge.isPrinterReady === 'function') {
+            return Boolean(bridge.isPrinterReady(slotName));
+        }
+        const s = bridge?.printers?.[slotName] || window.posPrinters?.[slotName];
+        if (!s) return false;
+        return Boolean(
+            s.status === 'CONNECTED' ||
+            s.characteristic ||
+            s.device ||
+            s.serialPort ||
+            (s.transport === 'NETWORK' && s.host) ||
+            s.transport === 'SYSTEM_DIALOG'
+        );
+    };
+    const activeSlot = (!isSlotReady(kotSlot) && effectiveFallbackSlot && isSlotReady(effectiveFallbackSlot)) ? effectiveFallbackSlot : kotSlot;
+    const slotConfig = bridge?.printers?.[activeSlot] || window.posPrinters?.[activeSlot] || {};
     const paperWidth = slotConfig.paperWidth || '58mm';
+
+    const isDispatchPrinted = (res) => Boolean(
+        res &&
+        !res.error &&
+        res.success !== false &&
+        res.data?.printed === true
+    );
 
     let printSuccess = false;
     let printError = null;
@@ -4650,18 +4745,30 @@ async function processCloudKotJob(job, shopId, options = {}) {
         }
 
         if (options.dispatchFn && typeof options.dispatchFn === 'function') {
-            const customRes = await options.dispatchFn(kotSlot, bytes, claimedRecord);
-            printSuccess = Boolean(customRes && (customRes.success !== false));
-            if (!printSuccess) printError = customRes?.error || 'Custom dispatch failed';
+            const customRes = await options.dispatchFn(activeSlot, bytes, claimedRecord);
+            printSuccess = Boolean(customRes && !customRes.error && (customRes.success !== false));
+            if (!printSuccess) printError = customRes?.error?.message || customRes?.error || 'Custom dispatch failed';
         } else if (bridge && typeof bridge.dispatchToPrinterSlot === 'function') {
-            let dispatchRes = await bridge.dispatchToPrinterSlot(kotSlot, bytes);
-            if (!dispatchRes || !dispatchRes.success || !dispatchRes.data?.printed) {
-                const fallbackSlot = kotSlot === 'printer2' ? 'printer1' : 'printer2';
-                if (bridge.printers?.[fallbackSlot]?.status === 'CONNECTED' || window.posPrinters?.[fallbackSlot]?.status === 'CONNECTED') {
-                    dispatchRes = await bridge.dispatchToPrinterSlot(fallbackSlot, bytes);
+            const activeTransport = slotConfig.transport || '';
+            let dispatchRes = await bridge.dispatchToPrinterSlot(activeSlot, bytes, {
+                skipBrowserFallback: activeTransport !== 'SYSTEM_DIALOG'
+            });
+            if (!isDispatchPrinted(dispatchRes) && activeSlot === kotSlot && effectiveFallbackSlot && isSlotReady(effectiveFallbackSlot)) {
+                const fbConfig = bridge?.printers?.[effectiveFallbackSlot] || window.posPrinters?.[effectiveFallbackSlot] || {};
+                const fbBytes = (typeof bridge.generateEscPosCommands === 'function')
+                    ? bridge.generateEscPosCommands(claimedRecord, fbConfig.paperWidth || '58mm', { isKot: true })
+                    : bytes;
+                dispatchRes = await bridge.dispatchToPrinterSlot(effectiveFallbackSlot, fbBytes, {
+                    skipBrowserFallback: fbConfig.transport !== 'SYSTEM_DIALOG'
+                });
+            }
+            printSuccess = isDispatchPrinted(dispatchRes);
+            if (printSuccess && dispatchRes?.data?.method === 'BROWSER_DIALOG') {
+                populateKotPrintDom({ ...job, ...claimedRecord });
+                if (typeof executeHtmlPrint === 'function') {
+                    await executeHtmlPrint('print-kot');
                 }
             }
-            printSuccess = Boolean(dispatchRes && dispatchRes.success && dispatchRes.data?.printed);
             if (!printSuccess) {
                 printError = dispatchRes?.error?.message || dispatchRes?.error || 'Dispatch returned failure';
             }

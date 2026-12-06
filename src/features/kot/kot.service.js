@@ -325,11 +325,31 @@ export async function getActiveKOTs() {
 
     // 4. Merge active in-memory table orders that contain unprinted kitchen items
     if (activeTables && !allTablesClear) {
+      let maxExistingDisplayNo = 0;
+      kots.forEach(k => {
+        if (!k || typeof k !== 'object') return;
+        const explicitNo = Number(k.kotNumber || k.kotNo || 0);
+        if (Number.isFinite(explicitNo) && explicitNo > maxExistingDisplayNo) maxExistingDisplayNo = explicitNo;
+        const dispMatch = String(k.kotDisplayNo || '').match(/KOT\s*#?(\d+)/i);
+        if (dispMatch) {
+          const parsedDisp = Number(dispMatch[1]);
+          if (Number.isFinite(parsedDisp) && parsedDisp > maxExistingDisplayNo) maxExistingDisplayNo = parsedDisp;
+        }
+      });
+      const baseNextNo = (typeof window !== 'undefined' && typeof window.peekNextKotNumber === 'function') ? Number(window.peekNextKotNumber()) || 1 : 1;
+      let nextSyntheticNo = Math.max(baseNextNo, maxExistingDisplayNo + 1);
       Object.keys(activeTables).forEach(tableKey => {
         const tInfo = activeTables[tableKey];
         if (tInfo && Array.isArray(tInfo.items) && tInfo.items.length > 0 && tInfo.status !== 'billed' && tInfo.status !== 'empty') {
           const tableName = typeof window.getTableName === 'function' ? window.getTableName(tableKey) : `Table ${tableKey}`;
-          const existingActive = kots.find(k => (k.table_id === tableName || k.table_id === `Table ${tableKey}` || k.table_id === String(tableKey) || k.kot_id === `KOT-TBL-${tableKey}`) && k.status !== 'SERVED' && k.status !== 'CANCELLED');
+          const normTableName = String(tableName || '').trim().toLowerCase();
+          const normTableLabel = `table ${tableKey}`.toLowerCase();
+          const normKey = String(tableKey).trim().toLowerCase();
+          const existingActive = kots.find(k => {
+            if (!k || k.status === 'SERVED' || k.status === 'CANCELLED') return false;
+            const kt = String(k.table_id || k.tableNo || '').trim().toLowerCase();
+            return kt === normTableName || kt === normTableLabel || kt === normKey || k.kot_id === `KOT-TBL-${tableKey}`;
+          });
           const anyPrinted = tInfo.items.some(it => Number(it.qtyKotPrinted || 0) > 0);
           const unprintedItems = tInfo.items
             .map(it => {
@@ -340,9 +360,11 @@ export async function getActiveKOTs() {
             .filter(Boolean);
 
           if (!existingActive && unprintedItems.length > 0) {
-            const nextNo = (typeof window !== 'undefined' && typeof window.peekNextKotNumber === 'function') ? window.peekNextKotNumber() : 1;
+            const nextNo = nextSyntheticNo++;
             kots.unshift({
               kot_id: `KOT-TBL-${tableKey}`,
+              kotNumber: nextNo,
+              kotNo: nextNo,
               kotDisplayNo: `KOT #${nextNo}`,
               isAddon: anyPrinted,
               table_id: tableName,
