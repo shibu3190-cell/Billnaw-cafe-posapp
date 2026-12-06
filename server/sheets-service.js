@@ -6,6 +6,13 @@ import { CONFIG } from './config.js';
 import { validateGoogleSheetsWebhookUrl } from './network-guard.js';
 
 export async function relayGoogleSheetsAction({ action, clientId, data, customWebhookUrl }) {
+  const cleanAction = typeof action === 'string' ? action.trim() : '';
+  if (!cleanAction || !/^[A-Za-z0-9_.:-]{1,64}$/.test(cleanAction)) {
+    const err = new Error('Invalid or missing Google Sheets relay action.');
+    err.statusCode = 400;
+    throw err;
+  }
+
   // Use custom webhook only if provided in server env or shop profile, else use server default
   const targetUrl = customWebhookUrl || CONFIG.sheets.defaultWebhookUrl;
 
@@ -21,7 +28,7 @@ export async function relayGoogleSheetsAction({ action, clientId, data, customWe
   }
 
   const payload = {
-    action,
+    action: cleanAction,
     clientId: clientId || 'DEFAULT',
     data,
     timestamp: new Date().toISOString()

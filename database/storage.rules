@@ -1,7 +1,7 @@
 rules_version = '2';
 
 // Firebase Cloud Storage Security Rules — Billnaw Cafe POS
-// Enforces multi-tenant isolation, MIME validation, and dual-path compatibility (/cafes/{cafeId} & /shops/{shopId})
+// Enforces multi-tenant isolation, MIME validation, and tri-path compatibility (/cafes/{cafeId}, /shops/{shopId}, /clients/{clientId})
 service firebase.storage {
   match /b/{bucket}/o {
 
@@ -10,7 +10,7 @@ service firebase.storage {
     }
 
     function isValidTenant(id) {
-      return id is string && id.size() >= 3 && !id.matches('^\\s+$');
+      return id is string && id.size() >= 3 && !id.matches('^\\s+$') && id != '_auth';
     }
 
     function matchesTenantId(tenantId) {
@@ -115,6 +115,35 @@ service firebase.storage {
         allow read: if isTenantStaff(shopId);
         allow create, update: if isTenantStaff(shopId) && (isValidImage() || isValidDocument());
         allow delete: if isTenantStaff(shopId);
+      }
+    }
+
+    // --- Tri-Path Tenant Storage: /clients/{clientId}/... (excludes _auth) ---
+    match /clients/{clientId} {
+      match /menu/{allPaths=**} {
+        allow read: if isTenantStaff(clientId);
+        allow create, update: if isTenantStaff(clientId) && isValidImage();
+        allow delete: if isTenantStaff(clientId);
+      }
+      match /logos/{allPaths=**} {
+        allow read: if isTenantStaff(clientId);
+        allow create, update: if isTenantAdmin(clientId) && isValidImage();
+        allow delete: if isTenantAdmin(clientId);
+      }
+      match /invoices/{allPaths=**} {
+        allow read: if isTenantStaff(clientId);
+        allow create, update: if isTenantStaff(clientId) && (isValidDocument() || isValidImage());
+        allow delete: if false;
+      }
+      match /reports/{allPaths=**} {
+        allow read: if isTenantStaff(clientId);
+        allow create, update: if isTenantStaff(clientId) && isValidDocument();
+        allow delete: if isTenantAdmin(clientId);
+      }
+      match /{allPaths=**} {
+        allow read: if isTenantStaff(clientId);
+        allow create, update: if isTenantStaff(clientId) && (isValidImage() || isValidDocument());
+        allow delete: if isTenantStaff(clientId);
       }
     }
 

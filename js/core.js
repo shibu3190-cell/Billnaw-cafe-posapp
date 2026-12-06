@@ -96,7 +96,10 @@ document.addEventListener('click', function(e) {
             (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'demo');
     }
     function wipeClientAuthTokens(includeShopToken = false) {
-        if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
+        if (typeof window !== 'undefined') {
+            window._menuAdminPinAuthorizedUntil = 0;
+            window._voidOverrideAuthorizedUntil = 0;
+        }
         if (typeof clearSignedStaffTokens === 'function') {
             clearSignedStaffTokens('all');
         }
@@ -105,6 +108,8 @@ document.addEventListener('click', function(e) {
             sessionStorage.removeItem('billnaw_staff_token');
             sessionStorage.removeItem('billnaw_elevated_staff_token');
             sessionStorage.removeItem('billnaw_admin_pin_auth_until');
+            sessionStorage.removeItem('billnaw_void_override_token');
+            sessionStorage.removeItem('billnaw_void_override_until');
             if (includeShopToken) {
                 localStorage.removeItem('billnaw_auth_token');
                 localStorage.removeItem('billnaw_auth_mode');
@@ -218,6 +223,11 @@ document.addEventListener('click', function(e) {
                     const elevatedStaffToken = (isPinElevated && typeof sessionStorage !== 'undefined')
                         ? (sessionStorage.getItem('billnaw_elevated_staff_token') || '')
                         : '';
+                    const voidAuthUntil = Number((typeof window !== 'undefined' && window._voidOverrideAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_void_override_until')) || 0);
+                    const isVoidElevated = voidAuthUntil > Date.now();
+                    const elevatedVoidToken = (isVoidElevated && typeof sessionStorage !== 'undefined')
+                        ? (sessionStorage.getItem('billnaw_void_override_token') || '')
+                        : '';
                     const baseStaffToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
                         || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
                         || '';
@@ -229,6 +239,7 @@ document.addEventListener('click', function(e) {
                         reqPathname = String(url || '').split('?')[0].split('#')[0].toLowerCase();
                     }
                     let isMenuSyncPayload = false;
+                    let isVoidSyncPayload = false;
                     if (/^\/(?:api\/|\.netlify\/functions\/api\/)?sync\/store-data\/?$/.test(reqPathname) && reqBodyStr && reqBodyStr.trim()[0] === '{') {
                         try {
                             const parsedBody = JSON.parse(reqBodyStr);
@@ -238,6 +249,9 @@ document.addEventListener('click', function(e) {
                                     k === 'deletedMenu' || k === 'deletedMenuIds' || k === 'deletedMenuNames' ||
                                     k === 'replaceMenu'
                                 ));
+                                if (Array.isArray(parsedBody.history)) {
+                                    isVoidSyncPayload = parsedBody.history.some(o => o && String(o.status || '').trim().toUpperCase() === 'VOID');
+                                }
                             }
                         } catch (_) {}
                     }
@@ -247,6 +261,7 @@ document.addEventListener('click', function(e) {
                         isMenuSyncPayload
                     );
                     const applyMenuElevation = isPinElevated && isMenuElevationEndpoint && Boolean(elevatedStaffToken);
+                    const applyVoidElevation = isVoidElevated && isVoidSyncPayload && Boolean(elevatedVoidToken);
                     const activeStaffRaw = localStorage.getItem('billnaw_active_staff') || sessionStorage.getItem('billnaw_active_staff');
                     if (activeStaffRaw) {
                         const activeStaff = JSON.parse(activeStaffRaw);
@@ -265,12 +280,20 @@ document.addEventListener('click', function(e) {
                             headers.set('x-staff-id', String(activeStaff.id));
                         }
                         if (!headers.has('x-staff-token')) {
-                            if (applyMenuElevation && isMenuRestrictedRole && elevatedStaffToken) {
+                            if (applyVoidElevation && elevatedVoidToken) {
+                                headers.set('x-staff-token', elevatedVoidToken);
+                                usedElevatedStaffLane = true;
+                            } else if (applyMenuElevation && isMenuRestrictedRole && elevatedStaffToken) {
                                 headers.set('x-staff-token', elevatedStaffToken);
                                 usedElevatedStaffLane = true;
                             } else if (baseStaffToken) {
                                 headers.set('x-staff-token', baseStaffToken);
                             }
+                        }
+                    } else if (applyVoidElevation && elevatedVoidToken) {
+                        if (!headers.has('x-staff-token')) {
+                            headers.set('x-staff-token', elevatedVoidToken);
+                            usedElevatedStaffLane = true;
                         }
                     } else if (applyMenuElevation && elevatedStaffToken) {
                         if (!headers.has('x-staff-role')) headers.set('x-staff-role', 'Cashier');
@@ -9582,7 +9605,8 @@ function updateAllUI(dirtyDomains = null) {
         if (want('staff') && typeof renderStaffManagementUI === 'function') safe(renderStaffManagementUI);
         if (_isViewActive('settings')) {
             if (want('profile') && typeof generateSettingsQRPreview === 'function') safe(generateSettingsQRPreview);
-            if (want('profile') && typeof refreshAiQuotaDisplay === 'function') safe(refreshAiQuotaDisplay);
+            // Lazy-load AI quota only when Settings view or AI Quota modal is visibly open (saves Netlify invocations)
+            if (want('profile') && _isViewActive('settings') && typeof refreshAiQuotaDisplay === 'function') safe(() => refreshAiQuotaDisplay(false));
             _dirtyRenderTabs.delete('settings');
         }
         if (_isViewActive('staff')) _dirtyRenderTabs.delete('staff');
@@ -9700,13 +9724,24 @@ async function runPendingCleanUpgradeResync() {
             window.setCloudSyncProgress(92, 'Finalizing clean v' + pendingVer + ' workspace...');
         }
 
+        let hasValidPreservedShift = false;
         try {
             localStorage.removeItem('billnaw_pending_clean_resync');
             localStorage.setItem('billnaw_pos_version', pendingVer);
+            localStorage.setItem('billnaw_app_schema_version', pendingVer);
             localStorage.setItem('billnaw_data_epoch', APP_DATA_EPOCH);
-            localStorage.removeItem('billnaw_active_staff');
-            localStorage.removeItem('billnaw_pin_verified_at');
-            localStorage.setItem('billnaw_terminal_locked', 'true');
+            const activeStaffJson = localStorage.getItem('billnaw_active_staff');
+            const activeStaffTok = localStorage.getItem('billnaw_staff_token') || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_staff_token') : '');
+            const pinVerifiedAt = Number(localStorage.getItem('billnaw_pin_verified_at') || 0);
+            const shiftAgeMs = pinVerifiedAt > 0 ? (Date.now() - pinVerifiedAt) : Infinity;
+            hasValidPreservedShift = Boolean(activeStaffJson && activeStaffTok && shiftAgeMs >= 0 && shiftAgeMs < (24 * 60 * 60 * 1000));
+            if (hasValidPreservedShift) {
+                localStorage.removeItem('billnaw_terminal_locked');
+            } else {
+                localStorage.removeItem('billnaw_active_staff');
+                localStorage.removeItem('billnaw_pin_verified_at');
+                localStorage.setItem('billnaw_terminal_locked', 'true');
+            }
             if (typeof window !== 'undefined' && window.location && window.location.search && window.location.search.includes('upgraded=1')) {
                 window.history.replaceState({}, document.title, window.location.pathname);
             }
@@ -9716,13 +9751,20 @@ async function runPendingCleanUpgradeResync() {
         if (typeof window.hideCloudSyncOverlay === 'function') {
             window.hideCloudSyncOverlay(true);
         }
-        if (typeof window.showStaffProfileSelector === 'function') {
-            window.showStaffProfileSelector((window.shopProfile && window.shopProfile.name) || '');
-        } else if (typeof window.lockTerminal === 'function') {
-            window.lockTerminal(false);
+        if (!hasValidPreservedShift) {
+            if (typeof window.showStaffProfileSelector === 'function') {
+                window.showStaffProfileSelector((window.shopProfile && window.shopProfile.name) || '');
+            } else if (typeof window.lockTerminal === 'function') {
+                window.lockTerminal(false);
+            }
         }
         if (typeof showToast === 'function') {
-            showToast(`Billnaw POS v${pendingVer} synced cleanly. Select your staff profile & PIN.`, 'success');
+            showToast(
+                hasValidPreservedShift
+                    ? `Billnaw POS v${pendingVer} synced cleanly. Your active shift is ready.`
+                    : `Billnaw POS v${pendingVer} synced cleanly. Select your staff profile & PIN.`,
+                'success'
+            );
         }
         return { resynced: true, version: pendingVer };
     } catch (err) {

@@ -916,8 +916,18 @@ async function refreshAiMenuQuotaPill() {
         const staffToken = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_staff_token') : null) ||
                            (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_staff_token') : null);
         if (!activeShopId || !authToken || isTerminalLockedNow || !staffToken) return;
+        // Lazy-load AI quota pill only when Menu view or AI Upload modal is visible (unless forced)
+        if (!force && typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+            const menuView = document.getElementById('menu');
+            const uploadModal = document.getElementById('uploadMenuChoiceModal');
+            if (menuView || uploadModal) {
+                const isMenuVisible = Boolean(menuView && menuView.classList && menuView.classList.contains('active'));
+                const isUploadVisible = Boolean(uploadModal && uploadModal.style && uploadModal.style.display && uploadModal.style.display !== 'none');
+                if (!isMenuVisible && !isUploadVisible) return;
+            }
+        }
         const now = Date.now();
-        if (!force && activeShopId === _lastAiQuotaShopId && (now - _lastAiQuotaFetchAt) < 60000) {
+        if (!force && activeShopId === _lastAiQuotaShopId && (now - _lastAiQuotaFetchAt) < 300000) {
             return;
         }
         _lastAiQuotaShopId = activeShopId;

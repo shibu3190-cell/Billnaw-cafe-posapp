@@ -21,6 +21,8 @@ const shopStore = new Map();
 const sessionStore = new Map();
 const rateLimitStore = new Map();
 const recentVerifiedOtpStore = new Map();
+const MAX_REVOKED_TOKENS = 5000;
+const revokedTokenHashes = new Map();
 const OTP_IDEMPOTENCY_WINDOW_MS = 25000;
 
 function getRecentVerifiedOtpSession(email, cleanOtp) {
@@ -139,10 +141,11 @@ const BACKEND_ROLE_PERMISSIONS = {
   ],
   Manager: [
     'take_orders', 'settle_bills', 'apply_discount', 'void_invoice',
-    'manage_menu', 'view_reports', 'manage_inventory', 'dispatch_kot', 'view_tables'
+    'manage_menu', 'view_reports', 'view_expenses', 'manage_inventory',
+    'view_kds', 'dispatch_kot', 'view_tables'
   ],
   Cashier: [
-    'take_orders', 'settle_bills', 'view_tables', 'manage_menu'
+    'take_orders', 'settle_bills', 'view_tables', 'manage_menu', 'dispatch_kot'
   ],
   'Floor Server': [
     'take_orders', 'dispatch_kot', 'view_tables'
@@ -268,7 +271,8 @@ export function createStaffSessionToken({
   staffName = '',
   role = 'Cashier',
   ttlSeconds = 24 * 3600,
-  elevatedMenu = false
+  elevatedMenu = false,
+  elevatedVoid = false
 } = {}) {
   const cleanStoreCode = String(storeCode || '').trim().toUpperCase();
   const normRole = normalizeBackendRole(role || 'Cashier');
@@ -281,6 +285,7 @@ export function createStaffSessionToken({
     staffName: String(staffName || '').slice(0, 80),
     role: normRole,
     elevatedMenu: Boolean(elevatedMenu),
+    elevatedVoid: Boolean(elevatedVoid),
     ttlSeconds
   });
 }
@@ -344,7 +349,8 @@ export function issueStaffSessionTokenForStore({
   storeState = null,
   pin = '',
   staffId = null,
-  elevateMenu = false
+  elevateMenu = false,
+  elevateVoid = false
 } = {}) {
   if (!authResult || authResult.authorized === false || !authResult.user) {
     return { ok: false, status: 401, error: 'Shop authentication required.' };
@@ -435,9 +441,59 @@ export function issueStaffSessionTokenForStore({
       staffToken,
       expiresIn: ttlSeconds,
       elevatedMenu: true,
+      elevatedVoid: false,
       staff: {
         id: callerStaff ? callerStaff.id : (safeRequestedStaffId || 'admin_menu_override'),
         name: callerStaff?.name || 'Menu Override',
+        role: baseRole
+      }
+    };
+  }
+
+  if (elevateVoid) {
+    const supervisorCandidates = activeStaffList.filter(s => {
+      const r = normalizeBackendRole(s.role);
+      return r === 'Admin' || r === 'Owner' || r === 'Manager';
+    });
+    const supervisorMatched = supervisorCandidates.find(s => verifyStaffPinHashServer(cleanPin, s, profile, { storeHasCustomAdminPin })) ||
+      (supervisorCandidates.every(s => { const r = normalizeBackendRole(s.role); return r !== 'Admin' && r !== 'Owner'; }) &&
+        verifyStaffPinHashServer(cleanPin, { role: 'Admin' }, profile, { storeHasCustomAdminPin })
+          ? { id: 'admin_pin_override', name: 'Admin', role: 'Admin' }
+          : null);
+
+    if (!supervisorMatched) {
+      return { ok: false, status: 403, error: 'Invalid Manager or Admin PIN for bill void authorization.' };
+    }
+
+    const callerStaff = safeRequestedStaffId
+      ? activeStaffList.find(s => String(s.id) === safeRequestedStaffId)
+      : null;
+    // Least privilege: mirror elevateMenu — default unmatched/missing callerStaff to Floor Server, never Cashier
+    let baseRole = callerStaff ? normalizeBackendRole(callerStaff.role || 'Floor Server') : 'Floor Server';
+    if ((ROLE_HIERARCHY_RANK[baseRole] || 0) > tokenRank) {
+      baseRole = tokenRole;
+    }
+    const ttlSeconds = 5 * 60; // Short-lived 5-minute single-purpose void override
+    const staffToken = createStaffSessionToken({
+      storeCode,
+      email: authResult.user.email || '',
+      staffId: callerStaff ? String(callerStaff.id) : (safeRequestedStaffId || String(supervisorMatched.id || 'void_override')),
+      staffName: callerStaff?.name || supervisorMatched.name || 'Void Override',
+      role: baseRole,
+      ttlSeconds,
+      elevatedMenu: false,
+      elevatedVoid: true
+    });
+    return {
+      ok: true,
+      status: 200,
+      staffToken,
+      expiresIn: ttlSeconds,
+      elevatedMenu: false,
+      elevatedVoid: true,
+      staff: {
+        id: callerStaff ? callerStaff.id : (safeRequestedStaffId || supervisorMatched.id || 'void_override'),
+        name: callerStaff?.name || supervisorMatched.name || 'Void Override',
         role: baseRole
       }
     };
@@ -779,9 +835,11 @@ export function verifyEndpointAccess({ authResult, eventOrReq, requiredPermissio
       };
     }
 
-    // Least-privilege temporary Admin-PIN menu elevation: grants ONLY manage_menu, never settle_bills/void_invoice!
+    // Least-privilege temporary Admin/Manager overrides:
+    // elevatedMenu grants ONLY manage_menu; elevatedVoid grants ONLY void_invoice!
     const isMenuElevatedGrant = Boolean(staffCheck.payload?.elevatedMenu === true && requiredPermission === 'manage_menu');
-    if (!isMenuElevatedGrant && !hasRolePermission(signedRole, requiredPermission)) {
+    const isVoidElevatedGrant = Boolean(staffCheck.payload?.elevatedVoid === true && requiredPermission === 'void_invoice');
+    if (!isMenuElevatedGrant && !isVoidElevatedGrant && !hasRolePermission(signedRole, requiredPermission)) {
       return {
         allowed: false,
         status: 403,
@@ -795,12 +853,13 @@ export function verifyEndpointAccess({ authResult, eventOrReq, requiredPermissio
       role: signedRole,
       verifiedStaffToken: true,
       elevatedMenu: isMenuElevatedGrant,
+      elevatedVoid: isVoidElevatedGrant,
       staffId: staffCheck.payload?.staffId || ''
     };
   }
 
-  // Optional strict rollout gate (disabled by default for zero-downtime live existing customers mid-shift/offline)
-  if (process.env.REQUIRE_SIGNED_STAFF_TOKEN === 'true' && !authResult.isAdminSecret && tokenRole !== 'SuperAdmin') {
+  // P2-A Fail-closed signed staff session token enforcement in production (explicit env override respected)
+  if (isSignedStaffTokenRequired() && !authResult.isAdminSecret && tokenRole !== 'SuperAdmin') {
     return {
       allowed: false,
       status: 401,
@@ -838,6 +897,9 @@ export function verifyEndpointAccess({ authResult, eventOrReq, requiredPermissio
   return { allowed: true, role: tokenRole };
 }
 
+let _authStoreWriteChain = Promise.resolve();
+let _authStoreWriteSeq = 0;
+
 export function saveAuthStoreToDisk() {
   try {
     if (!fs.existsSync(DATA_DIR)) {
@@ -846,9 +908,20 @@ export function saveAuthStoreToDisk() {
     const data = {
       users: Array.from(userStore.entries()),
       shops: Array.from(shopStore.entries()),
-      sessions: Array.from(sessionStore.entries())
+      sessions: Array.from(sessionStore.entries()),
+      revokedTokenHashes: Array.from(revokedTokenHashes.entries())
     };
-    fs.writeFileSync(AUTH_FILE, JSON.stringify(data, null, 2), 'utf8');
+    const payload = JSON.stringify(data, null, 2);
+    const tmpFile = `${AUTH_FILE}.tmp.${process.pid}.${++_authStoreWriteSeq}`;
+    _authStoreWriteChain = _authStoreWriteChain
+      .then(async () => {
+        await fs.promises.writeFile(tmpFile, payload, 'utf8');
+        await fs.promises.rename(tmpFile, AUTH_FILE);
+      })
+      .catch(async (err) => {
+        try { await fs.promises.unlink(tmpFile); } catch (_) {}
+        console.warn('[AUTH STORE] Async disk write warning:', err?.message || err);
+      });
   } catch (err) {
     console.warn('[AUTH STORE] Disk write warning:', err.message);
   }
@@ -867,6 +940,12 @@ export function loadAuthStoreFromDisk() {
       }
       if (Array.isArray(data.sessions)) {
         data.sessions.forEach(([k, v]) => sessionStore.set(k, v));
+      }
+      if (Array.isArray(data.revokedTokenHashes)) {
+        const nowMs = Date.now();
+        data.revokedTokenHashes.forEach(([h, expMs]) => {
+          if (h && expMs && nowMs <= expMs) revokedTokenHashes.set(h, expMs);
+        });
       }
     }
   } catch (err) {
@@ -905,6 +984,18 @@ export function isValidEmail(email) {
  */
 export function hashPassword(password, salt) {
   return crypto.pbkdf2Sync(password, salt, 10000, 64, 'sha512').toString('hex');
+}
+
+/**
+ * Non-blocking async PBKDF2 password hashing for hot HTTP request handlers.
+ */
+export function hashPasswordAsync(password, salt) {
+  return new Promise((resolve, reject) => {
+    crypto.pbkdf2(password, salt, 10000, 64, 'sha512', (err, derivedKey) => {
+      if (err) return reject(err);
+      resolve(derivedKey.toString('hex'));
+    });
+  });
 }
 
 /**
@@ -968,9 +1059,12 @@ export function getAuthTokenSecret() {
   if (CONFIG?.jwtSecret && typeof CONFIG.jwtSecret === 'string' && CONFIG.jwtSecret.trim().length >= 16) {
     return CONFIG.jwtSecret.trim();
   }
-  if (!_warnedMissingJwtSecret && (process.env.NETLIFY || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test') {
-    _warnedMissingJwtSecret = true;
-    console.error('[SECURITY WARNING] JWT_SECRET environment variable is not configured! Using ephemeral per-instance secret — set JWT_SECRET in Netlify/production environment variables for cross-container session continuity.');
+  if (isProductionRuntime()) {
+    if (!_warnedMissingJwtSecret) {
+      _warnedMissingJwtSecret = true;
+      console.error('[SECURITY FATAL] JWT_SECRET environment variable is not configured in production! Failing closed.');
+    }
+    throw new Error('Server misconfiguration: JWT_SECRET environment variable must be configured (>= 16 chars) in production.');
   }
   if (!_ephemeralServerSecret) {
     _ephemeralServerSecret = crypto.randomBytes(32).toString('hex');
@@ -1007,8 +1101,20 @@ export function createSignedAuthToken(payload = {}) {
   return `${header}.${body}.${signature}`;
 }
 
-function isProductionRuntime() {
-  return Boolean((process.env.NETLIFY || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
+export function isProductionRuntime() {
+  if (process.env.NODE_ENV === 'test') return false;
+  return Boolean(
+    process.env.NETLIFY ||
+    process.env.K_SERVICE ||
+    process.env.K_REVISION ||
+    process.env.NODE_ENV === 'production'
+  );
+}
+
+export function isSignedStaffTokenRequired() {
+  if (process.env.REQUIRE_SIGNED_STAFF_TOKEN === 'true') return true;
+  if (process.env.REQUIRE_SIGNED_STAFF_TOKEN === 'false') return false;
+  return isProductionRuntime();
 }
 
 function loadFirebaseServiceAccountForCustomToken() {
@@ -1097,9 +1203,7 @@ export function createCustomAuthToken(payload) {
   return createFirebaseCustomToken(payload) || createSignedAuthToken(payload);
 }
 
-// Bounded in-memory JWT revocation blocklist keyed by SHA-256 hash of revoked JWTs
-const MAX_REVOKED_TOKENS = 5000;
-const revokedTokenHashes = new Map();
+// Bounded JWT revocation blocklist keyed by SHA-256 hash of revoked JWTs (initialized above loadAuthStoreFromDisk)
 
 function hashRawToken(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex');
@@ -1130,6 +1234,7 @@ export function markJwtTokenRevoked(rawToken) {
   } catch (_) {}
   pruneRevokedTokens();
   revokedTokenHashes.set(hashRawToken(token), expMs);
+  saveAuthStoreToDisk();
   return true;
 }
 
@@ -1179,7 +1284,12 @@ export function verifySignedAuthToken(rawToken) {
   }
 
   // 2. Verify signature with constant-time comparison
-  const secret = getAuthTokenSecret();
+  let secret;
+  try {
+    secret = getAuthTokenSecret();
+  } catch (err) {
+    return { valid: false, error: err?.message || 'Server authentication configuration error.' };
+  }
   const expectedSig = crypto.createHmac('sha256', secret).update(`${headerB64}.${bodyB64}`).digest('base64url');
 
   const sigBuffer = Buffer.from(sigB64);
@@ -1754,14 +1864,19 @@ export async function sendActualOtpEmail(toEmail, otp, purpose = 'login') {
   // 1. Resend API support if configured
   if (CONFIG?.email?.resendApiKey) {
     try {
+      const rawCfgFrom = String(CONFIG?.email?.from || '').trim();
+      const resendFrom = process.env.SMTP_FROM || process.env.EMAIL_FROM ||
+        (rawCfgFrom.includes('@') ? rawCfgFrom : '') ||
+        (CONFIG?.email?.user ? `"Billnaw POS" <${CONFIG.email.user}>` : 'Billnaw POS <onboarding@resend.dev>');
       const res = await fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${CONFIG.email.resendApiKey}`,
           'Content-Type': 'application/json'
         },
+        signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(8000) : undefined,
         body: JSON.stringify({
-          from: CONFIG.email.from || 'Billnaw POS <onboarding@resend.dev>',
+          from: resendFrom,
           to: [toEmail],
           subject,
           html,
@@ -1787,6 +1902,9 @@ export async function sendActualOtpEmail(toEmail, otp, purpose = 'login') {
         host: CONFIG.email.host,
         port: CONFIG.email.port,
         secure: CONFIG.email.secure,
+        connectionTimeout: 8000,
+        greetingTimeout: 8000,
+        socketTimeout: 10000,
         auth: {
           user: CONFIG.email.user,
           pass: CONFIG.email.pass
@@ -1806,9 +1924,13 @@ export async function sendActualOtpEmail(toEmail, otp, purpose = 'login') {
     }
   }
 
-  // Fallback: Terminal logger for development
-  console.log(`[AUTH OTP] 📧 Verification code for ${toEmail}: ${otp}`);
-  return { sent: false, devMock: true };
+  // Fallback: Terminal logger strictly for non-production development (never log plaintext OTPs in production)
+  if (!isProductionRuntime()) {
+    console.log(`[AUTH OTP] 📧 Verification code for ${toEmail}: ${otp}`);
+    return { sent: false, devMock: true };
+  }
+  console.error(`[AUTH OTP] Production email delivery failed for ${toEmail} (neither Resend nor SMTP succeeded).`);
+  return { sent: false, error: 'Email delivery failed in production.' };
 }
 
 /**
@@ -3240,7 +3362,7 @@ export function computeSlidingTokenRefreshes(reqOrEvent, authResult, storeCode) 
   if (ctx.staffToken) {
     const staffCheck = verifyStaffSessionToken(ctx.staffToken, authStore);
     const sp = staffCheck.valid ? staffCheck.payload : null;
-    if (sp && sp.elevatedMenu !== true && sp.exp && (sp.exp - nowEpochSec) < SLIDING_STAFF_REFRESH_WINDOW_SEC) {
+    if (sp && sp.elevatedMenu !== true && sp.elevatedVoid !== true && sp.exp && (sp.exp - nowEpochSec) < SLIDING_STAFF_REFRESH_WINDOW_SEC) {
       const signedRole = normalizeBackendRole(staffCheck.role || 'Cashier');
       if ((ROLE_HIERARCHY_RANK[signedRole] || 0) <= (ROLE_HIERARCHY_RANK[primaryRole] || 0)) {
         refreshedStaffToken = createStaffSessionToken({
@@ -3250,6 +3372,7 @@ export function computeSlidingTokenRefreshes(reqOrEvent, authResult, storeCode) 
           staffName: sp.staffName || '',
           role: signedRole,
           elevatedMenu: false,
+          elevatedVoid: false,
           ttlSeconds: 24 * 3600
         });
       }
@@ -3353,6 +3476,7 @@ export function enforceTenantRbac(reqOrEvent, {
   let effectiveRole = primaryRole;
   let staffPayload = null;
   let elevatedMenu = isSuperAdmin;
+  let elevatedVoid = isSuperAdmin;
   const permList = Array.isArray(allowedPermissions) && allowedPermissions.length > 0
     ? allowedPermissions.filter(Boolean)
     : (requiredPermission ? [requiredPermission] : []);
@@ -3382,7 +3506,8 @@ export function enforceTenantRbac(reqOrEvent, {
     staffPayload = staffCheck.payload || null;
     effectiveRole = signedRole;
     elevatedMenu = staffPayload?.elevatedMenu === true;
-  } else if (!isSuperAdmin && permList.length > 0 && process.env.REQUIRE_SIGNED_STAFF_TOKEN === 'true') {
+    elevatedVoid = staffPayload?.elevatedVoid === true;
+  } else if (!isSuperAdmin && permList.length > 0 && isSignedStaffTokenRequired()) {
     return {
       authorized: false,
       status: 401,
@@ -3403,7 +3528,8 @@ export function enforceTenantRbac(reqOrEvent, {
   if (permList.length > 0 && !isSuperAdmin) {
     const hasAccess = permList.some((perm) => (
       hasRolePermission(effectiveRole, perm) ||
-      (perm === 'manage_menu' && elevatedMenu)
+      (perm === 'manage_menu' && elevatedMenu) ||
+      (perm === 'void_invoice' && elevatedVoid)
     ));
     if (!hasAccess) {
       return {
@@ -3418,7 +3544,7 @@ export function enforceTenantRbac(reqOrEvent, {
 
   // 6. Sliding token refresh: seamlessly renew expiring valid shop (<7d) & non-elevated staff (<6h) JWTs
   // Never refresh on logout/revoke (skipTokenRefresh), never refresh empty-storeCode tokens,
-  // and NEVER sliding-refresh temporary 30-min elevatedMenu tokens!
+  // and NEVER sliding-refresh temporary elevatedMenu or elevatedVoid tokens!
   const nowEpochSec = Math.floor(Date.now() / 1000);
   const canRefreshTenantToken = Boolean(!skipTokenRefresh && !isSuperAdmin && authStore && effectiveStoreCode === authStore);
   let refreshedToken = skipTokenRefresh ? null : (authResult.refreshedToken || null);
@@ -3438,7 +3564,9 @@ export function enforceTenantRbac(reqOrEvent, {
     canRefreshTenantToken &&
     staffPayload &&
     !elevatedMenu &&
+    !elevatedVoid &&
     staffPayload.elevatedMenu !== true &&
+    staffPayload.elevatedVoid !== true &&
     staffPayload.exp &&
     (staffPayload.exp - nowEpochSec) < SLIDING_STAFF_REFRESH_WINDOW_SEC
   ) {
@@ -3449,6 +3577,7 @@ export function enforceTenantRbac(reqOrEvent, {
       staffName: staffPayload.staffName || '',
       role: effectiveRole,
       elevatedMenu: false,
+      elevatedVoid: false,
       ttlSeconds: 24 * 3600
     });
   }
@@ -3461,6 +3590,7 @@ export function enforceTenantRbac(reqOrEvent, {
     primaryRole,
     isSuperAdmin,
     elevatedMenu,
+    elevatedVoid,
     viaAdminSecret: false,
     user: authResult.user,
     staff: staffPayload,

@@ -661,8 +661,20 @@ function _canFetchAiQuotaRemote() {
     return true;
 }
 
-async function refreshAiQuotaDisplay() {
+let _lastSettingsAiQuotaFetchAt = 0;
+let _lastSettingsAiQuotaShopId = '';
+async function refreshAiQuotaDisplay(force = false) {
     if (!_canFetchAiQuotaRemote()) return;
+    // Lazy-load AI quota only when Settings view or Client Quota modal is visible (unless forced)
+    if (!force && typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+        const settingsView = document.getElementById('settings');
+        const quotaModal = document.getElementById('clientQuotaModal');
+        if (settingsView || quotaModal) {
+            const isSettingsVisible = Boolean(settingsView && settingsView.classList && settingsView.classList.contains('active'));
+            const isQuotaModalVisible = Boolean(quotaModal && quotaModal.style && quotaModal.style.display && quotaModal.style.display !== 'none');
+            if (!isSettingsVisible && !isQuotaModalVisible) return;
+        }
+    }
     const authToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token')) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token')) || '';
     const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
     const elevatedToken = (pinAuthUntil > Date.now() && typeof sessionStorage !== 'undefined') ? (sessionStorage.getItem('billnaw_elevated_staff_token') || '') : '';
@@ -671,6 +683,12 @@ async function refreshAiQuotaDisplay() {
     try {
         const customKey = getCustomGeminiKey();
         const activeShopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (typeof shopProfile !== 'undefined' && shopProfile.storeCode) || (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_store_code') : null) || '';
+        const now = Date.now();
+        if (!force && activeShopId && activeShopId === _lastSettingsAiQuotaShopId && (now - _lastSettingsAiQuotaFetchAt) < 300000) {
+            return;
+        }
+        _lastSettingsAiQuotaShopId = activeShopId;
+        _lastSettingsAiQuotaFetchAt = now;
         const headers = {};
         if (customKey) headers['x-gemini-api-key'] = customKey;
         if (activeShopId) headers['x-shop-id'] = activeShopId;
@@ -949,7 +967,7 @@ async function saveClientQuotaSettings() {
             showToast("ℹ️ Custom key cleared. Using global shared Gemini key.");
         }
         closeClientQuotaModal();
-        refreshAiQuotaDisplay();
+        refreshAiQuotaDisplay(true);
         if (typeof refreshAiMenuQuotaPill === 'function') refreshAiMenuQuotaPill(true);
     } catch (err) {
         alert("Error updating client quota: " + err.message);
@@ -1859,7 +1877,7 @@ function switchTab(tabId) {
                         const navMenuEl = document.getElementById('nav-menu');
                         if (navMenuEl) navMenuEl.classList.remove('locked');
                     }
-                    switchTabDirect(tabId);
+                    switchTabDirect(tabId, { bypassTabRbac: true });
                 }
             });
             return;
@@ -1871,13 +1889,15 @@ function switchTab(tabId) {
     switchTabDirect(tabId);
 }
 
-function switchTabDirect(tabId) {
-    // Enforce staff tab access even when invoked programmatically via switchTabDirect
+function switchTabDirect(tabId, options = {}) {
+    // Enforce staff tab access even when invoked programmatically via switchTabDirect,
+    // while honoring explicit verified Spot Manager/Admin PIN override grants.
+    const bypassTabRbac = Boolean(options && options.bypassTabRbac === true);
     const _activeStaffNav = (window && window.currentStaff) || (typeof currentStaff !== 'undefined' ? currentStaff : null);
     const _accessCheckNav = (window && typeof window.canStaffAccessTab === 'function')
         ? window.canStaffAccessTab
         : (typeof canStaffAccessTab === 'function' ? canStaffAccessTab : null);
-    if (_activeStaffNav && _accessCheckNav && !_accessCheckNav(_activeStaffNav, tabId)) {
+    if (!bypassTabRbac && _activeStaffNav && _accessCheckNav && !_accessCheckNav(_activeStaffNav, tabId)) {
         if (typeof showToast === 'function') showToast('Access restricted for your role.', 'error');
         return;
     }
@@ -2928,7 +2948,12 @@ async function confirmSwitchShopCode() {
 window.confirmSwitchShopCode = confirmSwitchShopCode;
 
 function openStatementModal() {
-    if (!_requireAdminAccess('view financial statements', 'statementModal')) return;
+    if (checkFloorServerModalBlock('statementModal')) return;
+    const normRole = _getNormalizedCurrentRole();
+    if (normRole !== 'Admin' && normRole !== 'Manager') {
+        if (typeof showToast === 'function') showToast('Permission denied: Only Store Admin or Manager can view financial statements.', 'error');
+        return;
+    }
     const modal = document.getElementById('statementModal');
     if (modal) {
         modal.style.display = 'flex';

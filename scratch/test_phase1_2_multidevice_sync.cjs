@@ -328,8 +328,9 @@ async function main() {
     const cEnd = staffJs.indexOf('window.canStaffAccessTab = canStaffAccessTab;') + 'window.canStaffAccessTab = canStaffAccessTab;'.length;
     vm.runInNewContext(staffJs.slice(cStart, cEnd), sandbox);
     assert.strictEqual(sandbox.canStaffAccessTab({ role: 'Cashier' }, 'dashboard'), true, 'Cashier must have read-only Today Shift Summary access in #dashboard');
-    assert.strictEqual(sandbox.canStaffAccessTab({ role: 'Manager' }, 'dashboard'), false, 'Manager remains restricted from #dashboard');
+    assert.strictEqual(sandbox.canStaffAccessTab({ role: 'Manager' }, 'dashboard'), true, 'Manager has Full Reports access in #dashboard (P2-B)');
     assert.strictEqual(sandbox.canStaffAccessTab({ role: 'Floor Server' }, 'dashboard'), false, 'Floor Server remains restricted from #dashboard');
+    assert.strictEqual(sandbox.canStaffAccessTab({ role: 'Kitchen Chef' }, 'dashboard'), false, 'Kitchen Chef remains restricted from #dashboard');
 
     // 2. dashboard.js enforces Today-only & hides sensitive Margin/Expense/Export controls for Cashier
     assert.ok(

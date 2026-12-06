@@ -1,5 +1,6 @@
 const { handler } = require('../netlify/functions/api.js');
 const assert = require('assert');
+const EXPECTED_APP_VERSION = require('../package.json').version;
 
 async function runTests() {
   const { createSignedAuthToken } = await import('../server/auth-service.js');
@@ -21,7 +22,7 @@ async function runTests() {
   console.log('Test 1 (rawUrl):', res1.statusCode, res1.body);
   const data1 = JSON.parse(res1.body);
   assert.strictEqual(res1.statusCode, 200);
-  assert.strictEqual(data1.version, '3.0.0');
+  assert.strictEqual(data1.version, EXPECTED_APP_VERSION);
 
   // Test 2: Netlify rewrite with x-nf-original-url
   const res2 = await handler({
@@ -32,7 +33,7 @@ async function runTests() {
   console.log('Test 2 (x-nf-original-url):', res2.statusCode, res2.body);
   const data2 = JSON.parse(res2.body);
   assert.strictEqual(res2.statusCode, 200);
-  assert.strictEqual(data2.version, '3.0.0');
+  assert.strictEqual(data2.version, EXPECTED_APP_VERSION);
 
   // Test 3: Direct /api/version path
   const res3 = await handler({
@@ -43,7 +44,7 @@ async function runTests() {
   console.log('Test 3 (direct /api/version):', res3.statusCode, res3.body);
   const data3 = JSON.parse(res3.body);
   assert.strictEqual(res3.statusCode, 200);
-  assert.strictEqual(data3.version, '3.0.0');
+  assert.strictEqual(data3.version, EXPECTED_APP_VERSION);
 
   // Test 4: /.netlify/functions/api/version path
   const res4 = await handler({
@@ -54,7 +55,7 @@ async function runTests() {
   console.log('Test 4 (direct functions path):', res4.statusCode, res4.body);
   const data4 = JSON.parse(res4.body);
   assert.strictEqual(res4.statusCode, 200);
-  assert.strictEqual(data4.version, '3.0.0');
+  assert.strictEqual(data4.version, EXPECTED_APP_VERSION);
 
   // Test 5: /api/gemini/status with x-nf-original-url (unauth -> 401; authenticated -> 200)
   const res5Unauth = await handler({

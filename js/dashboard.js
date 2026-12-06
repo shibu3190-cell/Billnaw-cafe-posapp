@@ -1247,7 +1247,7 @@ async function ensureChartJsLoaded() {
     if (window.Chart) return true;
     if (typeof loadLazyScript !== 'function') return false;
     try {
-        await loadLazyScript('js/vendor/chart.umd.min.js?v=3014');
+        await loadLazyScript('js/vendor/chart.umd.min.js?v=3015');
         return Boolean(window.Chart);
     } catch (localErr) {
         try {
@@ -2141,6 +2141,7 @@ async function voidTransaction(orderId) {
             requestManagerOverride({
                 title: "Manager Authorization Required",
                 actionDescription: `Enter Manager or Admin PIN to void Bill #${order.billNo || order.id}:`,
+                grantVoidSession: true,
                 onSuccess: (authorizingManager) => {
                     _authorizedVoidOrderApprovers.set(String(orderId), authorizingManager || { name: 'Manager Override', role: 'Manager' });
                     voidTransaction(orderId);
@@ -2188,7 +2189,9 @@ async function voidTransaction(orderId) {
     if (typeof persistHistoryFirebase === 'function') {
         try { syncResult = await persistHistoryFirebase(order); } catch (e) {}
     }
-    if (syncResult === false && typeof window !== 'undefined' && Number(window._lastBackendSyncStatus) === 403) {
+    const isSpotOverrideVoid = Boolean(approvedSupervisor && !_hasSupervisorAccess());
+    const lastSyncStatus = typeof window !== 'undefined' ? Number(window._lastBackendSyncStatus) : 0;
+    if (syncResult === false && (lastSyncStatus === 403 || isSpotOverrideVoid)) {
         order.status = prevSnapshot.status;
         if (prevSnapshot.voided_by === undefined) delete order.voided_by; else order.voided_by = prevSnapshot.voided_by;
         if (prevSnapshot.voided_at === undefined) delete order.voided_at; else order.voided_at = prevSnapshot.voided_at;
@@ -2198,7 +2201,14 @@ async function voidTransaction(orderId) {
         saveToLocal();
         if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
         closeTransactionActionSheet();
-        if (typeof showToast === 'function') showToast("Void rejected by server (403): Manager or Admin session required to void settled bills.", "error");
+        if (typeof showToast === 'function') {
+            showToast(
+                lastSyncStatus === 403
+                    ? "Void rejected by server (403): Manager or Admin session required to void settled bills."
+                    : "Void could not sync with cloud server — rolled back safely. Please retry when online.",
+                "error"
+            );
+        }
         renderDashboardAnalytics();
         if (typeof updateAllUI === 'function') updateAllUI();
         return;

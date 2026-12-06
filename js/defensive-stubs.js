@@ -34,8 +34,8 @@ window.openStatementModal = function() {
     if (typeof checkFloorServerModalBlock === 'function' && checkFloorServerModalBlock('statementModal')) return;
     if (typeof currentStaff !== 'undefined' && currentStaff && currentStaff.role) {
         const norm = (typeof normalizeRole === 'function') ? normalizeRole(currentStaff.role) : currentStaff.role;
-        if (norm !== 'Admin') {
-            if (typeof showToast === 'function') showToast('Admin authorization required to view statements.', 'error');
+        if (norm !== 'Admin' && norm !== 'Manager') {
+            if (typeof showToast === 'function') showToast('Admin or Manager authorization required to view statements.', 'error');
             return;
         }
     }

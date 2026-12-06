@@ -67,7 +67,8 @@ import {
   enforceTenantRbac,
   computeSlidingTokenRefreshes,
   resolveAndValidateNetworkPrinterTarget,
-  validateGoogleSheetsWebhookUrl
+  validateGoogleSheetsWebhookUrl,
+  isProductionRuntime
 } from './server/auth-service.js';
 import { getShopSubscription, updateShopSubscription, validateSubscriptionTransition } from './server/subscription-service.js';
 import { executeValidateDeviceAndLogin } from './database/server-functions/device-security.js';
@@ -108,15 +109,18 @@ import { runDailyDataRetentionRoutine } from './database/server-functions/retent
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Synchronize modular stylesheets from css/ into production style.css on boot
-try {
-  const cssDir = path.join(__dirname, 'css');
-  if (fs.existsSync(cssDir)) {
-    const { bundleStylesheets } = await import('./scripts/bundle-css.cjs');
-    bundleStylesheets();
+// Synchronize modular stylesheets from css/ into style.css ONLY in non-production local dev
+// (Production builds run `npm run build` at build time so Cloud Run cold boots stay non-blocking)
+if (!isProductionRuntime()) {
+  try {
+    const cssDir = path.join(__dirname, 'css');
+    if (fs.existsSync(cssDir)) {
+      const { bundleStylesheets } = await import('./scripts/bundle-css.cjs');
+      bundleStylesheets();
+    }
+  } catch (bundleErr) {
+    console.warn('[CSS Bundler] Startup note:', bundleErr.message);
   }
-} catch (bundleErr) {
-  console.warn('[CSS Bundler] Startup note:', bundleErr.message);
 }
 
 // Global Process Exception & Rejection Handlers for Server Resilience
@@ -148,6 +152,58 @@ try {
 }
 
 const app = express();
+app.set('trust proxy', 1);
+
+// Explicit CORS Allowlist Middleware (Cloud Run + Cloudflare Pages + Capacitor APK ready)
+function isAllowedCorsOrigin(origin) {
+  if (!origin || typeof origin !== 'string') return false;
+  const cleanOrigin = origin.trim().replace(/\/+$/, '');
+  const envOrigins = String(process.env.ALLOWED_ORIGINS || process.env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map(s => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  if (envOrigins.includes(cleanOrigin)) return true;
+
+  const siteOrigins = [process.env.PUBLIC_ORIGIN, process.env.NETLIFY_SITE_URL, process.env.URL, process.env.DEPLOY_PRIME_URL]
+    .map(s => String(s || '').trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  if (siteOrigins.includes(cleanOrigin)) return true;
+
+  try {
+    const parsed = new URL(cleanOrigin);
+    const host = parsed.hostname.toLowerCase();
+    // Allow Capacitor native shell origins and local development
+    if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && (host === 'localhost' || host === '127.0.0.1')) {
+      return true;
+    }
+    if (parsed.protocol === 'capacitor:' && host === 'localhost') {
+      return true;
+    }
+    // Allow official Billnaw hosted Netlify / Cloudflare Pages origins
+    if (parsed.protocol === 'https:' && (host === 'billnawcafepos.netlify.app' || host.endsWith('.billnawcafepos.pages.dev') || host === 'billnawcafepos.pages.dev')) {
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && isAllowedCorsOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-shop-id, x-shop-email, x-store-code, x-auth-token, x-staff-token, x-staff-role, x-staff-id, x-session-token, x-gemini-api-key, x-api-key, x-admin-secret');
+    res.setHeader('Access-Control-Expose-Headers', 'x-refreshed-token, x-refreshed-staff-token, x-staff-token-invalid, Authorization, Content-Type');
+  }
+  if (req.method === 'OPTIONS') {
+    if (origin && !isAllowedCorsOrigin(origin)) {
+      return res.status(403).json({ success: false, error: 'CORS origin not allowed.' });
+    }
+    return res.status(204).end();
+  }
+  next();
+});
 
 // Security Headers Middleware
 app.use((req, res, next) => {
@@ -209,17 +265,25 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+app.use(express.json({ limit: '12mb' }));
+app.use(express.urlencoded({ extended: true, limit: '12mb' }));
 
-// Health check endpoint
+// Health check endpoint — single-source version loaded from package.json
 const APP_BUILD_TIMESTAMP = Date.now().toString();
-const APP_VERSION = "3.0.0";
+let APP_VERSION = "4.5.3";
+let APP_ASSET_VER = "3015";
+try {
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+  if (pkgJson && pkgJson.version) APP_VERSION = String(pkgJson.version).trim();
+  if (pkgJson && pkgJson.assetVer) APP_ASSET_VER = String(pkgJson.assetVer).trim();
+} catch (_) {}
 
 app.get('/api/version', (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
   res.json({
     version: APP_VERSION,
-    requiresCleanResync: true,
+    assetVer: APP_ASSET_VER,
+    requiresCleanResync: false,
     buildTime: APP_BUILD_TIMESTAMP,
     subscription: {
       plan: 'billnaw Pro',
@@ -437,6 +501,14 @@ app.post('/api/print/network', async (req, res) => {
   const targetHost = targetCheck.host;
   const connectHost = targetCheck.resolvedIp || targetCheck.host;
   const targetPort = targetCheck.port;
+
+  // Cloud Production Gate: After SSRF validation, refuse opening raw TCP sockets unless explicitly opted in
+  if (isProductionRuntime() && process.env.ENABLE_LAN_PRINTER_PROXY !== 'true') {
+    return res.status(501).json({
+      success: false,
+      error: 'Raw TCP LAN printer proxy is disabled in cloud production unless ENABLE_LAN_PRINTER_PROXY=true. Use Web Bluetooth, WebUSB, or Cloud KOT Relay.'
+    });
+  }
 
   // 3. Open Non-blocking TCP Socket to validated LAN Printer
   const socket = new net.Socket();
@@ -1734,7 +1806,7 @@ app.post('/api/auth/staff-token', async (req, res) => {
       return res.status(429).json({ success: false, error: storeRateCheck.error, retryAfter: storeRateCheck.retryAfter });
     }
 
-    const { pin, staffId, elevateMenu } = req.body || {};
+    const { pin, staffId, elevateMenu, elevateVoid } = req.body || {};
     // Auth Security Guard (CRITICAL-1): ALWAYS verify staff PIN & Active/Revoked status against authoritative Firestore
     // (staff unlock happens ~1x/24h shift; never accept revoked staff or login-seeded default '1234' from stale cache).
     // Fall back to persistent cache / in-memory store ONLY if Firestore itself is unreachable.
@@ -1765,7 +1837,8 @@ app.post('/api/auth/staff-token', async (req, res) => {
       storeState,
       pin,
       staffId,
-      elevateMenu: Boolean(elevateMenu)
+      elevateMenu: Boolean(elevateMenu),
+      elevateVoid: Boolean(elevateVoid)
     });
     if (!issued.ok) {
       return res.status(issued.status || 401).json({ success: false, error: issued.error });
@@ -1775,7 +1848,8 @@ app.post('/api/auth/staff-token', async (req, res) => {
       staffToken: issued.staffToken,
       staff: issued.staff,
       expiresIn: issued.expiresIn,
-      elevatedMenu: Boolean(issued.elevatedMenu)
+      elevatedMenu: Boolean(issued.elevatedMenu),
+      elevatedVoid: Boolean(issued.elevatedVoid)
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message || 'Failed to issue staff session token' });
@@ -2275,14 +2349,16 @@ app.post('/api/sync/store-data', async (req, res) => {
     const voidAndEditRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'void_invoice' });
     const supervisorEditRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'apply_discount' });
     const allowVoidAndEdit = Boolean(
-      voidAndEditRbac.allowed ||
+      (voidAndEditRbac.allowed && !voidAndEditRbac.elevatedVoid) ||
       (supervisorEditRbac.allowed && String(supervisorEditRbac.role || '').trim().toLowerCase() === 'manager')
     );
+    const allowVoidOnly = Boolean(voidAndEditRbac.allowed && voidAndEditRbac.elevatedVoid === true);
 
     const result = await syncStoreToFirestoreREST(code, {
       ownerEmail: normalizedEmail || undefined,
       profile: safeProfile,
       allowVoidAndEdit,
+      allowVoidOnly,
       staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates, stockDeltas, stockModifiedIds, replaceMenu
     }, { canEditStock: Boolean(menuStockRbac.allowed) });
     res.status(result.success ? 200 : (result.status >= 400 ? result.status : 500)).json(result);
@@ -2867,15 +2943,60 @@ app.post('/api/admin/maintenance/purge', async (req, res) => {
   }
 });
 
-// Statement generation cache / metadata map (Requirement R3)
+// Statement generation cache / metadata map (Requirement R3) with disk persistence across restarts
 const MAX_REPORT_TOKENS = 500;
 const reportTokens = new Map();
+const REPORT_TOKENS_FILE = path.join(uploadsReportsDir, 'report_tokens_index.json');
+
+let _reportTokensWriteChain = Promise.resolve();
+let _reportTokensWriteSeq = 0;
+
+function persistReportTokensToDisk() {
+  try {
+    const now = Date.now();
+    const activeEntries = [];
+    for (const [tok, info] of reportTokens.entries()) {
+      if (info && info.expiresAt > now) {
+        activeEntries.push([tok, info]);
+      }
+    }
+    const payload = JSON.stringify(activeEntries);
+    const tmpFile = `${REPORT_TOKENS_FILE}.tmp.${process.pid}.${++_reportTokensWriteSeq}`;
+    _reportTokensWriteChain = _reportTokensWriteChain
+      .then(async () => {
+        await fs.promises.writeFile(tmpFile, payload, 'utf8');
+        await fs.promises.rename(tmpFile, REPORT_TOKENS_FILE);
+      })
+      .catch(async () => {
+        try { await fs.promises.unlink(tmpFile); } catch (_) {}
+      });
+  } catch (_) {}
+}
+
+function hydrateReportTokensFromDisk() {
+  try {
+    if (!fs.existsSync(REPORT_TOKENS_FILE)) return;
+    const raw = fs.readFileSync(REPORT_TOKENS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    const now = Date.now();
+    if (Array.isArray(parsed)) {
+      for (const [tok, info] of parsed) {
+        if (tok && info && info.expiresAt > now && !reportTokens.has(tok)) {
+          reportTokens.set(tok, info);
+        }
+      }
+    }
+  } catch (_) {}
+}
+hydrateReportTokensFromDisk();
 
 function pruneExpiredReportTokens() {
   const now = Date.now();
+  let changed = false;
   for (const [tok, info] of reportTokens.entries()) {
     if (!info || now > info.expiresAt) {
       reportTokens.delete(tok);
+      changed = true;
       if (info?.filePath && fs.existsSync(info.filePath)) {
         try { fs.unlinkSync(info.filePath); } catch (_) {}
       }
@@ -2886,10 +3007,12 @@ function pruneExpiredReportTokens() {
     if (!oldestKey) break;
     const oldInfo = reportTokens.get(oldestKey);
     reportTokens.delete(oldestKey);
+    changed = true;
     if (oldInfo?.filePath && fs.existsSync(oldInfo.filePath)) {
       try { fs.unlinkSync(oldInfo.filePath); } catch (_) {}
     }
   }
+  if (changed) persistReportTokensToDisk();
 }
 
 function escapeCsvCell(val) {
@@ -2999,7 +3122,7 @@ app.post('/api/reports/generate-statement', async (req, res) => {
     }
 
     const csvContent = rows.join('\n');
-    fs.writeFileSync(filePath, csvContent, 'utf8');
+    await fs.promises.writeFile(filePath, csvContent, 'utf8');
 
     const expiresAtMs = Date.now() + 15 * 60 * 1000;
     reportTokens.set(token, {
@@ -3009,6 +3132,7 @@ app.post('/api/reports/generate-statement', async (req, res) => {
       storeCode: code,
       expiresAt: expiresAtMs
     });
+    persistReportTokensToDisk();
 
     res.json({
       success: true,
@@ -3036,6 +3160,7 @@ app.get('/api/reports/download/:token', (req, res) => {
     if (!auth) return;
 
     const { token } = req.params;
+    if (!reportTokens.has(token)) hydrateReportTokensFromDisk();
     const info = reportTokens.get(token);
 
     if (!info || Date.now() > info.expiresAt) {
@@ -3086,6 +3211,26 @@ app.get('/api/reports/download/:token', (req, res) => {
   } catch (err) {
     res.status(500).send('Error streaming statement file: ' + err.message);
   }
+});
+
+// Never cache Service Worker scripts or version.json so PWA updates propagate immediately
+app.use((req, res, next) => {
+  const cleanP = String(req.path || '').toLowerCase();
+  if (cleanP === '/sw.js' || cleanP === '/service-worker.js' || cleanP === '/version.json') {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  } else if (cleanP === '/' || cleanP === '/index.html') {
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+  }
+  next();
+});
+
+// Explicit JSON 404 for unknown /api/* routes (never fall through to index.html 200)
+app.all('/api/*', (req, res) => {
+  res.status(404).json({
+    success: false,
+    error: 'API route not found',
+    path: req.path
+  });
 });
 
 // Explicit static route for /uploads BEFORE app.get('*') and general express.static
@@ -3140,6 +3285,9 @@ if (process.env.NODE_ENV !== 'test') {
     }
     console.log(`  ➜  Host:    ${CONFIG.host}\n`);
   });
+  // Cloud Run / Load Balancer keep-alive compatibility (exceeds GCP LB 60s idle timeout)
+  serverInstance.keepAliveTimeout = 65000;
+  serverInstance.headersTimeout = 70000;
 }
 
 export { app, serverInstance };

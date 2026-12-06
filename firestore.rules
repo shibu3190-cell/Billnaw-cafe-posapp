@@ -113,15 +113,37 @@ service cloud.firestore {
       );
     }
 
+    function isIsoDateStringWithin30Days(val) {
+      return val is string &&
+             val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}.*') &&
+             request.time < timestamp.date(int(val[0:4]), int(val[5:7]), int(val[8:10])) + duration.value(31, 'd');
+    }
+
     function isWithin30DayEditWindow() {
       return ('createdAt' in resource.data && resource.data.createdAt is timestamp && request.time < resource.data.createdAt + duration.value(30, 'd')) ||
-             ('created_at' in resource.data && resource.data.created_at is timestamp && request.time < resource.data.created_at + duration.value(30, 'd'));
+             ('created_at' in resource.data && resource.data.created_at is timestamp && request.time < resource.data.created_at + duration.value(30, 'd')) ||
+             ('createdAt' in resource.data && isIsoDateStringWithin30Days(resource.data.createdAt)) ||
+             ('created_at' in resource.data && isIsoDateStringWithin30Days(resource.data.created_at)) ||
+             ('timestamp' in resource.data && resource.data.timestamp is int && request.time.toMillis() < resource.data.timestamp + (30 * 86400 * 1000));
+    }
+
+    function isValidIsoCreateDate(val) {
+      return val is string &&
+             val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}.*') &&
+             timestamp.date(int(val[0:4]), int(val[5:7]), int(val[8:10])) <= request.time + duration.value(1, 'd');
     }
 
     function isValidInvoiceCreate() {
       return (!('status' in request.resource.data) || request.resource.data.status == 'PAID' || request.resource.data.status == 'SETTLED') &&
-             (!('createdAt' in request.resource.data) || !(request.resource.data.createdAt is timestamp) || request.resource.data.createdAt <= request.time + duration.value(5, 'm')) &&
-             (!('created_at' in request.resource.data) || !(request.resource.data.created_at is timestamp) || request.resource.data.created_at <= request.time + duration.value(5, 'm'));
+             (!('createdAt' in request.resource.data) ||
+               (request.resource.data.createdAt is timestamp && request.resource.data.createdAt <= request.time + duration.value(5, 'm')) ||
+               (request.resource.data.createdAt is string && isValidIsoCreateDate(request.resource.data.createdAt))) &&
+             (!('created_at' in request.resource.data) ||
+               (request.resource.data.created_at is timestamp && request.resource.data.created_at <= request.time + duration.value(5, 'm')) ||
+               (request.resource.data.created_at is string && isValidIsoCreateDate(request.resource.data.created_at))) &&
+             (!('timestamp' in request.resource.data) ||
+               !(request.resource.data.timestamp is int) ||
+               request.resource.data.timestamp <= request.time.toMillis() + 300000);
     }
 
     function isValidInvoiceVoidAudit() {

@@ -20,9 +20,9 @@
     <link rel="icon" type="image/x-icon" href="favicon.ico">
     <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
     
-    <script src="js/vendor/qrcode.min.js?v=3014" defer></script>
-    <script src="js/defensive-stubs.js?v=3014"></script>
-    <link rel="stylesheet" href="style.css?v=3014">
+    <script src="js/vendor/qrcode.min.js?v=3015" defer></script>
+    <script src="js/defensive-stubs.js?v=3015"></script>
+    <link rel="stylesheet" href="style.css?v=3015">
 </head>
 <body>
     <svg xmlns="http://www.w3.org/2000/svg" style="display: none;" aria-hidden="true">
@@ -3421,7 +3421,7 @@
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
                         <span>Cache & Version Info</span>
                     </div>
-                    <div>App Version: <strong id="supportAppVersion">2.4.0 (Latest)</strong></div>
+                    <div>App Version: <strong id="supportAppVersion">v4.5.3 (Latest)</strong></div>
                     <div style="margin-top: 8px;">
                         <button class="btn btn-outline" style="padding: 6px 12px; font-size: 11px; width: 100%; display: inline-flex; align-items: center; justify-content: center; gap: 6px;" onclick="forceCheckAppUpdate()">
                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
@@ -5545,7 +5545,7 @@
                                         </div>
                                     </div>
                                     <div class="settings-row-right">
-                                        <span id="settingsAppVersionBadge" class="settings-pill-badge is-slate">v3.0.0</span>
+                                        <span id="settingsAppVersionBadge" class="settings-pill-badge is-slate">v4.5.3</span>
                                         <span class="setting-tile-arrow"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"></polyline></svg></span>
                                     </div>
                                 </div>
@@ -6338,22 +6338,22 @@
         </div>
     </div>
 
-    <script type="module" src="js/firebase-init.js?v=3014"></script>
+    <script type="module" src="js/firebase-init.js?v=3015"></script>
     
-    <script src="js/sw-register.js?v=3014" defer></script>
-    <script src="js/device-identity.js?v=3014" defer></script>
-    <script src="js/core.js?v=3014" defer></script>
-    <script src="js/staff.js?v=3014" defer></script>
-    <script src="js/pos.js?v=3014" defer></script>
-    <script src="js/menu.js?v=3014" defer></script>
-    <script src="js/customers.js?v=3014" defer></script>
-    <script src="js/dashboard.js?v=3014" defer></script>
-    <script src="js/marketing_inventory.js?v=3014" defer></script>
-    <script src="js/culinary_inventory.js?v=3014" defer></script>
-    <script src="js/settings.js?v=3014" defer></script>
-    <script src="app.js?v=3014" defer></script>
+    <script src="js/sw-register.js?v=3015" defer></script>
+    <script src="js/device-identity.js?v=3015" defer></script>
+    <script src="js/core.js?v=3015" defer></script>
+    <script src="js/staff.js?v=3015" defer></script>
+    <script src="js/pos.js?v=3015" defer></script>
+    <script src="js/menu.js?v=3015" defer></script>
+    <script src="js/customers.js?v=3015" defer></script>
+    <script src="js/dashboard.js?v=3015" defer></script>
+    <script src="js/marketing_inventory.js?v=3015" defer></script>
+    <script src="js/culinary_inventory.js?v=3015" defer></script>
+    <script src="js/settings.js?v=3015" defer></script>
+    <script src="app.js?v=3015" defer></script>
 
-    <script src="js/shop-auth.js?v=3014" defer></script>
+    <script src="js/shop-auth.js?v=3015" defer></script>
 
     <div id="appUpdatePopup" class="app-update-popup" style="display: none; position: fixed; bottom: 20px; right: 20px; z-index: 1000045; background: #0F3D33; color: #FFFFFF; padding: 14px 16px; border-radius: 16px; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.24); border: 1px solid rgba(255, 255, 255, 0.14); max-width: 340px;">
         <div style="display: flex; align-items: flex-start; gap: 12px;">
@@ -6470,10 +6470,10 @@
         </div>
     </div>
 
-    <script src="js/cloud-sync.js?v=3014" defer></script>
-    <script type="module" src="js/feature-controllers.js?v=3014"></script>
+    <script src="js/cloud-sync.js?v=3015" defer></script>
+    <script type="module" src="js/feature-controllers.js?v=3015"></script>
     <script type="module">
-        import { ThermalPrinterBridge } from './src/core/platform-bridge.js?v=3014';
+        import { ThermalPrinterBridge } from './src/core/platform-bridge.js?v=3015';
         window.ThermalPrinterBridge = ThermalPrinterBridge;
         if (typeof ThermalPrinterBridge.init === 'function') {
             ThermalPrinterBridge.init();

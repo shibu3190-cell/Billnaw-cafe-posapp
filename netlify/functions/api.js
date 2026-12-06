@@ -1,6 +1,7 @@
 // netlify/functions/api.js - Serverless API & OTP Delivery Engine for Billnaw POS PWA
 import nodemailer from 'nodemailer';
 import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import {
   isGeminiKeyOperational,
@@ -99,6 +100,7 @@ import {
   normalizeEmail as normalizeAuthEmail,
   isValidEmail as isValidAuthEmail,
   hashPassword,
+  hashPasswordAsync,
   hashStringServer,
   generateStoreCode,
   generateLegacyStoreCodes,
@@ -120,6 +122,15 @@ import { runDailyDataRetentionRoutine } from '../../database/server-functions/re
 import { executeValidateDeviceAndLogin } from '../../database/server-functions/device-security.js';
 import { getDbClient } from '../../src/core/db-client.js';
 import { CONFIG } from '../../server/config.js';
+
+let APP_VERSION = '4.5.3';
+let APP_ASSET_VER = '3015';
+try {
+  const pkgPath = new URL('../../package.json', import.meta.url);
+  const pkgJson = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  if (pkgJson && pkgJson.version) APP_VERSION = String(pkgJson.version).trim();
+  if (pkgJson && pkgJson.assetVer) APP_ASSET_VER = String(pkgJson.assetVer).trim();
+} catch (_) {}
 
 // Firebase & SMTP Configuration with Production Environment Variables & Resilient Fallbacks
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'abhi-pro-cafe-pos';
@@ -170,18 +181,63 @@ function storeRecentVerifiedOtpSession(email, submittedOtp, payload) {
 }
 
 const MAX_REPORT_TOKENS = 500;
+const REPORT_TOKENS_FILE = '/tmp/billnaw_report_tokens.json';
+
+let _netlifyReportTokensWriteChain = Promise.resolve();
+let _netlifyReportTokensWriteSeq = 0;
+
+function persistReportTokensNetlify() {
+  try {
+    const now = Date.now();
+    const active = [];
+    for (const [tok, info] of reportTokens.entries()) {
+      if (info && info.expiresAt > now) active.push([tok, info]);
+    }
+    const payload = JSON.stringify(active);
+    const tmpFile = `${REPORT_TOKENS_FILE}.tmp.${process.pid}.${++_netlifyReportTokensWriteSeq}`;
+    _netlifyReportTokensWriteChain = _netlifyReportTokensWriteChain
+      .then(async () => {
+        await fs.promises.writeFile(tmpFile, payload, 'utf8');
+        await fs.promises.rename(tmpFile, REPORT_TOKENS_FILE);
+      })
+      .catch(async () => {
+        try { await fs.promises.unlink(tmpFile); } catch (_) {}
+      });
+  } catch (_) {}
+}
+
+function hydrateReportTokensNetlify() {
+  try {
+    if (!fs.existsSync(REPORT_TOKENS_FILE)) return;
+    const parsed = JSON.parse(fs.readFileSync(REPORT_TOKENS_FILE, 'utf8'));
+    const now = Date.now();
+    if (Array.isArray(parsed)) {
+      for (const [tok, info] of parsed) {
+        if (tok && info && info.expiresAt > now && !reportTokens.has(tok)) {
+          reportTokens.set(tok, info);
+        }
+      }
+    }
+  } catch (_) {}
+}
+hydrateReportTokensNetlify();
+
 function pruneExpiredReportTokens() {
   const now = Date.now();
+  let changed = false;
   for (const [tok, info] of reportTokens.entries()) {
     if (!info || now > info.expiresAt) {
       reportTokens.delete(tok);
+      changed = true;
     }
   }
   while (reportTokens.size >= MAX_REPORT_TOKENS) {
     const oldestKey = reportTokens.keys().next().value;
     if (!oldestKey) break;
     reportTokens.delete(oldestKey);
+    changed = true;
   }
+  if (changed) persistReportTokensNetlify();
 }
 
 function getClientIp(headers = {}) {
@@ -689,23 +745,63 @@ async function dispatchEmail(toEmail, otp, purpose = 'login') {
 
   const text = `Billnaw POS Verification Code: ${otp}\n\nUse this 6-digit code to ${actionText}.\nThis code expires in 10 minutes.\nNever share this code with anyone.`;
 
+  const resolvedResendKey = String(process.env.RESEND_API_KEY || CONFIG?.email?.resendApiKey || '').trim();
   const resolvedSmtpUser = process.env.SMTP_USER || process.env.EMAIL_USER || process.env.GMAIL_USER || CONFIG?.email?.user || SMTP_USER;
   const resolvedSmtpPass = (process.env.SMTP_PASS || process.env.EMAIL_PASS || process.env.GMAIL_APP_PASSWORD || CONFIG?.email?.pass || SMTP_PASS || '').trim().replace(/\s+/g, '');
+  const rawCfgFrom = String(CONFIG?.email?.from || '').trim();
+  const resolvedFrom = process.env.SMTP_FROM || process.env.EMAIL_FROM ||
+    (rawCfgFrom.includes('@') ? rawCfgFrom : '') ||
+    (resolvedSmtpUser ? `"Billnaw POS" <${resolvedSmtpUser}>` : 'Billnaw POS <onboarding@resend.dev>');
+
+  let resendFailureDetail = '';
+  if (resolvedResendKey) {
+    try {
+      const resendRes = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${resolvedResendKey}`,
+          'Content-Type': 'application/json'
+        },
+        signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(8000) : undefined,
+        body: JSON.stringify({
+          from: resolvedFrom,
+          to: [toEmail],
+          subject,
+          html,
+          text
+        })
+      });
+      if (resendRes.ok) {
+        return { provider: 'resend', ok: true };
+      }
+      const errBody = await resendRes.text().catch(() => '');
+      resendFailureDetail = `Resend API rejected email (HTTP ${resendRes.status})${errBody ? `: ${errBody.slice(0, 180)}` : ''}`;
+      console.warn('[NETLIFY OTP]', resendFailureDetail);
+    } catch (resendErr) {
+      resendFailureDetail = `Resend API request failed: ${resendErr?.message || resendErr}`;
+      console.warn('[NETLIFY OTP]', resendFailureDetail);
+    }
+  }
+
   if (!resolvedSmtpUser || !resolvedSmtpPass) {
-    throw new Error('SMTP credentials are not configured. Please use password login or contact support.');
+    if (resendFailureDetail) {
+      throw new Error(`Email delivery failed (${resendFailureDetail}).`);
+    }
+    throw new Error('Email delivery credentials (SMTP or RESEND_API_KEY) are not configured. Please use password login or contact support.');
   }
 
   const transporter = nodemailer.createTransport({
     host: SMTP_HOST,
     port: SMTP_PORT,
     secure: SMTP_SECURE,
+    connectionTimeout: 8000,
+    greetingTimeout: 8000,
+    socketTimeout: 10000,
     auth: {
       user: resolvedSmtpUser,
       pass: resolvedSmtpPass
     }
   });
-
-  const resolvedFrom = process.env.SMTP_FROM || process.env.EMAIL_FROM || CONFIG?.email?.from || (resolvedSmtpUser ? `"Billnaw POS" <${resolvedSmtpUser}>` : '"Billnaw POS"');
 
   const info = await transporter.sendMail({
     from: resolvedFrom,
@@ -777,7 +873,10 @@ export async function handler(event, context) {
   let body = {};
   if (event.body) {
     try {
-      body = JSON.parse(event.body);
+      const rawBodyStr = event.isBase64Encoded
+        ? Buffer.from(event.body, 'base64').toString('utf8')
+        : event.body;
+      body = JSON.parse(rawBodyStr);
     } catch (e) {
       // Body not JSON
     }
@@ -1328,15 +1427,17 @@ export async function handler(event, context) {
     const voidAndEditRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'void_invoice' });
     const supervisorEditRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'apply_discount' });
     const allowVoidAndEdit = Boolean(
-      voidAndEditRbac.allowed ||
+      (voidAndEditRbac.allowed && !voidAndEditRbac.elevatedVoid) ||
       (supervisorEditRbac.allowed && String(supervisorEditRbac.role || '').trim().toLowerCase() === 'manager')
     );
+    const allowVoidOnly = Boolean(voidAndEditRbac.allowed && voidAndEditRbac.elevatedVoid === true);
 
     try {
       const result = await syncStoreToFirestoreREST(storeCode, {
         ownerEmail: normalizedEmail || undefined,
         profile: safeProfile,
         allowVoidAndEdit,
+        allowVoidOnly,
         staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates, stockDeltas, stockModifiedIds, replaceMenu
       }, { canEditStock: Boolean(menuStockRbac.allowed) });
       return jsonResponse(result.success ? 200 : (result.status >= 400 ? result.status : 500), result, extraHeaders);
@@ -2840,7 +2941,7 @@ export async function handler(event, context) {
     await markOtpConsumedOrLocked(email, 'consumed');
 
     const salt = crypto.randomBytes(16).toString('hex');
-    const passwordHash = hashPassword(newPassword, salt);
+    const passwordHash = await hashPasswordAsync(newPassword, salt);
     let existingUser = await retrieveAuthUserFromFirestore(email);
     const uid = existingUser?.uid || ('usr_' + crypto.createHash('sha256').update(email).digest('hex').slice(0, 10));
     const storeCode = existingUser?.storeCode || generateStoreCode(existingUser?.shopName || 'Billnaw Cafe', email);
@@ -2905,7 +3006,7 @@ export async function handler(event, context) {
       return jsonResponse(429, { success: false, error: storeRateCheck.error, retryAfter: storeRateCheck.retryAfter });
     }
 
-    const { pin, staffId, elevateMenu } = body || {};
+    const { pin, staffId, elevateMenu, elevateVoid } = body || {};
     // Auth Security Guard (CRITICAL-1): ALWAYS verify staff PIN & Active/Revoked status against authoritative Firestore;
     // use lightweight masked auth-state read (staff/profile only) so PIN verification completes fast on slow networks.
     let storeState = null;
@@ -2935,7 +3036,8 @@ export async function handler(event, context) {
       storeState,
       pin,
       staffId,
-      elevateMenu: Boolean(elevateMenu)
+      elevateMenu: Boolean(elevateMenu),
+      elevateVoid: Boolean(elevateVoid)
     });
     const extraHeaders = {};
   if (auth.refreshedToken) extraHeaders['x-refreshed-token'] = auth.refreshedToken;
@@ -2948,7 +3050,8 @@ export async function handler(event, context) {
       staffToken: issued.staffToken,
       staff: issued.staff,
       expiresIn: issued.expiresIn,
-      elevatedMenu: Boolean(issued.elevatedMenu)
+      elevatedMenu: Boolean(issued.elevatedMenu),
+      elevatedVoid: Boolean(issued.elevatedVoid)
     }, extraHeaders);
   }
 
@@ -3111,7 +3214,7 @@ export async function handler(event, context) {
       if (!cloudUser || !cloudUser.passwordHash || !cloudUser.salt) {
         return jsonResponse(401, { success: false, error: 'Invalid credentials' });
       }
-      const computedHash = hashPassword(password, cloudUser.salt);
+      const computedHash = await hashPasswordAsync(password, cloudUser.salt);
       const computedBuf = Buffer.from(computedHash, 'hex');
       const storedBuf = Buffer.from(cloudUser.passwordHash, 'hex');
       if (computedBuf.length !== storedBuf.length || !crypto.timingSafeEqual(computedBuf, storedBuf)) {
@@ -3329,7 +3432,7 @@ export async function handler(event, context) {
       }
     }
     const salt = crypto.randomBytes(16).toString('hex');
-    const passwordHash = hashPassword(password, salt);
+    const passwordHash = await hashPasswordAsync(password, salt);
     // Keep auth-service in-memory userStore and Firestore in sync with identical salt/hash
     const persistentUserRecord = setAuthUserRecord({
       ...regUser,
@@ -3738,6 +3841,7 @@ export async function handler(event, context) {
       content: csvContent,
       expiresAt: expiresAtMs
     });
+    persistReportTokensNetlify();
 
     return jsonResponse(200, {
       success: true,
@@ -3764,6 +3868,7 @@ export async function handler(event, context) {
     if (!gate.ok) return gate.response;
 
     const dlToken = decodeURIComponent(reportDlMatch[1] || '').trim();
+    if (!reportTokens.has(dlToken)) hydrateReportTokensNetlify();
     const info = reportTokens.get(dlToken);
     if (!info || Date.now() > info.expiresAt) {
       if (info) reportTokens.delete(dlToken);
@@ -3823,16 +3928,17 @@ export async function handler(event, context) {
   }
 
   // -----------------------------------------------------------
-  // Route: /version
+  // Route: /version (Single-source package.json version; clients prefer static /version.json)
   // -----------------------------------------------------------
   if (event.httpMethod === 'GET' && cleanPath === '/version') {
     return jsonResponse(200, {
-      version: '3.0.0',
-      requiresCleanResync: true,
+      version: APP_VERSION,
+      assetVer: APP_ASSET_VER,
+      requiresCleanResync: false,
       status: 'online',
       runtime: 'netlify-serverless',
       timestamp: Date.now()
-    });
+    }, { 'Cache-Control': 'no-cache, no-store, must-revalidate' });
   }
 
   // -----------------------------------------------------------

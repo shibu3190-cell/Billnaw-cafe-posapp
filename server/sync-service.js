@@ -1283,13 +1283,14 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     return waPatch ? { ...winner, ...waPatch } : winner;
   };
   let unauthorizedOrderMutationAttempted = false;
+  const canVoidOnly = payload.allowVoidOnly === true;
   // Client merge enforces VOID & settled-bill edit authorization cleanly
   const _mergeClientOrderEntry = (existing, incoming) => {
     if (!incoming) return existing || null;
     const incomingVoid = _isServerOrderVoid(incoming);
     const incVer = _finiteEditVer(incoming);
     if (!existing) {
-      if ((incomingVoid || incVer > 0) && payload.allowVoidAndEdit === false) {
+      if ((incomingVoid && payload.allowVoidAndEdit === false && !canVoidOnly) || (incVer > 0 && payload.allowVoidAndEdit === false)) {
         unauthorizedOrderMutationAttempted = true;
         return null;
       }
@@ -1300,6 +1301,18 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     if (existingVoid && payload.allowVoidAndEdit === false) return existing;
     if (incomingVoid && !existingVoid) {
       if (payload.allowVoidAndEdit === false) {
+        if (canVoidOnly) {
+          // Least-privilege spot-override VOID: apply ONLY VOID status & audit metadata; keep financial fields immutable!
+          return {
+            ...existing,
+            status: 'VOID',
+            ...(incoming.voided_by !== undefined ? { voided_by: incoming.voided_by } : {}),
+            ...(incoming.voided_at !== undefined ? { voided_at: incoming.voided_at } : {}),
+            ...(incoming.void_reason !== undefined ? { void_reason: incoming.void_reason } : {}),
+            ...(incoming.void_audit !== undefined ? { void_audit: incoming.void_audit } : {}),
+            updatedAt: Math.max(_parseServerOrderTs(existing), _parseServerOrderTs(incoming))
+          };
+        }
         unauthorizedOrderMutationAttempted = true;
         return existing;
       }
@@ -1958,7 +1971,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       const waMaskParams = ['customerPhone', 'whatsappSharedAt', 'whatsappShareCount']
         .map(f => `updateMask.fieldPaths=${f}`)
         .join('&');
-      let targetInvoiceUrl = (isVoidArchive && hasCachedOrder)
+      let targetInvoiceUrl = (isVoidArchive && (hasCachedOrder || canVoidOnly))
         ? `${invoiceDocUrl}?${voidMaskParams}`
         : (isWaOnlyCashierPatch ? `${invoiceDocUrl}?${waMaskParams}` : invoiceDocUrl);
       if (!isVoidArchive && !hasCachedOrder && payload.allowVoidAndEdit === false) {
@@ -1969,7 +1982,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
         voided_by_staff_id: String(order.voided_by || 'admin'),
         voided_at: order.voided_at || timestamp
       };
-      const orderData = (isVoidArchive && hasCachedOrder)
+      const orderData = (isVoidArchive && (hasCachedOrder || canVoidOnly))
         ? {
             status: 'VOID',
             void_audit: voidAuditPayload,

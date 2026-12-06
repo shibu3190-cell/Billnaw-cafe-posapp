@@ -99,8 +99,8 @@ window.ROLES = ROLES;
 
 const ROLE_PERMISSIONS = {
     [ROLES.ADMIN]: ['can_take_orders', 'can_settle_bills', 'can_apply_discount', 'can_void_invoice', 'can_manage_menu', 'can_view_reports', 'can_view_expenses', 'can_change_settings', 'can_manage_devices', 'can_manage_staff', 'can_view_kds', 'can_update_prep_status', 'can_dispatch_kot', 'can_view_tables'],
-    [ROLES.MANAGER]: ['can_take_orders', 'can_settle_bills', 'can_apply_discount', 'can_void_invoice', 'can_manage_menu'],
-    [ROLES.CASHIER]: ['can_take_orders', 'can_settle_bills', 'can_manage_menu', 'can_view_tables'],
+    [ROLES.MANAGER]: ['can_take_orders', 'can_settle_bills', 'can_apply_discount', 'can_void_invoice', 'can_manage_menu', 'can_view_reports', 'can_view_expenses', 'can_view_kds', 'can_dispatch_kot', 'can_view_tables'],
+    [ROLES.CASHIER]: ['can_take_orders', 'can_settle_bills', 'can_manage_menu', 'can_dispatch_kot', 'can_view_tables'],
     [ROLES.CHEF]: ['can_view_kds', 'can_update_prep_status'],
     [ROLES.SERVER]: ['can_take_orders', 'can_dispatch_kot', 'can_view_tables']
 };
@@ -563,9 +563,9 @@ function buildStaffAccessProfile(staff) {
     const defaultAllowedTabs = isAdmin
         ? ['pos', 'tables', 'kds', 'menu', 'inventory', 'khata', 'customers', 'dashboard', 'whatsapp', 'staff', 'devices', 'settings']
         : isManager
-            ? ['pos', 'tables', 'kds', 'menu', 'inventory', 'khata', 'customers', 'settings']
+            ? ['pos', 'tables', 'kds', 'menu', 'inventory', 'khata', 'customers', 'dashboard', 'settings']
             : isCashier
-                ? ['pos', 'tables', 'customers', 'khata', 'menu', 'settings']
+                ? ['pos', 'tables', 'customers', 'khata', 'menu', 'dashboard', 'settings']
                 : isChef
                     ? ['kds', 'settings']
                     : ['tables', 'pos', 'settings'];
@@ -574,7 +574,7 @@ function buildStaffAccessProfile(staff) {
         canCheckout: isAdmin || isManager || isCashier,
         canReadyForBilling: isFloorServer,
         canPrintKot: isAdmin || isManager || isCashier || isFloorServer || isChef,
-        canAccessReports: isAdmin,
+        canAccessReports: isAdmin || isManager,
         canManageMenu: isAdmin || isManager || isCashier,
         canManageStaff: isAdmin,
         canManageDevices: isAdmin,
@@ -639,12 +639,13 @@ function getCachedStaffAccessProfile() {
 }
 window.getCachedStaffAccessProfile = getCachedStaffAccessProfile;
 
-const _staffTokenEpoch = { base: 0, elevated: 0 };
-const _staffTokenControllers = { base: null, elevated: null };
+const _staffTokenEpoch = { base: 0, elevated: 0, elevatedVoid: 0 };
+const _staffTokenControllers = { base: null, elevated: null, elevatedVoid: null };
 
 function clearSignedStaffTokens(lane = 'all') {
     const clearBase = lane === 'all' || lane === 'base';
     const clearElevated = lane === 'all' || lane === 'elevated';
+    const clearElevatedVoid = lane === 'all' || lane === 'elevated' || lane === 'elevatedVoid';
     if (clearBase) {
         _staffTokenEpoch.base += 1;
         if (_staffTokenControllers.base) {
@@ -669,6 +670,20 @@ function clearSignedStaffTokens(lane = 'all') {
             sessionStorage.removeItem('billnaw_elevated_staff_token');
         } catch (e) {}
     }
+    if (clearElevatedVoid) {
+        _staffTokenEpoch.elevatedVoid += 1;
+        if (_staffTokenControllers.elevatedVoid) {
+            try { _staffTokenControllers.elevatedVoid.abort(); } catch (e) {}
+            _staffTokenControllers.elevatedVoid = null;
+        }
+        if (typeof window !== 'undefined') {
+            window._voidOverrideAuthorizedUntil = 0;
+        }
+        try {
+            sessionStorage.removeItem('billnaw_void_override_token');
+            sessionStorage.removeItem('billnaw_void_override_until');
+        } catch (e) {}
+    }
 }
 window.clearSignedStaffTokens = clearSignedStaffTokens;
 
@@ -676,7 +691,9 @@ function requestSignedStaffToken(staff, rawPin, options = {}) {
     if (!rawPin || typeof fetch !== 'function') return Promise.resolve(null);
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return Promise.resolve(null);
     const isElevate = Boolean(options && options.elevateMenu);
-    const lane = isElevate ? 'elevated' : 'base';
+    const isElevateVoid = Boolean(options && options.elevateVoid);
+    const isElevatedLane = isElevate || isElevateVoid;
+    const lane = isElevateVoid ? 'elevatedVoid' : (isElevate ? 'elevated' : 'base');
     const hasShopToken = Boolean(
         (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token')) ||
         (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
@@ -691,7 +708,7 @@ function requestSignedStaffToken(staff, rawPin, options = {}) {
 
     // Clear any stale previous staff member's base token BEFORE incrementing epoch and fetching
     // so an aborted/slow fetch can never leave a previous lower-role token attached to requests.
-    if (!isElevate) {
+    if (!isElevatedLane) {
         try {
             const existingBaseTok = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
                 || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
@@ -729,7 +746,7 @@ function requestSignedStaffToken(staff, rawPin, options = {}) {
     }
 
     const timeoutMs = (options && Number(options.timeoutMs)) || 8000;
-    const maxAttempts = (options && Number.isFinite(Number(options.maxAttempts))) ? Math.max(1, Number(options.maxAttempts)) : (isElevate ? 1 : 2);
+    const maxAttempts = (options && Number.isFinite(Number(options.maxAttempts))) ? Math.max(1, Number(options.maxAttempts)) : (isElevatedLane ? 1 : 2);
     let activeController = null;
 
     let inFlightPromise = null;
@@ -751,7 +768,8 @@ function requestSignedStaffToken(staff, rawPin, options = {}) {
                             storeCode,
                             pin: String(rawPin).trim(),
                             staffId: staff && staff.id !== undefined ? staff.id : undefined,
-                            elevateMenu: isElevate
+                            elevateMenu: isElevate,
+                            elevateVoid: isElevateVoid
                         }),
                         signal: controller ? controller.signal : undefined
                     });
@@ -779,7 +797,11 @@ function requestSignedStaffToken(staff, rawPin, options = {}) {
             ).trim().toUpperCase();
             if (currentStore && currentStore !== storeCode) return null;
 
-            if (isElevate) {
+            if (isElevateVoid) {
+                const voidUntil = Number((typeof window !== 'undefined' && window._voidOverrideAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_void_override_until')) || 0);
+                if (!(voidUntil > Date.now())) return null;
+                try { sessionStorage.setItem('billnaw_void_override_token', data.staffToken); } catch (e) {}
+            } else if (isElevate) {
                 const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
                 if (!(pinAuthUntil > Date.now())) return null;
                 try { sessionStorage.setItem('billnaw_elevated_staff_token', data.staffToken); } catch (e) {}
@@ -800,13 +822,13 @@ function requestSignedStaffToken(staff, rawPin, options = {}) {
             if (_staffTokenControllers[lane] === activeController) {
                 _staffTokenControllers[lane] = null;
             }
-            if (!isElevate && typeof window !== 'undefined' && window._staffTokenInFlightPromise === inFlightPromise) {
+            if (!isElevatedLane && typeof window !== 'undefined' && window._staffTokenInFlightPromise === inFlightPromise) {
                 window._staffTokenInFlightPromise = null;
             }
         }
     })();
 
-    if (!isElevate && typeof window !== 'undefined') {
+    if (!isElevatedLane && typeof window !== 'undefined') {
         window._staffTokenInFlightPromise = inFlightPromise;
     }
     return inFlightPromise;
@@ -1594,12 +1616,14 @@ let spotOverrideCallback = null;
 let spotOverrideCancelCallback = null;
 let spotOverrideRequiredRole = 'Manager';
 let spotOverrideGrantMenuSession = false;
+let spotOverrideGrantVoidSession = false;
 
-function requestManagerOverride({ title, actionDescription, requiredRole = 'Manager', grantMenuSession = false, onSuccess, onCancel }) {
+function requestManagerOverride({ title, actionDescription, requiredRole = 'Manager', grantMenuSession = false, grantVoidSession = false, onSuccess, onCancel }) {
     spotOverrideCallback = onSuccess;
     spotOverrideCancelCallback = onCancel;
     spotOverrideRequiredRole = requiredRole;
     spotOverrideGrantMenuSession = Boolean(grantMenuSession);
+    spotOverrideGrantVoidSession = Boolean(grantVoidSession);
 
     const modal = document.getElementById('spotManagerOverrideModal');
     if (!modal) {
@@ -1675,9 +1699,24 @@ async function confirmSpotManagerOverride() {
                 const authUntil = Date.now() + (30 * 60 * 1000);
                 if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = authUntil;
                 try { sessionStorage.setItem('billnaw_admin_pin_auth_until', String(authUntil)); } catch (e) {}
-                await requestSignedStaffToken(currentStaff || authorizingManager, enteredPin, { elevateMenu: true, timeoutMs: 2000 }).catch(() => {});
+                await requestSignedStaffToken(currentStaff || authorizingManager, enteredPin, { elevateMenu: true, timeoutMs: 2500 }).catch(() => {});
+            }
+            if (spotOverrideGrantVoidSession && authorizingManager && (normalizeRole(authorizingManager.role) === 'Admin' || normalizeRole(authorizingManager.role) === 'Manager')) {
+                clearSignedStaffTokens('elevatedVoid');
+                const voidUntil = Date.now() + (5 * 60 * 1000);
+                if (typeof window !== 'undefined') window._voidOverrideAuthorizedUntil = voidUntil;
+                try { sessionStorage.setItem('billnaw_void_override_until', String(voidUntil)); } catch (e) {}
+                const mintedVoidTok = await requestSignedStaffToken(currentStaff || authorizingManager, enteredPin, { elevateVoid: true, timeoutMs: 4000 }).catch(() => null);
+                const callerNorm = (currentStaff && currentStaff.role) ? normalizeRole(currentStaff.role) : '';
+                const callerIsSupervisor = callerNorm === 'Admin' || callerNorm === 'Manager';
+                if (!mintedVoidTok && !callerIsSupervisor) {
+                    clearSignedStaffTokens('elevatedVoid');
+                    showToast('Could not confirm Manager/Admin void approval with server. Please check internet connection and retry.', 'error');
+                    return;
+                }
             }
             spotOverrideGrantMenuSession = false;
+            spotOverrideGrantVoidSession = false;
             closeSpotManagerOverrideModal(false);
             showToast(`Action approved by ${authorizingManager.name} (${authorizingManager.role})`, "success");
             if (typeof spotOverrideCallback === 'function') {
@@ -2340,9 +2379,9 @@ function canStaffAccessTab(staff, tabId) {
     if (tabId === 'settings') return true;
 
     if (normRole === ROLES.MANAGER) {
-        // Admin-only areas: Reports/Dashboard, Staff Hub, Devices, WhatsApp Marketing
-        if (['dashboard', 'staff', 'devices', 'whatsapp'].includes(tabId)) return false;
-        return ['pos', 'tables', 'kds', 'menu', 'inventory', 'khata', 'customers'].includes(tabId);
+        // Admin-only areas: Staff Hub, Devices, WhatsApp Marketing (Manager has Full Reports)
+        if (['staff', 'devices', 'whatsapp'].includes(tabId)) return false;
+        return ['pos', 'tables', 'kds', 'menu', 'inventory', 'khata', 'customers', 'dashboard'].includes(tabId);
     }
 
     if (normRole === ROLES.CASHIER) {
@@ -2395,7 +2434,7 @@ function enforcePermissions() {
             if (el) el.classList.remove('locked');
         });
     } else if (normRole === ROLES.MANAGER) {
-        if (navReports) navReports.classList.add('locked');
+        if (navReports) navReports.classList.remove('locked');
         if (navSettings) navSettings.classList.remove('locked');
         if (navMenu) navMenu.classList.remove('locked');
         if (navInventory) navInventory.classList.remove('locked');

@@ -2468,12 +2468,71 @@
         checkStrictRootAuth();
     }
 
-    // App Version & Update Manager (v3.0.0 Unified + Clean Local-Reset & Backend Resync)
-    const CLIENT_APP_VERSION = '3.0.0';
+    // App Version & Update Manager (Single-Source package.json -> Static /version.json + Silent Boot Migration)
+    const CLIENT_APP_VERSION = '4.5.3';
     window.CLIENT_APP_VERSION = CLIENT_APP_VERSION;
     let appUpdateWorker = null;
     let _latestServerVersion = CLIENT_APP_VERSION;
     let _updatePopupDismissedThisSession = false;
+
+    function _syncAppVersionBadges(activeVer, serverVer = activeVer) {
+        const badge = document.getElementById('updateVersionBadge');
+        if (badge) badge.innerText = 'v' + serverVer;
+        const settingsBadge = document.getElementById('settingsAppVersionBadge');
+        if (settingsBadge) settingsBadge.innerText = 'v' + activeVer;
+        const supportBadge = document.getElementById('supportAppVersion');
+        if (supportBadge) {
+            supportBadge.innerText = (serverVer && serverVer !== activeVer)
+                ? `v${activeVer} (v${serverVer} available)`
+                : `v${activeVer} (Latest)`;
+        }
+    }
+
+    // Silent Zero-"Clear Data" Boot Schema & Cache Migration:
+    // Automatically purges obsolete SW caches & normalizes stale transient flags on version upgrade
+    // while strictly preserving shop login, 24h staff shift, IndexedDB orders/menu/tables & offline queues.
+    function runSilentBootSchemaMigration() {
+        try {
+            const prevSchemaVer = localStorage.getItem('billnaw_app_schema_version') || localStorage.getItem('billnaw_pos_version') || '';
+            const expectedCacheName = `billnaw-pos-shell-v${CLIENT_APP_VERSION}`;
+            if (prevSchemaVer !== CLIENT_APP_VERSION) {
+                localStorage.setItem('billnaw_pos_version', CLIENT_APP_VERSION);
+                localStorage.setItem('billnaw_app_schema_version', CLIENT_APP_VERSION);
+                if (localStorage.getItem('billnaw_pending_clean_resync') === CLIENT_APP_VERSION) {
+                    localStorage.removeItem('billnaw_pending_clean_resync');
+                }
+                if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+                    caches.keys().then(keys => Promise.all(
+                        keys
+                            .filter(k => k && k.startsWith('billnaw-pos-shell-') && k !== expectedCacheName)
+                            .map(k => caches.delete(k).catch(() => {}))
+                    )).catch(() => {});
+                }
+            }
+            _syncAppVersionBadges(CLIENT_APP_VERSION, CLIENT_APP_VERSION);
+        } catch (_) {}
+    }
+    window.runSilentBootSchemaMigration = runSilentBootSchemaMigration;
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', runSilentBootSchemaMigration);
+    } else {
+        runSilentBootSchemaMigration();
+    }
+
+    async function _fetchLatestVersionManifest() {
+        const bust = Date.now();
+        // Primary: static /version.json (0 serverless function invocations on Netlify/Cloudflare CDN)
+        try {
+            const staticRes = await fetch('/version.json?t=' + bust, { cache: 'no-store' });
+            if (staticRes && staticRes.ok) {
+                const json = await staticRes.json();
+                if (json && json.version) return json;
+            }
+        } catch (_) {}
+        // Fallback: /api/version if static manifest unavailable
+        const apiRes = await fetch('/api/version?t=' + bust, { cache: 'no-store' });
+        return apiRes.json();
+    }
 
     function _setUpdateInstallProgress(pct, stageTitle, stageSubtitle) {
         const overlay = document.getElementById('appUpdateInstallOverlay');
@@ -2513,35 +2572,19 @@
 
     function checkForAppUpdates(isManual = false) {
         if (isManual) _updatePopupDismissedThisSession = false;
-        fetch('/api/version?t=' + Date.now(), { cache: 'no-store' })
-            .then(res => res.json())
+        _fetchLatestVersionManifest()
             .then(data => {
                 const serverVer = (data && data.version) ? String(data.version) : CLIENT_APP_VERSION;
                 _latestServerVersion = serverVer;
 
-                // Fresh brand-new v3.0.0 installs (no stored version AND no legacy shop session) seed v3.0.0 cleanly to avoid false-positive prompts over #shopAuthModal.
-                // Existing shops upgrading from v1/v2 (which already have shop auth/session or old version key) immediately see the v3.0.0 Update button!
-                let storedVer = localStorage.getItem('billnaw_pos_version');
-                if (!storedVer) {
-                    const hasLegacyShopState = Boolean(
-                        localStorage.getItem('billnaw_auth_token') ||
-                        localStorage.getItem('billnaw_shop_session') ||
-                        localStorage.getItem('billnaw_store_code')
-                    );
-                    if (!hasLegacyShopState) {
-                        storedVer = CLIENT_APP_VERSION;
-                        try { localStorage.setItem('billnaw_pos_version', CLIENT_APP_VERSION); } catch (_) {}
-                    } else {
-                        storedVer = '1.0.0';
-                    }
+                let storedVer = localStorage.getItem('billnaw_pos_version') || CLIENT_APP_VERSION;
+                if (!localStorage.getItem('billnaw_pos_version')) {
+                    try { localStorage.setItem('billnaw_pos_version', CLIENT_APP_VERSION); } catch (_) {}
                 }
 
-                const badge = document.getElementById('updateVersionBadge');
-                if (badge) badge.innerText = 'v' + serverVer;
-                const settingsBadge = document.getElementById('settingsAppVersionBadge');
-                if (settingsBadge) settingsBadge.innerText = 'v' + storedVer;
+                _syncAppVersionBadges(CLIENT_APP_VERSION, serverVer);
 
-                if (serverVer !== storedVer) {
+                if (serverVer !== CLIENT_APP_VERSION) {
                     const activeOv = (typeof window.getActiveAuthOverlay === 'function') ? window.getActiveAuthOverlay() : null;
                     const isBlockingAuthOpen = ['shopAuthModal', 'cloudSyncOverlay', 'appUpdateInstallOverlay', 'devicePairingOverlay'].includes(activeOv);
                     if (isManual || (!_updatePopupDismissedThisSession && !isBlockingAuthOpen)) {
@@ -2569,7 +2612,7 @@
         // Hard safety gate: never wipe local caches while offline so existing shops never lose unsynced bills
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
             if (typeof showToast === 'function') {
-                showToast('Please connect to the internet before installing v3.0.0 so pending bills sync safely.', 'warning');
+                showToast(`Please connect to the internet before installing v${_latestServerVersion || CLIENT_APP_VERSION} so pending bills sync safely.`, 'warning');
             }
             return false;
         }
@@ -2582,11 +2625,8 @@
             // Stage 1 (24%): Verify target version & drain BOTH debounced in-memory syncs AND offline sync queue
             _setUpdateInstallProgress(24, 'Backing up pending orders...', 'Flushing offline queue so no bills are lost.');
             try {
-                const verRes = await fetch('/api/version?t=' + Date.now(), { cache: 'no-store' });
-                if (verRes.ok) {
-                    const verData = await verRes.json();
-                    if (verData && verData.version) targetVer = String(verData.version);
-                }
+                const verData = await _fetchLatestVersionManifest();
+                if (verData && verData.version) targetVer = String(verData.version);
             } catch (_) {}
 
             let queueDrained = true;
@@ -2663,7 +2703,9 @@
                 'billnaw_station_profile', 'billnaw_station_name',
                 'billnaw_printers_config', 'pos_dual_printers',
                 'billnaw_single_printer_mode', 'billnaw_master_print_hub', 'billnaw_kot_relay_mode',
-                'billnaw_data_epoch', 'billnaw_app_data_epoch', 'billnaw_last_bill_no'
+                'billnaw_data_epoch', 'billnaw_app_data_epoch', 'billnaw_last_bill_no',
+                'billnaw_active_staff', 'billnaw_staff_token', 'billnaw_pin_verified_at',
+                'billnaw_current_session_id', 'billnaw_last_staff_id'
             ];
             const preservedSnapshot = {};
             const sessionAuthToken = (typeof sessionStorage !== 'undefined') ? sessionStorage.getItem('billnaw_auth_token') : null;
@@ -2715,16 +2757,15 @@
                 Object.entries(preservedSnapshot).forEach(([k, v]) => {
                     try { localStorage.setItem(k, v); } catch (_) {}
                 });
-                // Clear active staff shift & mark terminal locked so staff cleanly selects profile & enters 4-digit PIN after resync
-                localStorage.removeItem('billnaw_active_staff');
-                localStorage.removeItem('billnaw_current_session_id');
-                localStorage.removeItem('billnaw_pin_verified_at');
-                localStorage.setItem('billnaw_terminal_locked', 'true');
+                // Keep verified 24h staff shift & shop login intact across normal seamless updates
                 localStorage.setItem('billnaw_pos_version', targetVer);
+                localStorage.setItem('billnaw_app_schema_version', targetVer);
                 localStorage.setItem('billnaw_pending_clean_resync', targetVer);
                 if (typeof sessionStorage !== 'undefined') {
+                    const prevStaffTok = sessionStorage.getItem('billnaw_staff_token') || preservedSnapshot.billnaw_staff_token || '';
                     sessionStorage.clear();
                     if (sessionAuthToken) sessionStorage.setItem('billnaw_auth_token', sessionAuthToken);
+                    if (prevStaffTok) sessionStorage.setItem('billnaw_staff_token', prevStaffTok);
                 }
             } catch (_) {}
 
@@ -2774,7 +2815,7 @@
     }
     window.dismissAppUpdatePopup = dismissAppUpdatePopup;
 
-    // Auto-check for v3.0.0 updates shortly after boot so all existing shop devices see the Update prompt
+    // Single post-boot version check against static /version.json (duplicate 12s poll removed to save requests)
     setTimeout(() => {
         try {
             if (!localStorage.getItem('billnaw_pending_clean_resync')) {
@@ -2799,7 +2840,4 @@
             });
         }).catch(() => {});
     }
-
-    // Periodic check after boot
-    setTimeout(() => { checkForAppUpdates(false); }, 12000);
 })();

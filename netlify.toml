@@ -3,6 +3,8 @@
   publish = "."
   command = "npm run build"
   functions = "netlify/functions"
+  # Skip Netlify builds on docs/tests-only commits to save build credits
+  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- . ':!*.md' ':!docs/**' ':!scratch/**' ':!.agents/**'"
 
 [build.environment]
   NODE_VERSION = "22"
@@ -47,6 +49,12 @@
 
 [[headers]]
   for = "/service-worker.js"
+  [headers.values]
+    Cache-Control = "no-cache, no-store, must-revalidate"
+
+# Never cache static version.json so PWA version checks cost 0 serverless invocations
+[[headers]]
+  for = "/version.json"
   [headers.values]
     Cache-Control = "no-cache, no-store, must-revalidate"
 

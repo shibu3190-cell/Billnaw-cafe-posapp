@@ -1,6 +1,6 @@
 # BILLNAW CAFE POS — PRODUCTION IMPLEMENTATION ROADMAP
 
-> Execution Strategy: 5 Foundational Blueprint Milestones + Priority 1 & Priority 2 Production Hardening (`v4.5.2` / `ASSET_VER = '3014'`)
+> Execution Strategy: 5 Foundational Blueprint Milestones + Priority 1 & Priority 2 Production Hardening (`v4.5.3` / `ASSET_VER = '3015'`)
 > See [architecture.md](../architecture.md), [workflow.md](../workflow.md), and [memory.md](../memory.md) for live module inventory, `/grill-me` decisions, and verification suite results.
 
 ---
@@ -40,8 +40,8 @@
 
 ## MILESTONE 5: PHASE 5 — PWA PACKAGING, SERVICE WORKER & REGRESSION SUITE (COMPLETED IN PRODUCTION)
 - [x] Dual Express (`server.js`) and Netlify Functions (`netlify/functions/api.js`) packaging with automated CSS bundle (`scripts/bundle-css.cjs` -> `style.css`).
-- [x] Auto-updating zero-data-loss Service Worker (`sw.js`, `js/sw-register.js`, `billnaw-pos-shell-v4.5.2`, `ASSET_VER = '3014'`) preserving IndexedDB/OPFS/session storage across updates.
-- [x] Automated verification suite (`npm test` running 58 Node scripts under `scratch/` + CSS bundle, plus `npm run test:refactor`).
+- [x] Auto-updating zero-data-loss Service Worker (`sw.js`, `js/sw-register.js`, `billnaw-pos-shell-v4.5.3`, `ASSET_VER = '3015'`) preserving IndexedDB/OPFS/session storage across updates.
+- [x] Automated verification suite (`npm test` running 59 Node scripts under `scratch/` + CSS bundle, plus `npm run test:refactor`).
 - [ ] Optional native Capacitor Android / USB+Bluetooth ESC/POS native bridge (PWA Web Bluetooth/Serial + Android Print/BT active today).
 
 ---
@@ -55,17 +55,17 @@
 
 ---
 
-## PRIORITY 2: BACKEND HARDENING, MULTI-ROLE WORKFLOW FIXES, AUTO-VERSION / ZERO-"CLEAR DATA", NETLIFY CREDITS & CLOUD RUN READINESS (PLANNED — `fix/p2-backend-hardening`)
-Locked via `/grill-me` + Multi-Role Business Review (`2026-12-03`) — keeping `main` untouched until ONE combined merge/deploy:
-- [ ] **P2-A (Auth & Production Runtime Safety):** Fail-closed both `JWT_SECRET` and `REQUIRE_SIGNED_STAFF_TOKEN` in production; fix `isProductionRuntime()` for Cloud Run (`K_SERVICE`); add `trust proxy` and explicit CORS allowlist in `server.js`. *(Pre-deploy reminder: verify `JWT_SECRET` is set in Netlify site env vars before merging to `main`.)*
-- [ ] **P2-B (Multi-Role Business Workflow & Override Fixes):**
-  - Grant **Manager Full Reports** (`dashboard` unlocked + `can_view_reports`, `can_view_tables`, `can_dispatch_kot` aligned across `src/core/rbac.js`, `js/staff.js`, `js/dashboard.js`, and backend `server/auth-service.js`; `Cashier` remains Today Shift Summary).
-  - Fix `switchTabDirect()` (`js/settings.js`) to honor verified Spot Admin/Manager PIN overrides instead of immediately rejecting non-Menu tabs.
-  - Mint a short-lived signed supervisor override token on Cashier VOID Manager/Admin PIN approval (`js/dashboard.js`, `js/staff.js`, `server/auth-service.js`) to eliminate `403` local/cloud split-brain.
-- [ ] **P2-C (Cloud Run Readiness, Netlify Parity & Credit Reduction):** `keepAliveTimeout`/`headersTimeout`, `12mb` JSON limit, `/api/*` 404 JSON, `no-store` on `/sw.js`, `api.js` `isBase64Encoded`, gate `/api/print/network` behind `ENABLE_LAN_PRINTER_PROXY=true`, validate `handleSheetsRelay`, wire `RESEND_API_KEY` + SMTP timeouts, persist `revokedTokenHashes`/`reportTokens`, add `netlify.toml` `ignore` rule for docs/tests, lazy-load `/api/ai/quota`.
-- [ ] **P2-D (Auto-Version & Zero-"Clear Data" Smooth Updates):** Single-source `package.json` version -> build-generated static `/version.json` (`0` function invocations) + auto-sync `#settingsAppVersionBadge`, `#supportAppVersion`, SW & `index.html`; Network-First `index.html` in SW; precache 18 missing `/src/**/*.js` files; silent boot migration + non-intrusive idle-only "Update Ready" banner with expanded `_isPosTransactionActive()` guard (Menu/Customer/Staff/Expense/Settings modals & focused inputs); remove duplicate 12s `/api/version` poll.
-- [ ] **P2-E (Firebase Rules & Async Hygiene — Git Only):** Fix `isWithinVoidWindow()` in `firestore.rules` & `database/firestore.rules` (byte-identical) for ISO-string `created_at`; add `/clients/{clientId}` to `storage.rules` (do not deploy live yet; leave live test docs untouched); remove sync `bundleStylesheets()` from `server.js` prod boot; async `pbkdf2`/disk writes.
-- [ ] **P2-F (TDD + Dual Reviews + Commit):** Add P2 TDD test suite, verify `npm run build`, full `npm test`, `npm run test:refactor`, parity checks, dual `code-reviewer` + `security-reviewer` `APPROVE`, and commit to `fix/p2-backend-hardening`.
+## PRIORITY 2: BACKEND HARDENING, MULTI-ROLE WORKFLOW FIXES, AUTO-VERSION / ZERO-"CLEAR DATA", NETLIFY CREDITS & CLOUD RUN READINESS (COMPLETED LOCALLY — `fix/p2-backend-hardening`)
+Locked via `/grill-me` + Multi-Role Business Review (`2026-12-03`), implemented & verified (`2026-12-06`) — `main` untouched until ONE combined merge/deploy:
+- [x] **P2-A (Auth & Production Runtime Safety):** Fail-closed both `JWT_SECRET` and `REQUIRE_SIGNED_STAFF_TOKEN` in production; fixed `isProductionRuntime()` for Cloud Run (`K_SERVICE`); added `trust proxy` and explicit CORS allowlist in `server.js`. *(Pre-deploy reminder: verify `JWT_SECRET` is set in Netlify site env vars before merging to `main`.)*
+- [x] **P2-B (Multi-Role Business Workflow & Override Fixes):**
+  - Granted **Manager Full Reports** & Daily Z-Report statements (`dashboard` unlocked + `can_view_reports`, `can_view_expenses`, `can_view_tables`, `can_dispatch_kot` aligned across `src/core/rbac.js`, `js/staff.js`, `js/dashboard.js`, `js/settings.js`, `js/defensive-stubs.js`, and `server/auth-service.js`; `Cashier` remains Today Shift Summary).
+  - Fixed `switchTabDirect()` (`js/settings.js`) to honor verified Spot Admin/Manager PIN overrides (`bypassTabRbac: true`).
+  - Minted least-privilege 5-min signed `elevateVoid` supervisor token with `allowVoidOnly` financial immutability, non-refreshable guard, and offline/failure rollback (`js/dashboard.js`, `js/staff.js`, `js/core.js`, `server/auth-service.js`, `server/sync-service.js`).
+- [x] **P2-C (Cloud Run Readiness, Netlify Parity & Credit Reduction):** `keepAliveTimeout=65000`/`headersTimeout=70000`, `12mb` JSON limit, `/api/*` 404 JSON, `no-store` on `/sw.js`/`/service-worker.js`/`/version.json`, `api.js` `isBase64Encoded`, gated `/api/print/network` behind `ENABLE_LAN_PRINTER_PROXY=true`, validated `relayGoogleSheetsAction`, wired RFC 5322 `RESEND_API_KEY` + SMTP timeouts + no prod OTP stdout logging, atomic tmp+rename `revokedTokenHashes`/`reportTokens`, added `netlify.toml` `ignore` rule for docs/tests, lazy-loaded `/api/ai/quota` with 5-min TTL.
+- [x] **P2-D (Auto-Version & Zero-"Clear Data" Smooth Updates):** Single-source `package.json` (`4.5.3` / `3015`) -> `scripts/sync-version.cjs` -> static `/version.json` (`0` function invocations) + auto-sync `#settingsAppVersionBadge`, `#supportAppVersion`, SW & `index.html`; Network-First `index.html` in SW; precached all 43 `/src/**/*.js` files (`service-worker.js` == `public/sw.js`); silent boot migration + `<24h` shift preservation + non-intrusive idle-only "Update Ready" banner guarding modals, PIN overlays & focused inputs; removed duplicate 12s `/api/version` poll.
+- [x] **P2-E (Firebase Rules & Async Hygiene — Git Only):** Fixed `isWithin30DayEditWindow()` & `isValidInvoiceCreate()` in byte-identical `firestore.rules` == `database/firestore.rules` for ISO-string `created_at` & int `timestamp`; added `/clients/{clientId}` to byte-identical `storage.rules` == `database/storage.rules` (compiler-validated `OK: No errors detected.`; not deployed live yet); guarded `bundleStylesheets()` to non-prod; added `hashPasswordAsync`; ran `npm audit fix` (`0` vulnerabilities).
+- [x] **P2-F (TDD + Dual Reviews + Local Commit):** Added `scratch/test_p2_hardening_rbac_and_updates.cjs` (`19/19 PASS`), passed full **59-script `npm test`**, `npm run test:refactor` (`62/62 PASS`), all binary/invariant checks, and dual `code-reviewer` + `security-reviewer` **`APPROVE`**.
 
 ---
 

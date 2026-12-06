@@ -9,8 +9,8 @@
  * 4. All API mutations (/api/*) and Firebase/Firestore requests bypass CacheStorage completely.
  */
 
-const CACHE_VERSION = 'billnaw-pos-shell-v4.5.2';
-const ASSET_VER = '3014';
+const CACHE_VERSION = 'billnaw-pos-shell-v4.5.3';
+const ASSET_VER = '3015';
 
 // Core boot shell cached eagerly in small batches matching index.html ?v= query strings
 // so even the very first warm reload hits CacheStorage in 0ms without 304 round-trips
@@ -53,12 +53,14 @@ const STATIC_SHELL_ASSETS = [
   './favicon.ico',
 
   // Core Infrastructure
+  './src/index.js',
   './src/core/config.js',
   './src/core/db-client.js',
   './src/core/auth-guard.js',
   './src/core/rbac.js',
   './src/core/error-handler.js',
   './src/core/db-migrator.js',
+  './src/core/device-identity.js',
   './src/core/platform-bridge.js',
 
   // Shared Design & Utils
@@ -73,18 +75,34 @@ const STATIC_SHELL_ASSETS = [
   './src/shared/components/data-table.js',
   './src/shared/components/skeleton.js',
 
-  // Feature Services & Modular UI
+  // Feature Services, Barrel Indexes & Modular UI (all 43 /src/**/*.js modules precached)
+  './src/features/auth/index.js',
+  './src/features/auth/auth.service.js',
+  './src/features/auth/auth.ui.js',
+  './src/features/billing/index.js',
   './src/features/billing/billing.service.js',
+  './src/features/billing/billing.ui.js',
+  './src/features/tables/index.js',
   './src/features/tables/tables.service.js',
   './src/features/tables/tables.ui.js',
+  './src/features/kot/index.js',
   './src/features/kot/kot.service.js',
   './src/features/kot/kot.ui.js',
+  './src/features/menu/index.js',
   './src/features/menu/menu.service.js',
+  './src/features/menu/menu.ui.js',
+  './src/features/inventory/index.js',
   './src/features/inventory/inventory.service.js',
+  './src/features/inventory/inventory.ui.js',
+  './src/features/customers/index.js',
   './src/features/customers/customers.service.js',
+  './src/features/customers/customers.ui.js',
+  './src/features/reports/index.js',
   './src/features/reports/reports.service.js',
+  './src/features/reports/reports.ui.js',
+  './src/features/settings/index.js',
   './src/features/settings/settings.service.js',
-  './src/features/auth/auth.service.js',
+  './src/features/settings/settings.ui.js',
 
   // Extracted Modular Application Controllers
   './js/defensive-stubs.js',
@@ -195,8 +213,9 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 2. Strictly bypass API endpoints and external cloud databases
+  // 2. Strictly bypass API endpoints, static version manifest, and external cloud databases
   if (
+    url.pathname === '/version.json' ||
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/.netlify/functions/') ||
     url.hostname.includes('firestore.googleapis.com') ||
