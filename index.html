@@ -2668,7 +2668,7 @@
                     <span style="position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); display: flex; pointer-events: none;">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
                     </span>
-                    <input type="text" id="invDishPickerSearch" oninput="window.culinaryInventory.filterDishPicker(this.value)" placeholder="Search menu items by name or category..." style="width: 100%; padding: 9px 12px 9px 34px; border-radius: 10px; border: 1.5px solid #CBD5E1; font-size: 13px; box-sizing: border-box;">
+                    <input type="text" id="invDishPickerSearch" oninput="window.culinaryInventory.debouncedFilterDishPicker(this.value)" placeholder="Search menu items by name or category..." style="width: 100%; padding: 9px 12px 9px 34px; border-radius: 10px; border: 1.5px solid #CBD5E1; font-size: 13px; box-sizing: border-box;">
                 </div>
             </div>
             <div id="invDishPickerList" class="inv-dish-picker-list" style="overflow-y: auto; flex: 1; max-height: 55vh; display: flex; flex-direction: column; gap: 8px; padding-right: 2px;">
@@ -5346,7 +5346,7 @@
                                     <svg width="14" height="14" viewBox="0 0 24 24"><use href="#icon-plus"></use></svg>
                                     <span>Quick Restock</span>
                                 </button>
-                                <button type="button" class="btn btn-outline inv-hero-btn-refresh" onclick="renderInventoryTelemetryUI(); window.culinaryInventory.init(); if(typeof showToast==='function') showToast('Stock telemetry refreshed');" aria-label="Refresh Telemetry" title="Refresh Telemetry">
+                                <button type="button" class="btn btn-outline inv-hero-btn-refresh" onclick="renderInventoryTelemetryUI(); window.culinaryInventory.init({ force: true }); if(typeof showToast==='function') showToast('Stock telemetry refreshed');" aria-label="Refresh Telemetry" title="Refresh Telemetry">
                                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
                                     <span class="inv-refresh-label">Refresh</span>
                                 </button>

@@ -1707,7 +1707,7 @@
                 const toDelete = [];
                 for (let i = 0; i < localStorage.length; i++) {
                     const key = localStorage.key(i);
-                    if (key && key.startsWith('billnaw_culinary_has_recipes_')) toDelete.push(key);
+                    if (key && (key.startsWith('billnaw_culinary_has_recipes_') || key.startsWith('billnaw_culinary_enabled_') || key.startsWith('billnaw_culinary_version_'))) toDelete.push(key);
                 }
                 toDelete.forEach(k => { try { localStorage.removeItem(k); } catch (_) {} });
             } catch (_) {}

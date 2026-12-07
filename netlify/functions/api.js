@@ -83,6 +83,7 @@ import {
   recordRestockExpense,
   getRestockExpenses,
   deductOrderInventory,
+  deductOrdersBatch,
   ensureTenantInventoryHydrated,
   persistTenantInventoryOrThrow,
   executeTenantInventoryRead,
@@ -268,8 +269,8 @@ const CORS_HEADERS = {
   'Content-Type': 'application/json',
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, x-shop-id, x-shop-email, x-store-code, x-auth-token, x-staff-token, x-staff-role, x-staff-id, x-session-token, x-gemini-api-key, x-api-key, x-admin-secret',
-  'Access-Control-Expose-Headers': 'x-refreshed-token, x-refreshed-staff-token, x-staff-token-invalid, Authorization, Content-Type'
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, If-None-Match, x-shop-id, x-shop-email, x-store-code, x-auth-token, x-staff-token, x-staff-role, x-staff-id, x-session-token, x-gemini-api-key, x-api-key, x-admin-secret',
+  'Access-Control-Expose-Headers': 'ETag, x-refreshed-token, x-refreshed-staff-token, x-staff-token-invalid, Authorization, Content-Type'
 };
 
 function jsonResponse(statusCode, data, extraHeaders = {}) {
@@ -2066,13 +2067,28 @@ export async function handler(event, context) {
   };
 
   // -----------------------------------------------------------
-  // Route: /inventory/snapshot (1-call bundled hydration; strict manage_inventory RBAC)
+  // Route: /inventory/snapshot (1-call bundled hydration; strict manage_inventory RBAC + tenant-scoped ETag/304)
   // -----------------------------------------------------------
   if (event.httpMethod === 'GET' && cleanPath === '/inventory/snapshot') {
     const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
-    const snapshot = await executeTenantInventoryRead(gate.storeCode, (sc) => getInventorySnapshot(sc));
-    return jsonResponse(200, snapshot, gate.extraHeaders);
+    const rawIfNoneMatch = String(getHeader('if-none-match') || '').trim();
+    const etagMatch = rawIfNoneMatch.match(/^(?:W\/)?["']?v-(?:([A-Za-z0-9_-]+)-)?(\d+)["']?$/i);
+    const etagTenantOk = !etagMatch || !etagMatch[1] || etagMatch[1].toUpperCase() === String(gate.storeCode || '').toUpperCase();
+    const headerVer = (etagMatch && etagTenantOk) ? Number(etagMatch[2]) : 0;
+    const sinceParam = event.queryStringParameters?.sinceVersion !== undefined ? Number(event.queryStringParameters.sinceVersion) : 0;
+    const sinceVersion = (Number.isFinite(sinceParam) && sinceParam > 0) ? sinceParam : ((Number.isFinite(headerVer) && headerVer > 0) ? headerVer : 0);
+    const snapshot = await executeTenantInventoryRead(gate.storeCode, (sc) => getInventorySnapshot(sc, { sinceVersion }));
+    const extra = {
+      ...(gate.extraHeaders || {}),
+      'Cache-Control': 'no-store',
+      'Vary': 'Authorization, x-store-code, x-shop-id, x-client-id, x-staff-token',
+      ...(snapshot && snapshot.culinary_version > 0 ? { ETag: `"v-${gate.storeCode}-${snapshot.culinary_version}"` } : {})
+    };
+    if (snapshot && snapshot.not_modified && !event.queryStringParameters?.sinceVersion && headerVer > 0) {
+      return { statusCode: 304, headers: { ...CORS_HEADERS, ...extra }, body: '' };
+    }
+    return jsonResponse(200, snapshot, extra);
   }
 
   // -----------------------------------------------------------
@@ -2202,6 +2218,13 @@ export async function handler(event, context) {
     const gate = guardNetlifyInventoryRoute({ allowedPermissions: ['settle_bills', 'manage_inventory'] });
     if (!gate.ok) return gate.response;
     const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => deductOrderInventory(body?.order || body, sc));
+    return jsonResponse(res.status, res.data, gate.extraHeaders);
+  }
+
+  if (event.httpMethod === 'POST' && cleanPath === '/inventory/pos-deduct-batch') {
+    const gate = guardNetlifyInventoryRoute({ allowedPermissions: ['settle_bills', 'manage_inventory'] });
+    if (!gate.ok) return gate.response;
+    const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => deductOrdersBatch(body?.orders ?? body, sc));
     return jsonResponse(res.status, res.data, gate.extraHeaders);
   }
 

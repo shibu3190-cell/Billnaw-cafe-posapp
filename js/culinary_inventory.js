@@ -53,6 +53,15 @@
     let morningPrepStatusFilter = 'all';
     let dishCostingStatusFilter = 'all';
     let dishPickerSearchQuery = '';
+    const INV_PAGE_SIZE = 25;
+    let rawStockVisibleLimit = INV_PAGE_SIZE;
+    let directStockVisibleLimit = INV_PAGE_SIZE;
+    let dishPickerVisibleLimit = INV_PAGE_SIZE;
+    let _rawSearchDebounceTimer = null;
+    let _dishPickerDebounceTimer = null;
+    let _tenantEpoch = 0;
+    let _loadedCulinaryVersion = 0;
+    let _loadedStoreCode = '';
     let commissaryBatchHistory = [];
     try {
         const storedBatches = JSON.parse(localStorage.getItem('billnaw_culinary_batches') || 'null');
@@ -132,6 +141,11 @@
     }
 
     function resetLocalState() {
+        _tenantEpoch++;
+        _loadedCulinaryVersion = 0;
+        _loadedStoreCode = '';
+        if (_rawSearchDebounceTimer) { clearTimeout(_rawSearchDebounceTimer); _rawSearchDebounceTimer = null; }
+        if (_dishPickerDebounceTimer) { clearTimeout(_dishPickerDebounceTimer); _dishPickerDebounceTimer = null; }
         rawMaterials = [];
         subRecipes = [];
         recipes = [];
@@ -146,6 +160,9 @@
         morningPrepStatusFilter = 'all';
         dishCostingStatusFilter = 'all';
         dishPickerSearchQuery = '';
+        rawStockVisibleLimit = INV_PAGE_SIZE;
+        directStockVisibleLimit = INV_PAGE_SIZE;
+        dishPickerVisibleLimit = INV_PAGE_SIZE;
         activeRecipeDetailDish = null;
         if (typeof window !== 'undefined') window._culinaryInventoryLoadedOnce = false;
     }
@@ -238,6 +255,8 @@
                 const oid = String(orderObj?.id || orderObj?.orderId || '').trim();
                 return oid ? `${storeCode}:${oid}` : '';
             };
+            const activeOrders = [];
+            const activeEntries = [];
             for (const entry of list) {
                 if (!entry) continue;
                 const entryStore = entry._storeCode ? String(entry._storeCode).trim().toUpperCase() : '';
@@ -250,18 +269,44 @@
                 if (!queuedOrder || typeof queuedOrder !== 'object') continue;
                 const dedupKey = _entryDedupKey(activeCode, queuedOrder);
                 if (dedupKey) attemptedOrderKeys.add(dedupKey);
+                activeOrders.push(queuedOrder);
+                activeEntries.push({ _storeCode: activeCode, order: queuedOrder });
+            }
+
+            if (activeOrders.length === 1) {
+                // Single queued order -> direct /api/inventory/pos-deduct
                 try {
                     const res = await fetch('/api/inventory/pos-deduct', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ order: queuedOrder })
+                        body: JSON.stringify({ order: activeOrders[0] })
                     });
                     const retryableStatus = res && (res.status === 401 || res.status === 408 || res.status === 429 || res.status >= 500);
                     if (!res || retryableStatus) {
-                        remaining.push({ _storeCode: activeCode, order: queuedOrder });
+                        remaining.push(activeEntries[0]);
                     }
                 } catch (_) {
-                    remaining.push({ _storeCode: activeCode, order: queuedOrder });
+                    remaining.push(activeEntries[0]);
+                }
+            } else if (activeOrders.length > 1) {
+                // Rush-hour reconnect protection: flush up to 50 queued orders in 1 single batch call (1 Netlify call + 1 Firestore write!)
+                const BATCH_MAX = 50;
+                for (let i = 0; i < activeOrders.length; i += BATCH_MAX) {
+                    const chunkOrders = activeOrders.slice(i, i + BATCH_MAX);
+                    const chunkEntries = activeEntries.slice(i, i + BATCH_MAX);
+                    try {
+                        const res = await fetch('/api/inventory/pos-deduct-batch', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ orders: chunkOrders })
+                        });
+                        const retryableStatus = res && (res.status === 401 || res.status === 408 || res.status === 429 || res.status >= 500);
+                        if (!res || retryableStatus) {
+                            remaining.push(...chunkEntries);
+                        }
+                    } catch (_) {
+                        remaining.push(...chunkEntries);
+                    }
                 }
             }
             // Merge any concurrent entries queued while async network flush was in flight
@@ -301,6 +346,14 @@
         const code = _getActiveCulinaryStoreCode();
         return code ? `billnaw_culinary_has_recipes_${code}` : '';
     }
+    function _getCulinaryEnabledFlagKey() {
+        const code = _getActiveCulinaryStoreCode();
+        return code ? `billnaw_culinary_enabled_${code}` : '';
+    }
+    function _getCulinaryVersionKey() {
+        const code = _getActiveCulinaryStoreCode();
+        return code ? `billnaw_culinary_version_${code}` : '';
+    }
     function _readCachedHasRecipes() {
         try {
             if (typeof localStorage === 'undefined') return null;
@@ -319,6 +372,118 @@
             if (!key) return;
             localStorage.setItem(key, hasRecipes ? 'true' : 'false');
         } catch (_) {}
+    }
+    function _readCachedCulinaryEnabled() {
+        try {
+            if (typeof localStorage === 'undefined') return null;
+            const key = _getCulinaryEnabledFlagKey();
+            if (!key) return null;
+            const val = localStorage.getItem(key);
+            return (val === 'true' || val === 'false') ? val : null;
+        } catch (_) {
+            return null;
+        }
+    }
+    function _writeCachedCulinaryEnabled(enabled) {
+        try {
+            if (typeof localStorage === 'undefined') return;
+            const key = _getCulinaryEnabledFlagKey();
+            if (!key) return;
+            localStorage.setItem(key, enabled ? 'true' : 'false');
+        } catch (_) {}
+    }
+    function _readLocalCulinaryVersion() {
+        try {
+            if (typeof localStorage === 'undefined') return 0;
+            const key = _getCulinaryVersionKey();
+            if (!key) return 0;
+            const n = Number(localStorage.getItem(key) || '0');
+            return Number.isFinite(n) && n > 0 ? n : 0;
+        } catch (_) {
+            return 0;
+        }
+    }
+    function _writeLocalCulinaryVersion(ver) {
+        try {
+            if (typeof localStorage === 'undefined') return;
+            const key = _getCulinaryVersionKey();
+            const n = Number(ver);
+            if (!key || !Number.isFinite(n) || n < 0) return;
+            localStorage.setItem(key, String(n));
+        } catch (_) {}
+    }
+    function _isCulinaryOptedOut() {
+        if (rawMaterials.length > 0 || subRecipes.length > 0 || recipes.length > 0) return false;
+        const prof = (typeof window !== 'undefined' && window.shopProfile && typeof window.shopProfile === 'object') ? window.shopProfile : null;
+        if (prof && prof.culinaryEnabled === true) return false;
+        if (prof && prof.culinaryEnabled === false) return true;
+        return _readCachedCulinaryEnabled() === 'false';
+    }
+    function _isConstrainedDevice() {
+        try {
+            if (typeof navigator === 'undefined') return false;
+            if (typeof navigator.deviceMemory === 'number' && navigator.deviceMemory <= 2) return true;
+            if (typeof navigator.hardwareConcurrency === 'number' && navigator.hardwareConcurrency <= 4) return true;
+            const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+            if (conn) {
+                if (conn.saveData === true) return true;
+                if (typeof conn.effectiveType === 'string' && /(slow-2g|2g|3g)/i.test(conn.effectiveType)) return true;
+            }
+        } catch (_) {}
+        return false;
+    }
+    function _syncShopProfileCulinaryMeta({ enabled, hasRecipes, version, broadcast = true } = {}) {
+        if (typeof enabled === 'boolean') _writeCachedCulinaryEnabled(enabled);
+        if (typeof hasRecipes === 'boolean') _writeCachedHasRecipes(hasRecipes);
+        if (Number.isFinite(Number(version)) && Number(version) > 0) {
+            _writeLocalCulinaryVersion(Number(version));
+            _loadedCulinaryVersion = Number(version);
+            _loadedStoreCode = _getActiveCulinaryStoreCode();
+        }
+
+        const prof = (typeof window !== 'undefined' && window.shopProfile && typeof window.shopProfile === 'object') ? window.shopProfile : null;
+        let changed = false;
+        if (prof) {
+            if (typeof enabled === 'boolean' && prof.culinaryEnabled !== enabled) {
+                prof.culinaryEnabled = enabled;
+                changed = true;
+            }
+            if (typeof hasRecipes === 'boolean' && prof.culinaryHasRecipes !== hasRecipes) {
+                prof.culinaryHasRecipes = hasRecipes;
+                changed = true;
+            }
+            if (Number.isFinite(Number(version)) && Number(version) > 0 && Number(prof.culinaryVersion || 0) !== Number(version)) {
+                prof.culinaryVersion = Number(version);
+                changed = true;
+            }
+            if (changed) {
+                try {
+                    if (typeof localStorage !== 'undefined') {
+                        localStorage.setItem('billnaw_store_profile', JSON.stringify(prof));
+                    }
+                } catch (_) {}
+                if (canManageInventoryRemote() && typeof window !== 'undefined') {
+                    try {
+                        if (typeof window.dispatchBackendStoreSync === 'function') {
+                            window.dispatchBackendStoreSync({ profile: prof });
+                        }
+                    } catch (_) {}
+                }
+            }
+        }
+        if (broadcast && typeof BroadcastChannel !== 'undefined') {
+            try {
+                const bc = new BroadcastChannel('billnaw_pos_sync_channel');
+                bc.postMessage({
+                    type: 'CULINARY_UPDATED',
+                    storeCode: _getActiveCulinaryStoreCode(),
+                    culinaryVersion: Number(version || _loadedCulinaryVersion || _readLocalCulinaryVersion() || 0),
+                    hasRecipes: typeof hasRecipes === 'boolean' ? hasRecipes : recipes.length > 0,
+                    enabled: typeof enabled === 'boolean' ? enabled : (rawMaterials.length > 0 || subRecipes.length > 0 || recipes.length > 0)
+                });
+                bc.close();
+            } catch (_) {}
+        }
     }
 
     function _getMenuTrackedItems() {
@@ -370,17 +535,73 @@
     }
 
     async function loadAllInventoryData() {
+        const options = arguments[0] || {};
+        const force = Boolean(options && options.force === true);
+        const lazy = Boolean(options && options.lazy === true);
+        const startEpoch = _tenantEpoch;
+        const startStore = _getActiveCulinaryStoreCode();
+
+        // Local-First Render: hydrate from local cache immediately if any primary array hasn't been hydrated yet
+        if (rawMaterials.length === 0 && subRecipes.length === 0 && recipes.length === 0) {
+            try { hydrateLocalInventoryFallback(); } catch (_) {}
+        } else if (recipes.length === 0) {
+            try {
+                const cachedRecs = JSON.parse(localStorage.getItem('billnaw_culinary_recipes') || 'null');
+                if (Array.isArray(cachedRecs) && cachedRecs.length > 0) recipes = cachedRecs;
+            } catch (_) {}
+        }
+
         await flushPendingPosDeductQueue();
+        if (_tenantEpoch !== startEpoch || _getActiveCulinaryStoreCode() !== startStore) return;
         if (!canManageInventoryRemote()) {
             try { hydrateLocalInventoryFallback(); } catch (_) {}
             return;
         }
-        const _invFetchJson = async (url) => {
+
+        // Decision 1 (Zero-Load Opt-In): Existing shops with culinaryEnabled=false stay in Stock-Card Only Mode (0 API calls!)
+        if (!force && _isCulinaryOptedOut()) {
+            switchInventoryHubTab(activeHubTab || 'raw_stock');
+            renderActiveSubTab();
+            if (typeof renderInventoryTelemetryUI === 'function') renderInventoryTelemetryUI();
+            return;
+        }
+
+        // Decision 2 (Version-Stamped Lazy Sync): Only skip fetch during lazy tab-open checks when per-tab memory already matches remote version
+        const localVer = _readLocalCulinaryVersion();
+        const remoteVer = Number((typeof window !== 'undefined' && window.shopProfile?.culinaryVersion) || 0);
+        const isTabMemorySynced = Boolean(
+            typeof window !== 'undefined' &&
+            window._culinaryInventoryLoadedOnce &&
+            _loadedStoreCode === startStore &&
+            _loadedCulinaryVersion > 0 &&
+            _loadedCulinaryVersion >= localVer
+        );
+        if (lazy && !force && isTabMemorySynced && remoteVer > 0 && _loadedCulinaryVersion >= remoteVer) {
+            switchInventoryHubTab(activeHubTab || 'raw_stock');
+            renderActiveSubTab();
+            if (typeof renderInventoryTelemetryUI === 'function') renderInventoryTelemetryUI();
+            return;
+        }
+
+        const _invFetchSnapshot = async () => {
             const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
             const tid = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 8000) : null;
             try {
-                const res = await fetch(url, ctrl ? { signal: ctrl.signal } : undefined);
-                if (!res || !res.ok) return null;
+                // Only send conditional sinceVersion/If-None-Match when this tab's memory already hydrated the full snapshot!
+                const useConditional = !force && isTabMemorySynced && localVer > 0;
+                const url = useConditional
+                    ? `/api/inventory/snapshot?sinceVersion=${encodeURIComponent(String(localVer))}`
+                    : '/api/inventory/snapshot';
+                const headers = useConditional
+                    ? { 'If-None-Match': `"v-${startStore}-${localVer}"` }
+                    : undefined;
+                const fetchInit = { cache: 'no-store' };
+                if (ctrl) fetchInit.signal = ctrl.signal;
+                if (headers) fetchInit.headers = headers;
+                const res = await fetch(url, fetchInit);
+                if (!res) return null;
+                if (res.status === 304) return { success: true, not_modified: true, culinary_version: localVer };
+                if (!res.ok) return null;
                 return await res.json();
             } catch (_) {
                 return null;
@@ -390,8 +611,19 @@
         };
         try {
             // Single bundled snapshot request (replaces 8 parallel /api/inventory/* calls)
-            const snap = await _invFetchJson('/api/inventory/snapshot');
+            const snap = await _invFetchSnapshot();
+            // Async tenant-switch race guard: discard stale response if shop changed while in flight!
+            if (_tenantEpoch !== startEpoch || _getActiveCulinaryStoreCode() !== startStore) return;
             if (snap && snap.success !== false) {
+                if (typeof window !== 'undefined') window._culinaryInventoryLoadedOnce = true;
+                _loadedStoreCode = startStore;
+                if (snap.not_modified === true) {
+                    _loadedCulinaryVersion = Number(snap.culinary_version || localVer || _loadedCulinaryVersion);
+                    switchInventoryHubTab(activeHubTab || 'raw_stock');
+                    renderActiveSubTab();
+                    if (typeof renderInventoryTelemetryUI === 'function') renderInventoryTelemetryUI();
+                    return;
+                }
                 if (Array.isArray(snap.materials)) rawMaterials = snap.materials;
                 if (Array.isArray(snap.sub_recipes)) subRecipes = snap.sub_recipes;
                 if (Array.isArray(snap.recipes)) recipes = snap.recipes;
@@ -400,7 +632,18 @@
                 if (Array.isArray(snap.purchase_orders)) purchaseOrders = snap.purchase_orders;
                 if (Array.isArray(snap.forecast)) forecast = snap.forecast;
                 if (snap.wastage && typeof snap.wastage === 'object') wastage = snap.wastage;
-                _writeCachedHasRecipes(Boolean(snap.has_recipes || recipes.length > 0));
+
+                const hasData = Boolean(
+                    snap.has_culinary_data || rawMaterials.length > 0 || subRecipes.length > 0 || recipes.length > 0
+                );
+                const hasRecs = Boolean(snap.has_recipes || recipes.length > 0);
+                _loadedCulinaryVersion = Number(snap.culinary_version || 0);
+                _syncShopProfileCulinaryMeta({
+                    enabled: hasData,
+                    hasRecipes: hasRecs,
+                    version: _loadedCulinaryVersion,
+                    broadcast: false
+                });
             } else {
                 try {
                     const m = JSON.parse(localStorage.getItem('billnaw_culinary_materials') || '[]');
@@ -421,6 +664,7 @@
             renderActiveSubTab();
             if (typeof renderInventoryTelemetryUI === 'function') renderInventoryTelemetryUI();
         } catch (e) {
+            if (_tenantEpoch !== startEpoch || _getActiveCulinaryStoreCode() !== startStore) return;
             console.warn('[Culinary Inventory] Backend sync notice, using resilient offline store:', e);
             try {
                 const m = JSON.parse(localStorage.getItem('billnaw_culinary_materials') || '[]');
@@ -436,6 +680,31 @@
             } catch (_) { recipes = []; }
             switchInventoryHubTab(activeHubTab || 'raw_stock');
             renderActiveSubTab();
+            if (typeof renderInventoryTelemetryUI === 'function') renderInventoryTelemetryUI();
+        }
+    }
+
+    function onInventoryTabOpened() {
+        // Local-first render immediately + version-stamped lazy sync check
+        if (!canManageInventoryRemote()) {
+            try { hydrateLocalInventoryFallback(); } catch (_) {}
+            return;
+        }
+        if (_isCulinaryOptedOut()) {
+            switchInventoryHubTab(activeHubTab || 'raw_stock');
+            if (typeof renderInventoryTelemetryUI === 'function') renderInventoryTelemetryUI();
+            return;
+        }
+        const activeStore = _getActiveCulinaryStoreCode();
+        const remoteVer = Number((typeof window !== 'undefined' && window.shopProfile?.culinaryVersion) || 0);
+        const localVer = _readLocalCulinaryVersion();
+        const needsCloudFetch = !(typeof window !== 'undefined' && window._culinaryInventoryLoadedOnce && _loadedStoreCode === activeStore) ||
+            (remoteVer > 0 && remoteVer > _loadedCulinaryVersion) ||
+            (localVer > 0 && localVer > _loadedCulinaryVersion);
+        if (needsCloudFetch) {
+            loadAllInventoryData({ force: false, lazy: true });
+        } else {
+            switchInventoryHubTab(activeHubTab || 'raw_stock');
             if (typeof renderInventoryTelemetryUI === 'function') renderInventoryTelemetryUI();
         }
     }
@@ -716,8 +985,34 @@
     }
 
     function filterRawStock(query) {
+        if (_rawSearchDebounceTimer) { clearTimeout(_rawSearchDebounceTimer); _rawSearchDebounceTimer = null; }
         rawStockSearchQuery = (query || '').toLowerCase().trim();
+        rawStockVisibleLimit = INV_PAGE_SIZE;
+        directStockVisibleLimit = INV_PAGE_SIZE;
         renderRawStockTab();
+    }
+
+    function debouncedFilterRawStock(query) {
+        if (_rawSearchDebounceTimer) clearTimeout(_rawSearchDebounceTimer);
+        _rawSearchDebounceTimer = setTimeout(() => {
+            _rawSearchDebounceTimer = null;
+            filterRawStock(query);
+        }, 200);
+    }
+
+    function loadMoreRawStock() {
+        rawStockVisibleLimit += INV_PAGE_SIZE;
+        renderRawStockTab();
+    }
+
+    function loadMoreDirectStock() {
+        directStockVisibleLimit += INV_PAGE_SIZE;
+        renderActiveHubTab();
+    }
+
+    function loadMoreDishPicker() {
+        dishPickerVisibleLimit += INV_PAGE_SIZE;
+        renderDishPickerList();
     }
 
     function filterRawStockCategory(cat) {
@@ -738,6 +1033,8 @@
         }
 
         rawStockActiveCategory = nextFilter;
+        rawStockVisibleLimit = INV_PAGE_SIZE;
+        directStockVisibleLimit = INV_PAGE_SIZE;
         document.querySelectorAll('#inventory .inv-kpi-card').forEach(card => {
             const f = card.getAttribute('data-inv-filter');
             card.classList.toggle('is-active-kpi', f === rawStockActiveCategory);
@@ -788,6 +1085,8 @@
             return true;
         });
         if (filteredDirect.length === 0) return '';
+        const visibleDirect = filteredDirect.slice(0, directStockVisibleLimit);
+        const remainingDirect = Math.max(0, filteredDirect.length - visibleDirect.length);
         return `
             <div class="inv-telemetry-container inv-menu-direct-section" style="margin-top: 16px;">
                 <div style="padding: 13px 18px; border-bottom: 1.5px solid var(--border); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; background: #FAF7F4;">
@@ -804,7 +1103,7 @@
                     <span style="font-size: 11px; font-weight: 700; color: #475569;">${filteredDirect.length} Tracked</span>
                 </div>
                 <div class="inv-direct-stock-grid">
-                    ${filteredDirect.map(item => {
+                    ${visibleDirect.map(item => {
                         const isOut = item.stock <= 0;
                         const isLow = !isOut && item.stock <= item.minStock;
                         const hasRecipe = Boolean(findRecipeForDish(item.id, item.name));
@@ -833,6 +1132,13 @@
                         `;
                     }).join('')}
                 </div>
+                ${remainingDirect > 0 ? `
+                    <div class="inv-load-more-wrap">
+                        <button type="button" class="btn btn-outline inv-load-more-btn" onclick="window.culinaryInventory.loadMoreDirectStock()">
+                            <span>Load More (${remainingDirect} remaining)</span>
+                        </button>
+                    </div>
+                ` : ''}
             </div>
         `;
     }
@@ -898,6 +1204,8 @@
             return true;
         });
 
+        const visibleMaterials = filteredMaterials.slice(0, rawStockVisibleLimit);
+        const remainingMaterials = Math.max(0, filteredMaterials.length - visibleMaterials.length);
         const spirits = rawMaterials.filter(m => m.unit_type === 'spirit' || m.unit_type === 'draught_beer');
         const showSpirits = spirits.length > 0 && (activeCat === 'all' || activeCat === 'spirits');
 
@@ -938,7 +1246,7 @@
                             <div style="position: absolute; left: 12px; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--muted); display: flex;">
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
                             </div>
-                            <input type="text" id="rawStockSearchInput" value="${escapeHtml(rawStockSearchQuery)}" oninput="window.culinaryInventory.filterRawStock(this.value)" placeholder="Search raw materials, suppliers..." class="inv-search-input">
+                            <input type="text" id="rawStockSearchInput" value="${escapeHtml(rawStockSearchQuery)}" oninput="window.culinaryInventory.debouncedFilterRawStock(this.value)" placeholder="Search raw materials, suppliers..." class="inv-search-input">
                         </div>
                     </div>
 
@@ -995,7 +1303,7 @@
                                     <span>Raw Materials Inventory</span>
                                 </div>
                                 <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">
-                                    Showing ${filteredMaterials.length} materials • Safety reorder threshold active
+                                    Showing ${visibleMaterials.length} of ${filteredMaterials.length} materials • Safety reorder threshold active
                                 </div>
                             </div>
                             <div style="display: flex; gap: 8px; align-items: center;">
@@ -1027,13 +1335,13 @@
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    ${filteredMaterials.length === 0 ? `
+                                    ${visibleMaterials.length === 0 ? `
                                         <tr>
                                             <td colspan="7" style="text-align: center; padding: 28px; color: var(--text-muted);">
                                                 No ingredients match current search or category filter.
                                             </td>
                                         </tr>
-                                    ` : filteredMaterials.map(item => {
+                                    ` : visibleMaterials.map(item => {
                                         const isOut = item.current_stock <= 0;
                                         const isLow = !isOut && item.current_stock <= item.min_threshold;
                                         const badgeHtml = isOut
@@ -1103,7 +1411,7 @@
 
                         <!-- Mobile Touch Card List (visible on screens < 768px) -->
                         <div class="inv-stock-cards-grid">
-                            ${filteredMaterials.map(item => {
+                            ${visibleMaterials.map(item => {
                                 const isOut = item.current_stock <= 0;
                                 const isLow = !isOut && item.current_stock <= item.min_threshold;
                                 const cardClass = isOut ? 'card-out' : (isLow ? 'card-low' : 'card-instock');
@@ -1165,6 +1473,13 @@
                                 `;
                             }).join('')}
                         </div>
+                        ${remainingMaterials > 0 ? `
+                            <div class="inv-load-more-wrap">
+                                <button type="button" class="btn btn-outline inv-load-more-btn" onclick="window.culinaryInventory.loadMoreRawStock()">
+                                    <span>Load More Materials (${remainingMaterials} remaining)</span>
+                                </button>
+                            </div>
+                        ` : ''}
                     </div>
                     ${_renderMenuDirectStockSection(menuTracked, activeCat, query)}
                 </div>
@@ -3579,8 +3894,8 @@
         try {
             const items = Array.isArray(order.rawItems) ? order.rawItems : (Array.isArray(order.items) ? order.items : []);
 
-            // Zero-load client short-circuit: if we already know this shop has 0 dish recipes, do zero work & zero API calls!
-            if (_readCachedHasRecipes() === 'false' && recipes.length === 0) {
+            // Zero-load client short-circuit: opted-out existing shops OR 0-recipe shops do zero work & zero API calls!
+            if (_isCulinaryOptedOut() || (_readCachedHasRecipes() === 'false' && recipes.length === 0)) {
                 return;
             }
 
@@ -3649,8 +3964,13 @@
                         _queuePendingPosDeduct(order);
                     } else if (deductRes.ok) {
                         deductData = await deductRes.json().catch(() => null);
-                        if (deductData && typeof deductData.has_recipes === 'boolean') {
-                            _writeCachedHasRecipes(deductData.has_recipes);
+                        if (deductData && typeof deductData === 'object') {
+                            _syncShopProfileCulinaryMeta({
+                                enabled: typeof deductData.has_culinary_data === 'boolean' ? deductData.has_culinary_data : undefined,
+                                hasRecipes: typeof deductData.has_recipes === 'boolean' ? deductData.has_recipes : undefined,
+                                version: Number(deductData.culinary_version || 0),
+                                broadcast: !deductData.skipped
+                            });
                         }
                         flushPendingPosDeductQueue().catch(() => {});
                     }
@@ -3818,6 +4138,11 @@
             const idx = rawMaterials.findIndex(m => m.id === savedMat.id);
             if (idx !== -1) rawMaterials[idx] = { ...rawMaterials[idx], ...savedMat };
             else rawMaterials.unshift(savedMat);
+            _syncShopProfileCulinaryMeta({
+                enabled: true,
+                hasRecipes: typeof data?.has_recipes === 'boolean' ? data.has_recipes : recipes.length > 0,
+                version: Number(data?.culinary_version || Date.now())
+            });
             persistLocalSnapshot();
         } catch (e) {
             console.warn('[Culinary] Saved raw material offline:', e);
@@ -3843,6 +4168,7 @@
             : true;
         if (!ok) return;
 
+        let serverDelData = null;
         try {
             let res = await fetch(`/api/inventory/raw-materials/${encodeURIComponent(materialId)}`, { method: 'DELETE' });
             let data = await res.json().catch(() => ({}));
@@ -3862,14 +4188,22 @@
                 if (typeof showToast === 'function') showToast(data?.error || 'Failed to delete raw material.', 'error');
                 return;
             }
+            serverDelData = data;
         } catch (e) {
-            console.warn('[Culinary] Deleted raw material offline:', e);
+            console.warn('[Culinary] Delete raw material failed (network):', e);
+            if (typeof showToast === 'function') showToast('Network error deleting raw material. Please retry when online.', 'error');
+            return;
         }
 
         rawMaterials = rawMaterials.filter(m => m.id !== materialId);
         // Clean local references if force-deleted
         subRecipes = subRecipes.map(s => ({ ...s, ingredients: (s.ingredients || []).filter(i => i.material_id !== materialId) }));
         recipes = recipes.map(r => ({ ...r, components: (r.components || []).filter(c => c.id !== materialId) }));
+        _syncShopProfileCulinaryMeta({
+            enabled: typeof serverDelData?.has_culinary_data === 'boolean' ? serverDelData.has_culinary_data : Boolean(rawMaterials.length || subRecipes.length || recipes.length),
+            hasRecipes: typeof serverDelData?.has_recipes === 'boolean' ? serverDelData.has_recipes : recipes.length > 0,
+            version: Number(serverDelData?.culinary_version || 0)
+        });
         persistLocalSnapshot();
         renderActiveHubTab();
         renderInventoryTelemetryUI();
@@ -3880,7 +4214,9 @@
     function openDishPickerModal() {
         const modal = document.getElementById('invDishPickerModal');
         if (!modal) return;
+        if (_dishPickerDebounceTimer) { clearTimeout(_dishPickerDebounceTimer); _dishPickerDebounceTimer = null; }
         dishPickerSearchQuery = '';
+        dishPickerVisibleLimit = INV_PAGE_SIZE;
         const searchEl = document.getElementById('invDishPickerSearch');
         if (searchEl) searchEl.value = '';
         renderDishPickerList();
@@ -3889,13 +4225,24 @@
     }
 
     function closeDishPickerModal() {
+        if (_dishPickerDebounceTimer) { clearTimeout(_dishPickerDebounceTimer); _dishPickerDebounceTimer = null; }
         const modal = document.getElementById('invDishPickerModal');
         if (modal) modal.style.display = 'none';
     }
 
     function filterDishPicker(query) {
+        if (_dishPickerDebounceTimer) { clearTimeout(_dishPickerDebounceTimer); _dishPickerDebounceTimer = null; }
         dishPickerSearchQuery = (query || '').toLowerCase().trim();
+        dishPickerVisibleLimit = INV_PAGE_SIZE;
         renderDishPickerList();
+    }
+
+    function debouncedFilterDishPicker(query) {
+        if (_dishPickerDebounceTimer) clearTimeout(_dishPickerDebounceTimer);
+        _dishPickerDebounceTimer = setTimeout(() => {
+            _dishPickerDebounceTimer = null;
+            filterDishPicker(query);
+        }, 200);
     }
 
     function renderDishPickerList() {
@@ -3917,10 +4264,24 @@
             return;
         }
 
-        listEl.innerHTML = filtered.map(dish => {
+        const isLiteMode = _isConstrainedDevice();
+        const visibleDishes = filtered.slice(0, dishPickerVisibleLimit);
+        const remainingDishes = Math.max(0, filtered.length - visibleDishes.length);
+
+        const itemsHtml = visibleDishes.map(dish => {
             const hasRecipe = Boolean(dish.recipe && Array.isArray(dish.recipe.components) && dish.recipe.components.length > 0);
-            const fallbackSrc = _safeImgUrl(typeof generateFallbackImage === 'function' ? generateFallbackImage(dish.name, dish.category) : 'assets/default-food.png');
-            const imgSrc = dish.image ? _safeImgUrl(dish.image) : fallbackSrc;
+            const initialChar = _escHtml(String(dish.name || 'D').trim().charAt(0).toUpperCase() || 'D');
+            let thumbHtml = '';
+            if (isLiteMode) {
+                thumbHtml = `<div class="inv-lite-avatar" aria-hidden="true">${initialChar}</div>`;
+            } else {
+                const fallbackSrc = _safeImgUrl(typeof generateFallbackImage === 'function' ? generateFallbackImage(dish.name, dish.category) : 'assets/default-food.png');
+                const imgSrc = dish.image ? _safeImgUrl(dish.image) : fallbackSrc;
+                thumbHtml = `<img src="${_escHtml(imgSrc)}" alt="${_escHtml(dish.name)}" loading="lazy"
+                             data-fallback-src="${_escHtml(fallbackSrc)}"
+                             onerror="this.onerror=null; this.src=this.dataset.fallbackSrc||'assets/default-food.png';"
+                             style="width: 40px; height: 40px; border-radius: 10px; object-fit: cover; flex-shrink: 0;">`;
+            }
             const statusBadge = hasRecipe
                 ? `<span class="inv-badge-instock" style="font-size: 10px; padding: 2px 8px;">Recipe Mapped</span>`
                 : (dish.trackStock
@@ -3930,10 +4291,7 @@
             return `
                 <button type="button" class="inv-dish-picker-item" onclick="window.culinaryInventory.selectDishForRecipe('${_escJs(dish.id)}')">
                     <div style="display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1;">
-                        <img src="${_escHtml(imgSrc)}" alt="${_escHtml(dish.name)}" loading="lazy"
-                             data-fallback-src="${_escHtml(fallbackSrc)}"
-                             onerror="this.onerror=null; this.src=this.dataset.fallbackSrc||'assets/default-food.png';"
-                             style="width: 40px; height: 40px; border-radius: 10px; object-fit: cover; flex-shrink: 0;">
+                        ${thumbHtml}
                         <div style="min-width: 0; text-align: left;">
                             <div style="font-size: 13.5px; font-weight: 800; color: var(--text-dark); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${_escHtml(dish.name)}</div>
                             <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">${_escHtml(dish.category)} • ₹ ${Number(dish.price || 0)}</div>
@@ -3946,6 +4304,11 @@
                 </button>
             `;
         }).join('');
+
+        const loadMoreHtml = remainingDishes > 0
+            ? `<div class="inv-load-more-wrap"><button type="button" class="btn btn-outline inv-load-more-btn" onclick="window.culinaryInventory.loadMoreDishPicker()"><span>Load More Dishes (${remainingDishes} remaining)</span></button></div>`
+            : '';
+        listEl.innerHTML = itemsHtml + loadMoreHtml;
     }
 
     function selectDishForRecipe(dishId) {
@@ -4140,6 +4503,11 @@
             if (idx !== -1) subRecipes[idx] = savedSub;
             else subRecipes.unshift(savedSub);
 
+            _syncShopProfileCulinaryMeta({
+                enabled: true,
+                hasRecipes: typeof data?.has_recipes === 'boolean' ? data.has_recipes : recipes.length > 0,
+                version: Number(data?.culinary_version || Date.now())
+            });
             if (produceNow && data?.batch_production) {
                 if (data.batch_production.warning) {
                     productionWarning = String(data.batch_production.warning);
@@ -4161,7 +4529,7 @@
                         });
                     }
                     // Reload snapshot to sync exact deducted raw material stock values
-                    await loadAllInventoryData();
+                    await loadAllInventoryData({ force: true });
                 }
             } else {
                 persistLocalSnapshot();
@@ -4199,6 +4567,7 @@
             : true;
         if (!ok) return;
 
+        let serverDelSubData = null;
         try {
             let res = await fetch(`/api/inventory/sub-recipes/${encodeURIComponent(subRecipeId)}`, { method: 'DELETE' });
             let data = await res.json().catch(() => ({}));
@@ -4215,12 +4584,20 @@
                 if (typeof showToast === 'function') showToast(data?.error || 'Failed to delete morning prep base.', 'error');
                 return;
             }
+            serverDelSubData = data;
         } catch (e) {
-            console.warn('[Culinary] Deleted morning prep offline:', e);
+            console.warn('[Culinary] Delete morning prep failed (network):', e);
+            if (typeof showToast === 'function') showToast('Network error deleting morning prep. Please retry when online.', 'error');
+            return;
         }
 
         subRecipes = subRecipes.filter(s => s.id !== subRecipeId);
         recipes = recipes.map(r => ({ ...r, components: (r.components || []).filter(c => c.id !== subRecipeId) }));
+        _syncShopProfileCulinaryMeta({
+            enabled: typeof serverDelSubData?.has_culinary_data === 'boolean' ? serverDelSubData.has_culinary_data : Boolean(rawMaterials.length || subRecipes.length || recipes.length),
+            hasRecipes: typeof serverDelSubData?.has_recipes === 'boolean' ? serverDelSubData.has_recipes : recipes.length > 0,
+            version: Number(serverDelSubData?.culinary_version || 0)
+        });
         persistLocalSnapshot();
         renderActiveHubTab();
         renderInventoryTelemetryUI();
@@ -4559,14 +4936,19 @@
             const idx = recipes.findIndex(r => r.id === savedRec.id || String(r.menu_item_id ?? '') === String(savedRec.menu_item_id ?? ''));
             if (idx !== -1) recipes[idx] = savedRec;
             else recipes.push(savedRec);
+            _syncShopProfileCulinaryMeta({
+                enabled: true,
+                hasRecipes: true,
+                version: Number(data?.culinary_version || Date.now())
+            });
         } catch (e) {
             console.warn('[Culinary] Recipe saved offline:', e);
             const idx = recipes.findIndex(r => r.id === recipePayload.id);
             if (idx !== -1) recipes[idx] = recipePayload;
             else recipes.push(recipePayload);
+            _syncShopProfileCulinaryMeta({ enabled: true, hasRecipes: true, version: Date.now() });
         }
 
-        _writeCachedHasRecipes(true);
         persistLocalSnapshot();
         const savedDishName = activeRecipeDetailDish.name;
         closeRecipeDetailModal();
@@ -4583,6 +4965,7 @@
             : true;
         if (!ok) return false;
 
+        let serverDelRecData = null;
         try {
             const res = await fetch(`/api/inventory/recipes/${encodeURIComponent(target ? target.id : recipeId)}`, { method: 'DELETE' });
             const data = await res.json().catch(() => ({}));
@@ -4590,15 +4973,19 @@
                 if (typeof showToast === 'function') showToast(data?.error || 'Failed to delete dish recipe.', 'error');
                 return false;
             }
-            if (typeof data.has_recipes === 'boolean') {
-                _writeCachedHasRecipes(data.has_recipes);
-            }
+            serverDelRecData = data;
         } catch (e) {
-            console.warn('[Culinary] Deleted recipe offline:', e);
+            console.warn('[Culinary] Delete recipe failed (network):', e);
+            if (typeof showToast === 'function') showToast('Network error deleting recipe. Please retry when online.', 'error');
+            return false;
         }
 
         recipes = recipes.filter(r => String(r.id) !== String(recipeId) && String(r.menu_item_id) !== String(recipeId));
-        _writeCachedHasRecipes(recipes.length > 0);
+        _syncShopProfileCulinaryMeta({
+            enabled: typeof serverDelRecData?.has_culinary_data === 'boolean' ? serverDelRecData.has_culinary_data : Boolean(rawMaterials.length || subRecipes.length || recipes.length),
+            hasRecipes: typeof serverDelRecData?.has_recipes === 'boolean' ? serverDelRecData.has_recipes : recipes.length > 0,
+            version: Number(serverDelRecData?.culinary_version || 0)
+        });
         persistLocalSnapshot();
         renderActiveHubTab();
         renderInventoryTelemetryUI();
@@ -4906,6 +5293,7 @@
     // Public API
     window.culinaryInventory = {
         init: loadAllInventoryData,
+        onInventoryTabOpened,
         switchSubTab: switchInventorySubTab,
         switchHubTab: switchInventoryHubTab,
         switchTab: switchInventoryHubTab,
@@ -4915,6 +5303,10 @@
         renderDishCostingTab,
         produceMorningBatch,
         filterRawStock,
+        debouncedFilterRawStock,
+        loadMoreRawStock,
+        loadMoreDirectStock,
+        loadMoreDishPicker,
         filterRawStockCategory,
         getBatchHistory: () => commissaryBatchHistory,
         promptProduceBatch,
@@ -4962,6 +5354,7 @@
         openDishPickerModal,
         closeDishPickerModal,
         filterDishPicker,
+        debouncedFilterDishPicker,
         selectDishForRecipe,
         openSubRecipeModal,
         closeSubRecipeModal,
@@ -5012,22 +5405,51 @@
         try {
             const cachedMats = JSON.parse(localStorage.getItem('billnaw_culinary_materials') || '[]');
             const cachedSubs = JSON.parse(localStorage.getItem('billnaw_culinary_subs') || '[]');
+            const cachedRecs = JSON.parse(localStorage.getItem('billnaw_culinary_recipes') || '[]');
             if (Array.isArray(cachedMats) && cachedMats.length > 0) rawMaterials = cachedMats;
             if (Array.isArray(cachedSubs) && cachedSubs.length > 0) subRecipes = cachedSubs;
+            if (Array.isArray(cachedRecs) && cachedRecs.length > 0) recipes = cachedRecs;
         } catch (_) {}
         if (typeof window !== 'undefined' && !window._culinaryOnlineFlushBound) {
             window._culinaryOnlineFlushBound = true;
             window.addEventListener('online', () => {
                 flushPendingPosDeductQueue().catch(() => {});
             });
+            if (typeof BroadcastChannel !== 'undefined') {
+                try {
+                    const invBc = new BroadcastChannel('billnaw_pos_sync_channel');
+                    invBc.onmessage = (ev) => {
+                        const msg = ev && ev.data;
+                        if (!msg || msg.type !== 'CULINARY_UPDATED') return;
+                        if (!_isRealAuthenticatedCulinarySession()) return;
+                        const activeStore = _getActiveCulinaryStoreCode();
+                        if (!activeStore) return;
+                        if (_loadedStoreCode && _loadedStoreCode !== activeStore) {
+                            resetLocalState();
+                        }
+                        if (String(msg.storeCode || '').trim().toUpperCase() !== activeStore) return;
+                        const incomingVer = Number(msg.culinaryVersion || 0);
+                        if (Number.isFinite(incomingVer) && incomingVer > _loadedCulinaryVersion) {
+                            if (typeof msg.enabled === 'boolean') _writeCachedCulinaryEnabled(msg.enabled);
+                            if (typeof msg.hasRecipes === 'boolean') _writeCachedHasRecipes(msg.hasRecipes);
+                            if (typeof window !== 'undefined') window._culinaryInventoryLoadedOnce = false;
+                            // Refresh closure arrays from shared localStorage immediately so even inactive POS tabs see new recipes
+                            try { hydrateLocalInventoryFallback(); } catch (_) {}
+                            const isInvVis = typeof document !== 'undefined' && document.getElementById('inventory')?.classList?.contains('active');
+                            if (isInvVis && canManageInventoryRemote()) {
+                                loadAllInventoryData({ force: true });
+                            }
+                        }
+                    };
+                } catch (_) {}
+            }
         }
         setTimeout(() => {
             const canSync = (typeof window.canAccessStoreData === 'function' && window.canAccessStoreData()) &&
                 (typeof document === 'undefined' || document.visibilityState !== 'hidden');
             const isInvVisible = typeof document !== 'undefined' && document.getElementById('inventory')?.classList?.contains('active');
             if (canSync && isInvVisible && !window._culinaryInventoryLoadedOnce) {
-                window._culinaryInventoryLoadedOnce = true;
-                loadAllInventoryData();
+                onInventoryTabOpened();
             }
         }, 1200);
     });

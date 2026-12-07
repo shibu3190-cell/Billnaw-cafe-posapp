@@ -88,6 +88,7 @@ import {
   getDishRecipes,
   deleteDishRecipe,
   deductOrderInventory,
+  deductOrdersBatch,
   calculateDishCosting,
   getTransfers,
   createTransfer,
@@ -2627,12 +2628,26 @@ function guardInventoryRoute(req, res, rbacOptions = {}) {
   return { auth, storeCode: targetStore || auth.storeCode };
 }
 
-// Bundled zero-load snapshot (replaces 8 parallel /api/inventory/* calls; strict manage_inventory RBAC)
+// Bundled zero-load snapshot (replaces 8 parallel /api/inventory/* calls; strict manage_inventory RBAC + tenant-scoped ETag/304)
 app.get('/api/inventory/snapshot', async (req, res) => {
   try {
     const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
     if (!ctx) return;
-    const snapshot = await executeTenantInventoryRead(ctx.storeCode, (sc) => getInventorySnapshot(sc));
+    res.set('Cache-Control', 'no-store');
+    res.set('Vary', 'Authorization, x-store-code, x-shop-id, x-client-id, x-staff-token');
+    const rawIfNoneMatch = String(req.headers['if-none-match'] || '').trim();
+    const etagMatch = rawIfNoneMatch.match(/^(?:W\/)?["']?v-(?:([A-Za-z0-9_-]+)-)?(\d+)["']?$/i);
+    const etagTenantOk = !etagMatch || !etagMatch[1] || etagMatch[1].toUpperCase() === String(ctx.storeCode || '').toUpperCase();
+    const headerVer = (etagMatch && etagTenantOk) ? Number(etagMatch[2]) : 0;
+    const sinceParam = req.query?.sinceVersion !== undefined ? Number(req.query.sinceVersion) : 0;
+    const sinceVersion = (Number.isFinite(sinceParam) && sinceParam > 0) ? sinceParam : ((Number.isFinite(headerVer) && headerVer > 0) ? headerVer : 0);
+    const snapshot = await executeTenantInventoryRead(ctx.storeCode, (sc) => getInventorySnapshot(sc, { sinceVersion }));
+    if (snapshot && snapshot.culinary_version > 0) {
+      res.set('ETag', `"v-${ctx.storeCode}-${snapshot.culinary_version}"`);
+    }
+    if (snapshot && snapshot.not_modified && !req.query?.sinceVersion && headerVer > 0) {
+      return res.status(304).end();
+    }
     res.json(snapshot);
   } catch (err) {
     sendInventoryError(res, err);
@@ -2860,6 +2875,18 @@ app.post('/api/inventory/pos-deduct', async (req, res) => {
     const ctx = guardInventoryRoute(req, res, { allowedPermissions: ['settle_bills', 'manage_inventory'] });
     if (!ctx) return;
     const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => deductOrderInventory(req.body?.order || req.body, sc));
+    res.status(result.status).json(result.data);
+  } catch (err) {
+    sendInventoryError(res, err);
+  }
+});
+
+// Batched Offline POS Deduction Flush (up to 50 orders in 1 call & 1 Firestore write)
+app.post('/api/inventory/pos-deduct-batch', async (req, res) => {
+  try {
+    const ctx = guardInventoryRoute(req, res, { allowedPermissions: ['settle_bills', 'manage_inventory'] });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => deductOrdersBatch(req.body?.orders ?? req.body, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
     sendInventoryError(res, err);

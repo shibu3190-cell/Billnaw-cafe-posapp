@@ -417,6 +417,100 @@ async function main() {
       assert.strictEqual(afterTomato, beforeTomato, 'Negative or NaN order quantities must never inflate or corrupt stock');
     });
 
+    await runTest('BE-06: Version-stamped 304/not_modified snapshot & POST /api/inventory/pos-deduct-batch (1 write for N orders)', async () => {
+      // 1) Read current snapshot version
+      const snap1 = await sendHttp(port, 'GET', '/api/inventory/snapshot', undefined, adminHeaders);
+      assert.strictEqual(snap1.status, 200);
+      assert.ok(Number(snap1.body.culinary_version) > 0, 'Snapshot must carry positive culinary_version after mutations');
+      const curVer = snap1.body.culinary_version;
+
+      // 2) Conditional query (?sinceVersion=) returns 200 not_modified=true without full payload
+      const condQuery = await sendHttp(port, 'GET', `/api/inventory/snapshot?sinceVersion=${curVer}`, undefined, adminHeaders);
+      assert.strictEqual(condQuery.status, 200);
+      assert.strictEqual(condQuery.body.not_modified, true);
+      assert.strictEqual(condQuery.body.materials, undefined, 'not_modified snapshot must omit heavy arrays');
+
+      // 3) Conditional ETag header (If-None-Match) returns HTTP 304 on BOTH Express and Netlify + tenant-scoped ETag + Cache-Control: no-store
+      const exp304 = await sendHttp(port, 'GET', '/api/inventory/snapshot', undefined, {
+        ...adminHeaders,
+        'if-none-match': `"v-${SHOP_UX}-${curVer}"`
+      });
+      assert.strictEqual(exp304.status, 304, 'Express must return 304 when tenant-scoped If-None-Match matches culinary_version');
+
+      const wrongTenantEtag = await handler({
+        httpMethod: 'GET',
+        path: '/api/inventory/snapshot',
+        headers: { ...adminHeaders, 'if-none-match': `"v-OTHER_SHOP-${curVer}"` }
+      }, {});
+      assert.strictEqual(wrongTenantEtag.statusCode, 200, 'Cross-tenant ETag must NOT return 304');
+      assert.strictEqual(wrongTenantEtag.headers['Cache-Control'], 'no-store', 'Snapshot must emit Cache-Control: no-store');
+
+      const net304 = await handler({
+        httpMethod: 'GET',
+        path: '/api/inventory/snapshot',
+        headers: { ...adminHeaders, 'if-none-match': `"v-${SHOP_UX}-${curVer}"` }
+      }, {});
+      assert.strictEqual(net304.statusCode, 304, 'Netlify must return 304 when tenant-scoped If-None-Match matches culinary_version');
+      assert.strictEqual(net304.headers['Cache-Control'], 'no-store', 'Netlify 304 must emit Cache-Control: no-store');
+
+      // 3b) Malformed non-string item name & non-plain-object order in batch must NOT crash with 500; >200 items rejected with 400
+      const malformedBatch = await sendHttp(port, 'POST', '/api/inventory/pos-deduct-batch', {
+        orders: [
+          ['not-an-order'],
+          { id: 'ORD-MAL-1', items: [{ name: 12345, qty: 1 }, { name: {}, qty: 2 }] }
+        ]
+      }, cashierHeaders);
+      assert.strictEqual(malformedBatch.status, 200, 'Malformed item names / array orders in batch must be safely skipped, not 500');
+      const overItemsBatch = await sendHttp(port, 'POST', '/api/inventory/pos-deduct-batch', {
+        orders: [{ id: 'ORD-HUGE', items: Array.from({ length: 201 }, () => ({ name: 'Chai', qty: 1 })) }]
+      }, cashierHeaders);
+      assert.strictEqual(overItemsBatch.status, 400, 'Order with >200 items must be rejected with 400');
+
+      // 4) Batch offline flush: 3 orders (2 mapped Tomato Soup + 1 unmapped) -> EXACTLY 1 Firestore PATCH write!
+      const beforeTomato = snap1.body.materials.find(m => m.id === 'RM-UX-TOMATO').current_stock;
+      const beforePatches = firestorePatchCount;
+      const batchRes = await sendHttp(port, 'POST', '/api/inventory/pos-deduct-batch', {
+        orders: [
+          { id: 'ORD-BATCH-1', items: [{ id: 'DISH-SAFE-1', name: 'Tomato Soup', qty: 1 }] },
+          { id: 'ORD-BATCH-2', items: [{ id: 'DISH-SAFE-1', name: 'Tomato Soup', qty: 2 }] },
+          { id: 'ORD-BATCH-3', items: [{ id: 'DISH-NONE', name: 'Plain Water', qty: 4 }] }
+        ]
+      }, cashierHeaders);
+      assert.strictEqual(batchRes.status, 200);
+      assert.strictEqual(batchRes.body.processed, 2);
+      assert.strictEqual(batchRes.body.skipped_count, 1);
+      assert.strictEqual(firestorePatchCount, beforePatches + 1, 'Batch flush of 3 orders must perform EXACTLY 1 Firestore write');
+
+      const afterBatch = await sendHttp(port, 'GET', '/api/inventory/snapshot', undefined, adminHeaders);
+      const afterTomato = afterBatch.body.materials.find(m => m.id === 'RM-UX-TOMATO').current_stock;
+      assert.strictEqual(afterTomato, Math.max(0, Math.round((beforeTomato - 1.5) * 1000) / 1000), 'Must deduct 0.5 * (1+2) = 1.5kg across batch');
+      assert.ok(afterBatch.body.culinary_version > curVer, 'Batch deduction must bump culinary_version');
+
+      // 5) Replaying same batch -> 0 Firestore writes (deduplicated!) + >50 orders rejected with 400
+      const patchesBeforeReplay = firestorePatchCount;
+      const replayRes = await handler({
+        httpMethod: 'POST',
+        path: '/api/inventory/pos-deduct-batch',
+        headers: { 'content-type': 'application/json', ...cashierHeaders },
+        body: JSON.stringify({
+          orders: [
+            { id: 'ORD-BATCH-1', items: [{ id: 'DISH-SAFE-1', name: 'Tomato Soup', qty: 1 }] },
+            { id: 'ORD-BATCH-2', items: [{ id: 'DISH-SAFE-1', name: 'Tomato Soup', qty: 2 }] }
+          ]
+        })
+      }, {});
+      assert.strictEqual(replayRes.statusCode, 200);
+      const replayBody = JSON.parse(replayRes.body);
+      assert.strictEqual(replayBody.skipped, true);
+      assert.strictEqual(replayBody.deduplicated_count, 2);
+      assert.strictEqual(firestorePatchCount, patchesBeforeReplay, 'Deduplicated batch replay must do 0 Firestore writes');
+
+      const overLimit = await sendHttp(port, 'POST', '/api/inventory/pos-deduct-batch', {
+        orders: Array.from({ length: 51 }, (_, i) => ({ id: `OVER-${i}`, items: [] }))
+      }, cashierHeaders);
+      assert.strictEqual(overLimit.status, 400, 'Batch > 50 orders must be rejected with 400');
+    });
+
     await runTest('FE-01: Client loadAllInventoryData fires 1 snapshot call (not 8) & zero-load deductOrder skips when has_recipes=false', async () => {
       const invSrc = fs.readFileSync(path.join(ROOT, 'js', 'culinary_inventory.js'), 'utf8');
       const ls = createStorage();
@@ -557,6 +651,176 @@ async function main() {
       sb.culinaryInventory.resetLocalState();
       sb.switchInventoryHubTab('morning_batch');
       assert.strictEqual(domMap.invStatTotalCount.textContent, '0 Bases');
+    });
+
+    await runTest('FE-02: Existing shop Opt-In Mode (culinaryEnabled=false -> 0 calls) & Version-Stamped Lazy Sync', async () => {
+      const invSrc = fs.readFileSync(path.join(ROOT, 'js', 'culinary_inventory.js'), 'utf8');
+      const ls = createStorage();
+      ls.setItem('billnaw_auth_mode', 'authenticated');
+      ls.setItem('billnaw_store_code', 'SHOP_OPT_01');
+      ls.setItem('billnaw_auth_token', makeFakeJwt({ storeCode: 'SHOP_OPT_01', role: 'Owner' }));
+      ls.setItem('billnaw_staff_token', makeFakeJwt({ storeCode: 'SHOP_OPT_01', staffId: '1', role: 'Admin', tokenType: 'staff_session' }));
+      ls.setItem('billnaw_active_staff', JSON.stringify({ id: 1, name: 'Owner', role: 'Admin' }));
+
+      const calls = [];
+      const domMap = {
+        invStatTotalCount: createEl('invStatTotalCount'),
+        invStatTotalSub: createEl('invStatTotalSub'),
+        invStatRiskCount: createEl('invStatRiskCount'),
+        invStatRiskSummary: createEl('invStatRiskSummary'),
+        invStatReadyPercent: createEl('invStatReadyPercent'),
+        invStatReadySummary: createEl('invStatReadySummary'),
+        invStatOutCount: createEl('invStatOutCount'),
+        invStatOutSummary: createEl('invStatOutSummary'),
+        invTabRawStock: createEl('invTabRawStock'),
+        invTabMorningPrep: createEl('invTabMorningPrep'),
+        invTabDishCosting: createEl('invTabDishCosting')
+      };
+      const dispatchedProfiles = [];
+      const sb = {
+        console,
+        setTimeout,
+        clearTimeout,
+        localStorage: ls,
+        sessionStorage: createStorage(),
+        navigator: { onLine: true },
+        atob: s => Buffer.from(s, 'base64').toString('binary'),
+        escapeHtml: s => String(s ?? ''),
+        dispatchBackendStoreSync: (payload) => { dispatchedProfiles.push(payload); },
+        shopProfile: { storeCode: 'SHOP_OPT_01', culinaryEnabled: false, culinaryVersion: 0 },
+        menuItems: [
+          { id: 'M1', name: 'Filter Coffee', category: 'Drinks', price: 80, trackStock: true, stockQty: 20, minStock: 5 }
+        ],
+        document: {
+          visibilityState: 'visible',
+          addEventListener: () => {},
+          getElementById: id => domMap[id] || null,
+          querySelectorAll: () => [],
+          createElement: () => createEl('tr')
+        },
+        fetch: async (url) => {
+          calls.push(String(url));
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              success: true,
+              not_modified: false,
+              culinary_version: 2000,
+              materials: [{ id: 'RM-1', name: 'Beans', current_stock: 5, min_threshold: 1, cost_per_unit: 500, consumption_unit: 'kg', purchase_unit: 'kg' }],
+              sub_recipes: [],
+              recipes: [],
+              has_recipes: false,
+              has_culinary_data: true
+            })
+          };
+        }
+      };
+      sb.window = sb;
+      vm.runInNewContext(invSrc, sb, { filename: 'js/culinary_inventory.js' });
+
+      // 1) Opted-out shop: opening Inventory tab & POS checkout make ZERO network calls while stock cards work!
+      sb.culinaryInventory.onInventoryTabOpened();
+      await sb.culinaryInventory.deductOrder({ id: 'ORD-OPT-1', items: [{ id: 'M1', name: 'Filter Coffee', qty: 1 }] });
+      assert.strictEqual(calls.length, 0, `Opted-out shop must make 0 API calls, got: ${JSON.stringify(calls)}`);
+      assert.strictEqual(domMap.invStatTotalCount.textContent, '1 Item', 'Stock cards must still count Menu trackStock item');
+
+      // 2) Manual force Refresh discovers culinary data enabled from another device (version 2000) & syncs profile
+      await sb.culinaryInventory.init({ force: true });
+      assert.strictEqual(calls.length, 1);
+      assert.strictEqual(sb.shopProfile.culinaryEnabled, true);
+      assert.strictEqual(sb.shopProfile.culinaryVersion, 2000);
+      assert.ok(dispatchedProfiles.some(p => p && p.profile && p.profile.culinaryEnabled === true && p.profile.culinaryVersion === 2000), 'Must persist culinaryEnabled & culinaryVersion via dispatchBackendStoreSync({ profile })');
+
+      // 3) Re-opening Inventory tab when shopProfile.culinaryVersion === localVer (2000) makes 0 network calls!
+      calls.length = 0;
+      sb.culinaryInventory.onInventoryTabOpened();
+      assert.strictEqual(calls.length, 0, 'Unchanged culinaryVersion must skip network fetch');
+
+      // 4) Remote device bumps shopProfile.culinaryVersion to 3000 -> next Inventory open fetches conditional snapshot!
+      sb.shopProfile.culinaryVersion = 3000;
+      sb.culinaryInventory.onInventoryTabOpened();
+      await new Promise(r => setTimeout(r, 20));
+      assert.strictEqual(calls.length, 1);
+      assert.ok(calls[0].includes('sinceVersion=2000'), `Expected conditional sinceVersion=2000 query, got: ${calls[0]}`);
+    });
+
+    await runTest('FE-03: Low-RAM (2GB) progressive 25-item Dish Picker + Lite No-Image mode + Batched Offline Queue Flush', async () => {
+      const invSrc = fs.readFileSync(path.join(ROOT, 'js', 'culinary_inventory.js'), 'utf8');
+      const ls = createStorage();
+      ls.setItem('billnaw_auth_mode', 'authenticated');
+      ls.setItem('billnaw_store_code', 'SHOP_LOWRAM');
+      ls.setItem('billnaw_auth_token', makeFakeJwt({ storeCode: 'SHOP_LOWRAM', role: 'Owner' }));
+      ls.setItem('billnaw_staff_token', makeFakeJwt({ storeCode: 'SHOP_LOWRAM', staffId: '1', role: 'Admin', tokenType: 'staff_session' }));
+      ls.setItem('billnaw_active_staff', JSON.stringify({ id: 1, name: 'Owner', role: 'Admin' }));
+
+      // Queue 3 active-store orders + 1 foreign-store order offline
+      ls.setItem('billnaw_pending_pos_deduct_queue', JSON.stringify([
+        { _storeCode: 'SHOP_LOWRAM', order: { id: 'OFF-1', items: [{ name: 'Chai', qty: 1 }] } },
+        { _storeCode: 'SHOP_LOWRAM', order: { id: 'OFF-2', items: [{ name: 'Samosa', qty: 2 }] } },
+        { _storeCode: 'SHOP_LOWRAM', order: { id: 'OFF-3', items: [{ name: 'Roll', qty: 1 }] } },
+        { _storeCode: 'OTHER_SHOP', order: { id: 'OFF-OTHER', items: [{ name: 'Latte', qty: 1 }] } }
+      ]));
+
+      const fetchLog = [];
+      const domMap = {
+        invDishPickerModal: createEl('invDishPickerModal'),
+        invDishPickerSearch: createEl('invDishPickerSearch'),
+        invDishPickerList: createEl('invDishPickerList')
+      };
+      const manyMenuItems = Array.from({ length: 32 }, (_, i) => ({
+        id: `D-${i + 1}`,
+        name: `Dish Item ${i + 1}`,
+        category: 'Mains',
+        price: 100 + i,
+        image: 'https://example.com/food.jpg'
+      }));
+      const sb = {
+        console,
+        setTimeout,
+        clearTimeout,
+        localStorage: ls,
+        sessionStorage: createStorage(),
+        navigator: { onLine: true, deviceMemory: 2, hardwareConcurrency: 4 },
+        atob: s => Buffer.from(s, 'base64').toString('binary'),
+        escapeHtml: s => String(s ?? ''),
+        menuItems: manyMenuItems,
+        document: {
+          visibilityState: 'visible',
+          addEventListener: () => {},
+          getElementById: id => domMap[id] || null,
+          querySelectorAll: () => [],
+          createElement: () => createEl('tr')
+        },
+        fetch: async (url, init) => {
+          fetchLog.push({ url: String(url), body: init?.body ? JSON.parse(init.body) : null });
+          return { ok: true, status: 200, json: async () => ({ success: true, processed: 3 }) };
+        }
+      };
+      sb.window = sb;
+      vm.runInNewContext(invSrc, sb, { filename: 'js/culinary_inventory.js' });
+
+      // 1) Low-RAM Dish Picker: renders 25 items + Load More (7 remaining), Lite Avatars, ZERO <img> tags!
+      sb.culinaryInventory.openDishPickerModal();
+      const pickerHtml1 = domMap.invDishPickerList.innerHTML;
+      const itemCount1 = (pickerHtml1.match(/class="inv-dish-picker-item"/g) || []).length;
+      assert.strictEqual(itemCount1, 25, `Expected 25 progressive items on page 1, got ${itemCount1}`);
+      assert.ok(pickerHtml1.includes('Load More Dishes (7 remaining)'));
+      assert.ok(pickerHtml1.includes('inv-lite-avatar'), 'Low-RAM device must render lightweight avatar chips');
+      assert.ok(!pickerHtml1.includes('<img '), 'Low-RAM device Dish Picker must skip heavy <img> decoding');
+
+      sb.culinaryInventory.loadMoreDishPicker();
+      const itemCount2 = (domMap.invDishPickerList.innerHTML.match(/class="inv-dish-picker-item"/g) || []).length;
+      assert.strictEqual(itemCount2, 32, `Expected all 32 items after Load More, got ${itemCount2}`);
+
+      // 2) Batched offline flush: 3 active-store orders flushed in 1 single /api/inventory/pos-deduct-batch call!
+      await sb.culinaryInventory.flushPendingPosDeductQueue();
+      assert.strictEqual(fetchLog.length, 1, `Expected 1 single batch call for 3 queued orders, got ${fetchLog.length}`);
+      assert.strictEqual(fetchLog[0].url, '/api/inventory/pos-deduct-batch');
+      assert.strictEqual(fetchLog[0].body.orders.length, 3);
+      const remainingQueue = JSON.parse(ls.getItem('billnaw_pending_pos_deduct_queue') || '[]');
+      assert.strictEqual(remainingQueue.length, 1);
+      assert.strictEqual(remainingQueue[0]._storeCode, 'OTHER_SHOP', 'Foreign shop queue must remain untouched');
     });
 
     await runTest('INV-01: Repository invariants preserved (strictly 26 .modal-close-btn, 0 raw button emojis, no legacy openDishRecipeModal in Dish Recipes tab)', async () => {

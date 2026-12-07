@@ -1987,7 +1987,9 @@ function switchTabDirect(tabId, options = {}) {
         if (typeof renderWhatsAppHubUI === 'function') renderWhatsAppHubUI();
     }
     if (tabId === 'inventory') {
-        if (window.culinaryInventory && typeof window.culinaryInventory.init === 'function' && !window._culinaryInventoryLoadedOnce) {
+        if (window.culinaryInventory && typeof window.culinaryInventory.onInventoryTabOpened === 'function') {
+            window.culinaryInventory.onInventoryTabOpened();
+        } else if (window.culinaryInventory && typeof window.culinaryInventory.init === 'function' && !window._culinaryInventoryLoadedOnce) {
             window._culinaryInventoryLoadedOnce = true;
             window.culinaryInventory.init();
         } else if (typeof renderInventoryTelemetryUI === 'function') {
@@ -2103,7 +2105,7 @@ async function confirmClearAllData() {
             const recipeFlagKeys = [];
             for (let i = 0; i < localStorage.length; i++) {
                 const key = localStorage.key(i);
-                if (key && key.startsWith('billnaw_culinary_has_recipes_')) recipeFlagKeys.push(key);
+                if (key && (key.startsWith('billnaw_culinary_has_recipes_') || key.startsWith('billnaw_culinary_enabled_') || key.startsWith('billnaw_culinary_version_'))) recipeFlagKeys.push(key);
             }
             recipeFlagKeys.forEach(k => { try { localStorage.removeItem(k); } catch (_) {} });
         } catch (_) {}

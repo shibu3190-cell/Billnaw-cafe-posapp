@@ -367,6 +367,7 @@ function _captureTenantStateSnapshot(state) {
     firestoreDocId: state.firestoreDocId,
     firestoreUpdateTime: state.firestoreUpdateTime,
     hydratedAt: state.hydratedAt,
+    culinaryVersion: state.culinaryVersion,
     _dirty: state._dirty,
     rawMaterialsStore: new Map(Array.from(state.rawMaterialsStore.entries(), ([k, v]) => [k, _cloneInvValue(v)])),
     subRecipesStore: new Map(Array.from(state.subRecipesStore.entries(), ([k, v]) => [k, _cloneInvValue(v)])),
@@ -387,6 +388,7 @@ function _restoreTenantStateSnapshot(state, snap) {
   state.firestoreDocId = snap.firestoreDocId;
   state.firestoreUpdateTime = snap.firestoreUpdateTime;
   state.hydratedAt = snap.hydratedAt;
+  state.culinaryVersion = snap.culinaryVersion;
   state._dirty = snap._dirty;
   state.rawMaterialsStore = snap.rawMaterialsStore;
   state.subRecipesStore = snap.subRecipesStore;
@@ -429,6 +431,7 @@ function createEmptyTenantInventoryState(key) {
     firestoreDocId: null,
     firestoreUpdateTime: null,
     hydratedAt: 0,
+    culinaryVersion: 0,
     _dirty: false,
     rawMaterialsStore: new Map(),
     subRecipesStore: new Map(),
@@ -498,6 +501,7 @@ function _serializeTenantInventory(state, caps = {}) {
   const orderIdsArr = Array.from(state.processedOrderIds).slice(-orderCap);
   return {
     version: 1,
+    culinaryVersion: Number(state.culinaryVersion || 0),
     storeCode: state.storeCode,
     updatedAt: new Date().toISOString(),
     rawMaterials: Array.from(state.rawMaterialsStore.values()),
@@ -515,6 +519,12 @@ function _serializeTenantInventory(state, caps = {}) {
 
 function _applyTenantInventorySnapshot(state, snapshot) {
   if (!state || !snapshot || typeof snapshot !== 'object') return;
+  if (Number.isFinite(Number(snapshot.culinaryVersion)) && Number(snapshot.culinaryVersion) >= 0) {
+    state.culinaryVersion = Number(snapshot.culinaryVersion);
+  } else if (snapshot.updatedAt) {
+    const parsedTs = Date.parse(snapshot.updatedAt);
+    if (Number.isFinite(parsedTs) && parsedTs > 0) state.culinaryVersion = parsedTs;
+  }
   if (Array.isArray(snapshot.rawMaterials)) {
     state.rawMaterialsStore.clear();
     snapshot.rawMaterials.forEach(item => {
@@ -800,8 +810,18 @@ export async function executeTenantInventoryMutation(storeCode = 'DEFAULT', muta
     const rollbackSnap = _captureTenantStateSnapshot(state);
     try {
       const result = await mutatorFn(storeCode);
-      if (result && result.status >= 200 && result.status < 300 && !result.data?.deduplicated && !result.data?.skipped) {
-        await persistTenantInventoryOrThrow(storeCode);
+      if (result && result.status >= 200 && result.status < 300) {
+        if (!result.data?.deduplicated && !result.data?.skipped) {
+          state.culinaryVersion = Math.max(Date.now(), Number(state.culinaryVersion || 0) + 1);
+          await persistTenantInventoryOrThrow(storeCode);
+        }
+        if (result.data && typeof result.data === 'object') {
+          result.data.culinary_version = Number(state.culinaryVersion || 0);
+          result.data.has_recipes = state.recipesStore.size > 0;
+          result.data.has_culinary_data = Boolean(
+            state.rawMaterialsStore.size || state.subRecipesStore.size || state.recipesStore.size
+          );
+        }
       }
       return result;
     } catch (err) {
@@ -821,6 +841,7 @@ export function clearInventoryStore(storeCode = 'DEFAULT') {
   hydratedTenants.delete(key);
   const state = getTenantState(key);
   state._dirty = false;
+  state.culinaryVersion = 0;
   state.rawMaterialsStore.clear();
   state.subRecipesStore.clear();
   state.recipesStore.clear();
@@ -1317,7 +1338,23 @@ export function deleteDishRecipe(recipeIdOrMenuId, storeCode = 'DEFAULT') {
   };
 }
 
-export function getInventorySnapshot(storeCode = 'DEFAULT') {
+export function getInventorySnapshot(storeCode = 'DEFAULT', { sinceVersion = 0 } = {}) {
+  const state = getTenantState(storeCode);
+  const culinary_version = Number(state.culinaryVersion || 0);
+  const has_recipes = state.recipesStore.size > 0;
+  const has_culinary_data = Boolean(
+    state.rawMaterialsStore.size || state.subRecipesStore.size || state.recipesStore.size
+  );
+  const cleanSince = Number(sinceVersion);
+  if (Number.isFinite(cleanSince) && cleanSince > 0 && culinary_version > 0 && cleanSince === culinary_version) {
+    return {
+      success: true,
+      not_modified: true,
+      culinary_version,
+      has_recipes,
+      has_culinary_data
+    };
+  }
   const materials = getRawMaterials(storeCode);
   const sub_recipes = getSubRecipes(storeCode);
   const recipes = getDishRecipes(storeCode);
@@ -1326,10 +1363,10 @@ export function getInventorySnapshot(storeCode = 'DEFAULT') {
   const purchase_orders = getPurchaseOrders(storeCode);
   const forecast = getPredictiveForecast(storeCode);
   const wastage = getWastageHistory(storeCode);
-  const has_recipes = recipes.length > 0;
-  const has_culinary_data = Boolean(materials.length || sub_recipes.length || recipes.length);
   return {
     success: true,
+    not_modified: false,
+    culinary_version,
     materials,
     sub_recipes,
     recipes,
@@ -1483,11 +1520,15 @@ export const getRecipes = getDishRecipes;
  * Deducts inventory upon live POS dish orders with per-tenant orderId idempotency.
  */
 export function deductOrderInventory(order, storeCode = 'DEFAULT') {
-  if (!order || typeof order !== 'object') return { status: 400, data: { success: false, error: 'Order is required' } };
+  if (!order || typeof order !== 'object' || Array.isArray(order)) {
+    return { status: 400, data: { success: false, error: 'Order is required' } };
+  }
 
   const state = getTenantState(storeCode);
-  const rawOrderId = order.id || order.orderId;
-  const orderKey = rawOrderId ? String(rawOrderId).trim() : '';
+  const rawOrderId = order.id !== undefined ? order.id : order.orderId;
+  const orderKey = (typeof rawOrderId === 'string' || typeof rawOrderId === 'number')
+    ? String(rawOrderId).trim().slice(0, 80)
+    : '';
 
   if (orderKey && state.processedOrderIds.has(orderKey)) {
     return {
@@ -1504,6 +1545,9 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
   const items = Array.isArray(order.rawItems)
     ? order.rawItems
     : (Array.isArray(order.items) ? order.items : []);
+  if (items.length > 200) {
+    return { status: 400, data: { success: false, error: 'Order exceeds maximum 200 items per deduction' } };
+  }
 
   const isDefaultDemoStore = normalizeTenantInventoryKey(storeCode) === 'DEFAULT';
   const allRecipes = Array.from(state.recipesStore.values());
@@ -1533,9 +1577,9 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
   const deductions = [];
 
   items.forEach(cartItem => {
-    if (!cartItem || typeof cartItem !== 'object') return;
-    const dishName = (cartItem.name || '').toLowerCase().trim();
-    const itemId = cartItem.id ? String(cartItem.id) : null;
+    if (!cartItem || typeof cartItem !== 'object' || Array.isArray(cartItem)) return;
+    const dishName = typeof cartItem.name === 'string' ? cartItem.name.toLowerCase().trim().slice(0, 120) : '';
+    const itemId = (typeof cartItem.id === 'string' || typeof cartItem.id === 'number') ? String(cartItem.id).trim().slice(0, 80) : null;
     const rawQty = cartItem.qty !== undefined ? cartItem.qty : (cartItem.quantity !== undefined ? cartItem.quantity : 1);
     const qty = typeof rawQty === 'boolean' ? NaN : Number(rawQty);
     if (!Number.isFinite(qty) || qty <= 0 || qty > 10000) return;
@@ -1786,13 +1830,94 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
 
   const record = {
     order_id: orderKey || 'ORD-' + Date.now().toString().slice(-6),
-    channel: order.orderType || 'Dine-in',
+    channel: typeof order.orderType === 'string' ? _sanitizeInventoryText(order.orderType, 32) || 'Dine-in' : 'Dine-in',
     timestamp: new Date().toISOString(),
     deductions
   };
   state.deductionHistory.unshift(record);
 
   return { status: 200, data: { success: true, skipped: false, has_recipes: hasRecipes, record } };
+}
+
+/**
+ * Batched POS offline deduction flush: processes up to 50 queued orders in a single
+ * Netlify invocation and a single Firestore write (or 0 writes if all skipped/deduplicated).
+ */
+export function deductOrdersBatch(ordersInput, storeCode = 'DEFAULT') {
+  const list = Array.isArray(ordersInput) ? ordersInput : (Array.isArray(ordersInput?.orders) ? ordersInput.orders : null);
+  if (!list) {
+    return { status: 400, data: { success: false, error: 'orders array is required' } };
+  }
+  if (list.length === 0) {
+    const state = getTenantState(storeCode);
+    return {
+      status: 200,
+      data: {
+        success: true,
+        skipped: true,
+        processed: 0,
+        skipped_count: 0,
+        deduplicated_count: 0,
+        has_recipes: state.recipesStore.size > 0,
+        records: []
+      }
+    };
+  }
+  if (list.length > 50) {
+    return { status: 400, data: { success: false, error: 'Maximum 50 orders per batch flush' } };
+  }
+  let totalBatchItems = 0;
+  for (const ord of list) {
+    if (ord && typeof ord === 'object' && !Array.isArray(ord)) {
+      const ordItems = Array.isArray(ord.rawItems) ? ord.rawItems : (Array.isArray(ord.items) ? ord.items : []);
+      if (ordItems.length > 200) {
+        return { status: 400, data: { success: false, error: 'An order in batch exceeds 200 items limit' } };
+      }
+      totalBatchItems += ordItems.length;
+      if (totalBatchItems > 1000) {
+        return { status: 400, data: { success: false, error: 'Batch exceeds maximum 1000 total items' } };
+      }
+    }
+  }
+
+  let processed = 0;
+  let skipped_count = 0;
+  let deduplicated_count = 0;
+  const records = [];
+
+  for (const ord of list) {
+    if (!ord || typeof ord !== 'object' || Array.isArray(ord)) {
+      skipped_count++;
+      continue;
+    }
+    const res = deductOrderInventory(ord, storeCode);
+    if (res.status !== 200) {
+      skipped_count++;
+      continue;
+    }
+    if (res.data?.deduplicated) {
+      deduplicated_count++;
+    } else if (res.data?.skipped) {
+      skipped_count++;
+    } else {
+      processed++;
+      if (res.data?.record) records.push(res.data.record);
+    }
+  }
+
+  const state = getTenantState(storeCode);
+  return {
+    status: 200,
+    data: {
+      success: true,
+      skipped: processed === 0,
+      processed,
+      skipped_count,
+      deduplicated_count,
+      has_recipes: state.recipesStore.size > 0,
+      records
+    }
+  };
 }
 
 // ==========================================
