@@ -2099,6 +2099,17 @@ async function confirmClearAllData() {
             'billnaw_menu_version', 'billnaw_menu_customized', 'billnaw_offline_sync_queue',
             'billnaw_pending_pos_deduct_queue', 'pos_order_history'
         ].forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
+        try {
+            const recipeFlagKeys = [];
+            for (let i = 0; i < localStorage.length; i++) {
+                const key = localStorage.key(i);
+                if (key && key.startsWith('billnaw_culinary_has_recipes_')) recipeFlagKeys.push(key);
+            }
+            recipeFlagKeys.forEach(k => { try { localStorage.removeItem(k); } catch (_) {} });
+        } catch (_) {}
+        if (typeof window !== 'undefined' && window.culinaryInventory && typeof window.culinaryInventory.resetLocalState === 'function') {
+            try { window.culinaryInventory.resetLocalState(); } catch (_) {}
+        }
 
         if (typeof idb !== 'undefined') {
             const clearKeys = ['cafe_history', 'cafe_expenses', 'cafe_customers', 'cafe_tables', 'cafe_khata', 'cafe_unsettled_orders', 'cafe_raw_materials', 'cafe_sub_recipes'];

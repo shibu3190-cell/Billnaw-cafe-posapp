@@ -8769,6 +8769,17 @@ function clearAllTenantLocalData() {
 
         TENANT_CACHE_LOCALSTORAGE_KEYS.forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
         TENANT_AUTH_LOCALSTORAGE_KEYS.forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
+        try {
+            const recipeFlagKeys = [];
+            for (let i = 0; i < localStorage.length; i++) {
+                const key = localStorage.key(i);
+                if (key && key.startsWith('billnaw_culinary_has_recipes_')) recipeFlagKeys.push(key);
+            }
+            recipeFlagKeys.forEach(k => { try { localStorage.removeItem(k); } catch (_) {} });
+        } catch (_) {}
+        if (typeof window !== 'undefined' && window.culinaryInventory && typeof window.culinaryInventory.resetLocalState === 'function') {
+            try { window.culinaryInventory.resetLocalState(); } catch (_) {}
+        }
 
         Object.keys(backendSyncTimers || {}).forEach(k => {
             try { clearTimeout(backendSyncTimers[k]); } catch (e) {}

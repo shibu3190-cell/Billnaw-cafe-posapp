@@ -1070,7 +1070,47 @@ async function runTests() {
         return prevFetch(url, init);
       };
 
-      // 4a) On a store with NO doc yet (404), failed pos-deduct MUST roll back processedOrderIds cleanly!
+      // 4a-zero) Zero-load check: on a store with 0 dish recipes, pos-deduct MUST skip cleanly (200, skipped=true, 0 Firestore writes!)
+      const zeroSkip = await sendHttp(port, 'POST', '/api/inventory/pos-deduct', {
+        order: { id: 'ORD-ZERO-1', items: [{ name: 'Butter Chicken Masala', qty: 2 }] }
+      }, {
+        authorization: `Bearer ${rbTok}`,
+        'x-store-code': ROLLBACK_SHOP,
+        'x-staff-token': rbCashierTok
+      });
+      assert.strictEqual(zeroSkip.status, 200, 'Zero-recipe store must short-circuit with 200 (zero load)');
+      assert.strictEqual(zeroSkip.body.skipped, true, 'Zero-recipe store must set skipped=true');
+      assert.strictEqual(zeroSkip.body.has_recipes, false, 'Zero-recipe store must set has_recipes=false');
+
+      // Seed 1 raw material + 1 mapped dish recipe on ROLLBACK_SHOP so pos-deduct performs a real deduction
+      patchShouldFail = false;
+      const seedMatRes = await sendHttp(port, 'POST', '/api/inventory/raw-materials', {
+        id: 'RM-RB-CHICKEN', name: 'Chicken', consumption_unit: 'kg', purchase_unit: 'kg', current_stock: 10, cost_per_unit: 250
+      }, {
+        authorization: `Bearer ${rbTok}`,
+        'x-store-code': ROLLBACK_SHOP,
+        'x-staff-token': rbAdminTok
+      });
+      assert.strictEqual(seedMatRes.status, 200);
+      const seedRecRes = await sendHttp(port, 'POST', '/api/inventory/save-recipe', {
+        dishId: 'DISH-RB-1',
+        recipe: {
+          id: 'REC-DISH-RB-1',
+          menu_item_id: 'DISH-RB-1',
+          dish_name: 'Butter Chicken Masala',
+          selling_price: 280,
+          yield_quantity: 1,
+          components: [{ id: 'RM-RB-CHICKEN', name: 'Chicken', type: 'raw', exact_quantity: 0.2, unit: 'kg' }]
+        }
+      }, {
+        authorization: `Bearer ${rbTok}`,
+        'x-store-code': ROLLBACK_SHOP,
+        'x-staff-token': rbAdminTok
+      });
+      assert.strictEqual(seedRecRes.status, 200);
+
+      // 4a) When Firestore PATCH fails (503) during a real mapped-recipe pos-deduct, processedOrderIds & stock MUST roll back cleanly!
+      patchShouldFail = true;
       const failDeduct = await sendHttp(port, 'POST', '/api/inventory/pos-deduct', {
         order: { id: 'ORD-RB-1', items: [{ name: 'Butter Chicken Masala', qty: 2 }] }
       }, {

@@ -1702,6 +1702,18 @@
             localStorage.removeItem('billnaw_shop_name');
             localStorage.removeItem('billnaw_store_profile');
             TENANT_LS_KEYS.forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
+            // Clear per-shop culinary zero-load recipe flags so switched shops re-evaluate cleanly
+            try {
+                const toDelete = [];
+                for (let i = 0; i < localStorage.length; i++) {
+                    const key = localStorage.key(i);
+                    if (key && key.startsWith('billnaw_culinary_has_recipes_')) toDelete.push(key);
+                }
+                toDelete.forEach(k => { try { localStorage.removeItem(k); } catch (_) {} });
+            } catch (_) {}
+            if (typeof window !== 'undefined' && window.culinaryInventory && typeof window.culinaryInventory.resetLocalState === 'function') {
+                try { window.culinaryInventory.resetLocalState(); } catch (_) {}
+            }
 
             if (typeof shopProfile !== 'undefined') {
                 shopProfile = { name: '', storeCode: '' };
@@ -2469,7 +2481,7 @@
     }
 
     // App Version & Update Manager (Single-Source package.json -> Static /version.json + Silent Boot Migration)
-    const CLIENT_APP_VERSION = '4.5.4';
+    const CLIENT_APP_VERSION = '4.5.5';
     window.CLIENT_APP_VERSION = CLIENT_APP_VERSION;
     let appUpdateWorker = null;
     let _latestServerVersion = CLIENT_APP_VERSION;

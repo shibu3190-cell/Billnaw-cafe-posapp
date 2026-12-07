@@ -20,9 +20,9 @@
     <link rel="icon" type="image/x-icon" href="favicon.ico">
     <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
     
-    <script src="js/vendor/qrcode.min.js?v=3016" defer></script>
-    <script src="js/defensive-stubs.js?v=3016"></script>
-    <link rel="stylesheet" href="style.css?v=3016">
+    <script src="js/vendor/qrcode.min.js?v=3017" defer></script>
+    <script src="js/defensive-stubs.js?v=3017"></script>
+    <link rel="stylesheet" href="style.css?v=3017">
 </head>
 <body>
     <svg xmlns="http://www.w3.org/2000/svg" style="display: none;" aria-hidden="true">
@@ -2463,8 +2463,8 @@
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
                     </div>
                     <div>
-                        <h3 style="margin: 0; font-size: 16px; font-weight: 800; color: var(--text-dark);">Add Raw Material</h3>
-                        <p style="margin: 2px 0 0 0; font-size: 11px; color: var(--text-muted);">Configure new ingredient, stock level &amp; safety minimum</p>
+                        <h3 id="invAddMatTitle" style="margin: 0; font-size: 16px; font-weight: 800; color: var(--text-dark);">Add Raw Material</h3>
+                        <p id="invAddMatSubtitle" style="margin: 2px 0 0 0; font-size: 11px; color: var(--text-muted);">Configure new ingredient, stock level &amp; safety minimum</p>
                     </div>
                 </div>
                 <button type="button" class="inv-close-btn" onclick="window.culinaryInventory.closeAddMaterialModal()" aria-label="Close" style="background: none; border: none; cursor: pointer; color: var(--text-muted); padding: 4px;">
@@ -2473,6 +2473,7 @@
             </div>
 
             <form id="invAddMaterialForm" onsubmit="event.preventDefault(); window.culinaryInventory.submitAddMaterial();" style="padding-top: 14px;">
+                <input type="hidden" id="editMatOriginalId" value="">
                 <div style="display: grid; grid-template-columns: 2fr 1fr; gap: 10px; margin-bottom: 12px;">
                     <div class="form-group">
                         <label style="font-weight: 700; font-size: 11px; margin-bottom: 4px; display: block;">Material Name *</label>
@@ -2535,7 +2536,7 @@
 
                 <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-bottom: 16px;">
                     <div class="form-group">
-                        <label style="font-weight: 700; font-size: 11px; margin-bottom: 4px; display: block;">Initial Stock</label>
+                        <label id="invAddMatStockLabel" style="font-weight: 700; font-size: 11px; margin-bottom: 4px; display: block;">Initial Stock</label>
                         <input type="number" id="newMatInitialStock" value="10" min="0" step="any" required style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1.5px solid #CBD5E1; font-size: 13px; font-weight: 700; box-sizing: border-box;">
                     </div>
                     <div class="form-group">
@@ -2552,7 +2553,7 @@
                     <button type="button" class="btn btn-secondary" onclick="window.culinaryInventory.closeAddMaterialModal()" style="font-size: 12px; padding: 7px 16px;">Cancel</button>
                     <button type="submit" class="btn btn-primary" style="font-size: 12px; padding: 7px 22px; font-weight: 800; display: inline-flex; align-items: center; gap: 6px;">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-                        <span>Save Raw Material</span>
+                        <span id="invAddMatSubmitLabel">Save Raw Material</span>
                     </button>
                 </div>
             </form>
@@ -2630,13 +2631,151 @@
                 </div>
             </div>
 
-            <div class="modal-actions" style="display: flex; justify-content: flex-end; gap: 10px; border-top: 1px solid var(--border); padding-top: 14px;">
-                <button type="button" class="btn btn-secondary" onclick="window.culinaryInventory.closeRecipeDetailModal()" style="font-size: 12px; padding: 7px 16px;">Cancel</button>
-                <button type="button" class="btn btn-primary" onclick="window.culinaryInventory.saveRecipeDetailChanges()" style="font-size: 12px; padding: 7px 22px; font-weight: 800; display: inline-flex; align-items: center; gap: 6px;">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-                    <span>Save Recipe Changes</span>
+            <div class="modal-actions" style="display: flex; justify-content: space-between; align-items: center; gap: 10px; border-top: 1px solid var(--border); padding-top: 14px; flex-wrap: wrap;">
+                <button type="button" id="btnDeleteRecipeDetail" class="btn btn-outline inv-btn-danger-outline" onclick="window.culinaryInventory.deleteActiveRecipeDetail()" style="display: none; font-size: 12px; padding: 7px 14px; align-items: center; gap: 6px;">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                    <span>Delete Recipe</span>
+                </button>
+                <div style="display: flex; justify-content: flex-end; gap: 10px; margin-left: auto;">
+                    <button type="button" class="btn btn-secondary" onclick="window.culinaryInventory.closeRecipeDetailModal()" style="font-size: 12px; padding: 7px 16px;">Cancel</button>
+                    <button type="button" class="btn btn-primary" onclick="window.culinaryInventory.saveRecipeDetailChanges()" style="font-size: 12px; padding: 7px 22px; font-weight: 800; display: inline-flex; align-items: center; gap: 6px;">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+                        <span>Save Recipe Changes</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="invDishPickerModal" class="modal-overlay" style="display: none; z-index: 1000010;">
+        <div class="modal-box" style="max-width: 560px; border-radius: 20px; max-height: 88vh; display: flex; flex-direction: column;">
+            <div class="modal-header" style="border-bottom: 1px solid var(--border); padding-bottom: 12px; display: flex; justify-content: space-between; align-items: center;">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                    <div style="width: 38px; height: 38px; border-radius: 12px; background: rgba(20,56,50,0.1); color: var(--primary); display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1-2.5-2.5Z"/><path d="M6 6h10"/><path d="M6 10h10"/></svg>
+                    </div>
+                    <div>
+                        <h3 style="margin: 0; font-size: 16px; font-weight: 800; color: var(--text-dark);">Select Menu Item to Map Recipe</h3>
+                        <p style="margin: 2px 0 0 0; font-size: 11px; color: var(--text-muted);">Tap any dish to configure its portion yield &amp; raw stock ingredients</p>
+                    </div>
+                </div>
+                <button type="button" class="inv-close-btn" onclick="window.culinaryInventory.closeDishPickerModal()" aria-label="Close" style="background: none; border: none; cursor: pointer; color: var(--text-muted); padding: 4px;">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
                 </button>
             </div>
+            <div style="padding: 12px 0 10px 0;">
+                <div style="position: relative;">
+                    <span style="position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--muted); display: flex; pointer-events: none;">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>
+                    </span>
+                    <input type="text" id="invDishPickerSearch" oninput="window.culinaryInventory.filterDishPicker(this.value)" placeholder="Search menu items by name or category..." style="width: 100%; padding: 9px 12px 9px 34px; border-radius: 10px; border: 1.5px solid #CBD5E1; font-size: 13px; box-sizing: border-box;">
+                </div>
+            </div>
+            <div id="invDishPickerList" class="inv-dish-picker-list" style="overflow-y: auto; flex: 1; max-height: 55vh; display: flex; flex-direction: column; gap: 8px; padding-right: 2px;">
+            </div>
+            <div class="modal-actions" style="display: flex; justify-content: flex-end; gap: 10px; border-top: 1px solid var(--border); padding-top: 12px; margin-top: 10px;">
+                <button type="button" class="btn btn-secondary" onclick="window.culinaryInventory.closeDishPickerModal()" style="font-size: 12px; padding: 7px 16px;">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="invSubRecipeModal" class="modal-overlay" style="display: none; z-index: 1000010;">
+        <div class="modal-box" style="max-width: 580px; border-radius: 20px; max-height: 90vh; overflow-y: auto;">
+            <div class="modal-header" style="border-bottom: 1px solid var(--border); padding-bottom: 12px; display: flex; justify-content: space-between; align-items: center;">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                    <div style="width: 38px; height: 38px; border-radius: 12px; background: rgba(45,212,191,0.15); color: #0D2622; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2c2 4 4 6 4 9a4 4 0 0 1-8 0c0-3 2-5 4-9z"/><path d="M4 14h16v3a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z"/></svg>
+                    </div>
+                    <div>
+                        <h3 id="invSubRecModalTitle" style="margin: 0; font-size: 16px; font-weight: 800; color: var(--text-dark);">Add Morning Prep Base</h3>
+                        <p id="invSubRecModalSubtitle" style="margin: 2px 0 0 0; font-size: 11px; color: var(--text-muted);">Create gravy, sauce, or mocktail base from raw stock ingredients</p>
+                    </div>
+                </div>
+                <button type="button" class="inv-close-btn" onclick="window.culinaryInventory.closeSubRecipeModal()" aria-label="Close" style="background: none; border: none; cursor: pointer; color: var(--text-muted); padding: 4px;">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                </button>
+            </div>
+
+            <form id="invSubRecipeForm" onsubmit="event.preventDefault(); window.culinaryInventory.saveSubRecipeModal();" style="padding-top: 14px;">
+                <input type="hidden" id="subRecEditId" value="">
+                <div style="display: grid; grid-template-columns: 2fr 1fr; gap: 10px; margin-bottom: 12px;">
+                    <div class="form-group">
+                        <label style="font-weight: 700; font-size: 11px; margin-bottom: 4px; display: block;">Prep Base Name *</label>
+                        <input type="text" id="subRecName" placeholder="e.g. Makhani Gravy Base, Mojito Syrup" required style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1.5px solid #CBD5E1; font-size: 13px; box-sizing: border-box;">
+                    </div>
+                    <div class="form-group">
+                        <label style="font-weight: 700; font-size: 11px; margin-bottom: 4px; display: block;">Prep Type</label>
+                        <select id="subRecCategory" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1.5px solid #CBD5E1; font-size: 12px; font-weight: 600; box-sizing: border-box;">
+                            <option value="Gravy / Sauce">Gravy / Sauce</option>
+                            <option value="Mocktail / Bar Base">Mocktail / Bar Base</option>
+                            <option value="Marinade / Paste">Marinade / Paste</option>
+                            <option value="Batter / Dough">Batter / Dough</option>
+                            <option value="Syrup / Premix">Syrup / Premix</option>
+                            <option value="Other Base">Other Base</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-bottom: 14px;">
+                    <div class="form-group">
+                        <label style="font-weight: 700; font-size: 11px; margin-bottom: 4px; display: block;">1x Batch Yield *</label>
+                        <input type="number" id="subRecYieldQty" value="5" min="0.1" step="any" required oninput="window.culinaryInventory.recalcSubRecipeModalCost()" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1.5px solid #CBD5E1; font-size: 13px; font-weight: 700; box-sizing: border-box;">
+                    </div>
+                    <div class="form-group">
+                        <label style="font-weight: 700; font-size: 11px; margin-bottom: 4px; display: block;">Yield Unit *</label>
+                        <select id="subRecYieldUnit" onchange="window.culinaryInventory.recalcSubRecipeModalCost()" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1.5px solid #CBD5E1; font-size: 12px; font-weight: 600; box-sizing: border-box;">
+                            <option value="Litre">Litre</option>
+                            <option value="kg">kg</option>
+                            <option value="ml">ml</option>
+                            <option value="g">g</option>
+                            <option value="portions">portions</option>
+                            <option value="units">units</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label style="font-weight: 700; font-size: 11px; margin-bottom: 4px; display: block;">Safety Min Level *</label>
+                        <input type="number" id="subRecMinThreshold" value="1" min="0" step="any" required style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1.5px solid #CBD5E1; font-size: 13px; font-weight: 700; box-sizing: border-box;">
+                    </div>
+                </div>
+
+                <div style="margin-bottom: 12px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                        <span style="font-size: 12px; font-weight: 800; color: #143832; text-transform: uppercase;">Raw Stock Ingredients (per 1x Batch)</span>
+                        <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.addSubRecipeIngredientRow()" style="font-size: 10.5px; padding: 4px 10px; border-radius: 10px;">+ Add Raw Ingredient</button>
+                    </div>
+                    <div style="max-height: 200px; overflow-y: auto; border: 1.5px solid var(--border); border-radius: 12px;">
+                        <table style="width: 100%; border-collapse: collapse; font-size: 12px;">
+                            <thead style="background: #F8FAFC; border-bottom: 1px solid var(--border);">
+                                <tr>
+                                    <th style="padding: 8px 10px; text-align: left; font-weight: 700; color: #475569;">Raw Material</th>
+                                    <th style="padding: 8px 10px; text-align: left; font-weight: 700; color: #475569;">Qty Needed</th>
+                                    <th style="padding: 8px 10px; text-align: right; font-weight: 700; color: #475569;">Est. Cost</th>
+                                    <th style="padding: 8px 6px; width: 28px;"></th>
+                                </tr>
+                            </thead>
+                            <tbody id="subRecIngredientsTbody"></tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div style="display: flex; justify-content: space-between; align-items: center; background: #FAF7F4; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; font-size: 12px;">
+                    <div>Batch Cost: <strong id="subRecBatchCostPreview" style="color: #143832;">₹ 0.00</strong></div>
+                    <div>Unit Prep Cost: <strong id="subRecUnitCostPreview" style="color: #059669;">₹ 0.00 / Litre</strong></div>
+                </div>
+
+                <label id="subRecProduceNowWrap" style="display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: #334155; margin-bottom: 14px; cursor: pointer; background: #F0FDF4; border: 1px solid #BBF7D0; padding: 9px 12px; border-radius: 10px;">
+                    <input type="checkbox" id="subRecProduceNow" style="width: 15px; height: 15px; accent-color: #143832;">
+                    <span>Produce 1st batch right now (deduct raw stock immediately)</span>
+                </label>
+
+                <div class="modal-actions" style="display: flex; justify-content: flex-end; gap: 10px; border-top: 1px solid var(--border); padding-top: 14px;">
+                    <button type="button" class="btn btn-secondary" onclick="window.culinaryInventory.closeSubRecipeModal()" style="font-size: 12px; padding: 7px 16px;">Cancel</button>
+                    <button type="submit" class="btn btn-primary" style="font-size: 12px; padding: 7px 22px; font-weight: 800; display: inline-flex; align-items: center; gap: 6px;">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+                        <span id="invSubRecSubmitLabel">Save Morning Prep</span>
+                    </button>
+                </div>
+            </form>
         </div>
     </div>
 
@@ -3421,7 +3560,7 @@
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
                         <span>Cache & Version Info</span>
                     </div>
-                    <div>App Version: <strong id="supportAppVersion">v4.5.4 (Latest)</strong></div>
+                    <div>App Version: <strong id="supportAppVersion">v4.5.5 (Latest)</strong></div>
                     <div style="margin-top: 8px;">
                         <button class="btn btn-outline" style="padding: 6px 12px; font-size: 11px; width: 100%; display: inline-flex; align-items: center; justify-content: center; gap: 6px;" onclick="forceCheckAppUpdate()">
                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
@@ -5223,8 +5362,8 @@
                     <div class="inv-kpi-grid">
                         <div class="card inv-kpi-card is-active-kpi" data-inv-filter="all" onclick="window.culinaryInventory.filterRawStockCategory('all')">
                             <div style="display: flex; justify-content: space-between; align-items: center; gap: 4px;">
-                                <div class="inv-kpi-label">Total Items</div>
-                                <span class="inv-kpi-tag" style="background: var(--surface-soft); color: var(--slate);">Tracked</span>
+                                <div id="invKpiLabelTotal" class="inv-kpi-label">Total Items</div>
+                                <span id="invKpiTagTotal" class="inv-kpi-tag" style="background: var(--surface-soft); color: var(--slate);">Tracked</span>
                             </div>
                             <div id="invStatTotalCount" class="inv-kpi-val" style="color: var(--em-dark);">0 Items</div>
                             <div id="invStatTotalSub" class="inv-kpi-sub">Across 0 categories</div>
@@ -5232,8 +5371,8 @@
 
                         <div class="card inv-kpi-card" data-inv-filter="low" onclick="window.culinaryInventory.filterRawStockCategory('low')" style="border-color: var(--amber-border);">
                             <div style="display: flex; justify-content: space-between; align-items: center; gap: 4px;">
-                                <div class="inv-kpi-label" style="color: var(--amber);">Low Stock</div>
-                                <span class="inv-kpi-tag" style="background: var(--amber-bg); color: var(--amber);">Reorder</span>
+                                <div id="invKpiLabelLow" class="inv-kpi-label" style="color: var(--amber);">Low Stock</div>
+                                <span id="invKpiTagLow" class="inv-kpi-tag" style="background: var(--amber-bg); color: var(--amber);">Reorder</span>
                             </div>
                             <div id="invStatRiskCount" class="inv-kpi-val" style="color: var(--amber);">0 Low</div>
                             <div id="invStatRiskSummary" class="inv-kpi-sub">Requires reordering</div>
@@ -5241,8 +5380,8 @@
 
                         <div class="card inv-kpi-card" data-inv-filter="instock" onclick="window.culinaryInventory.filterRawStockCategory('instock')" style="border-color: rgba(16, 185, 129, 0.3);">
                             <div style="display: flex; justify-content: space-between; align-items: center; gap: 4px;">
-                                <div class="inv-kpi-label" style="color: var(--success);">In Stock</div>
-                                <span class="inv-kpi-tag" style="background: var(--mint-soft); color: var(--em-dark);">Optimal</span>
+                                <div id="invKpiLabelReady" class="inv-kpi-label" style="color: var(--success);">In Stock</div>
+                                <span id="invKpiTagReady" class="inv-kpi-tag" style="background: var(--mint-soft); color: var(--em-dark);">Optimal</span>
                             </div>
                             <div id="invStatReadyPercent" class="inv-kpi-val" style="color: var(--success);">0 Items</div>
                             <div id="invStatReadySummary" class="inv-kpi-sub">Optimal safety levels</div>
@@ -5250,8 +5389,8 @@
 
                         <div class="card inv-kpi-card" data-inv-filter="out" onclick="window.culinaryInventory.filterRawStockCategory('out')" style="border-color: var(--danger-border);">
                             <div style="display: flex; justify-content: space-between; align-items: center; gap: 4px;">
-                                <div class="inv-kpi-label" style="color: var(--danger);">Out of Stock</div>
-                                <span class="inv-kpi-tag" style="background: var(--danger-bg); color: var(--danger);">Critical</span>
+                                <div id="invKpiLabelOut" class="inv-kpi-label" style="color: var(--danger);">Out of Stock</div>
+                                <span id="invKpiTagOut" class="inv-kpi-tag" style="background: var(--danger-bg); color: var(--danger);">Critical</span>
                             </div>
                             <div id="invStatOutCount" class="inv-kpi-val" style="color: var(--danger);">0 Items</div>
                             <div id="invStatOutSummary" class="inv-kpi-sub">Zero stockouts</div>
@@ -5262,14 +5401,17 @@
                         <button type="button" class="inv-segment-btn active" id="invTabBtn-rawStock" data-tab="raw_stock" data-subtab="raw_stock" onclick="switchInventoryHubTab('raw_stock')" role="tab" aria-selected="true">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
                             <span>Raw Stock</span>
+                            <span id="invBadgeRawCount" class="inv-tab-count-pill">0</span>
                         </button>
                         <button type="button" class="inv-segment-btn" id="invTabBtn-morningPrep" data-tab="morning_batch" data-subtab="morning_batch" onclick="switchInventoryHubTab('morning_batch')" role="tab" aria-selected="false">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c2 4 4 6 4 9a4 4 0 0 1-8 0c0-3 2-5 4-9z"/><path d="M4 14h16v3a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z"/></svg>
                             <span>Morning Prep</span>
+                            <span id="invBadgePrepCount" class="inv-tab-count-pill">0</span>
                         </button>
                         <button type="button" class="inv-segment-btn" id="invTabBtn-dishCosting" data-tab="dish_costing" data-subtab="dish_costing" onclick="switchInventoryHubTab('dish_costing')" role="tab" aria-selected="false">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="20" x2="12" y2="10"/><line x1="18" y1="20" x2="18" y2="4"/><line x1="6" y1="20" x2="6" y2="16"/></svg>
                             <span>Dish Recipes</span>
+                            <span id="invBadgeRecipeCount" class="inv-tab-count-pill">0</span>
                         </button>
                     </div>
 
@@ -5545,7 +5687,7 @@
                                         </div>
                                     </div>
                                     <div class="settings-row-right">
-                                        <span id="settingsAppVersionBadge" class="settings-pill-badge is-slate">v4.5.4</span>
+                                        <span id="settingsAppVersionBadge" class="settings-pill-badge is-slate">v4.5.5</span>
                                         <span class="setting-tile-arrow"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"></polyline></svg></span>
                                     </div>
                                 </div>
@@ -6338,22 +6480,22 @@
         </div>
     </div>
 
-    <script type="module" src="js/firebase-init.js?v=3016"></script>
+    <script type="module" src="js/firebase-init.js?v=3017"></script>
     
-    <script src="js/sw-register.js?v=3016" defer></script>
-    <script src="js/device-identity.js?v=3016" defer></script>
-    <script src="js/core.js?v=3016" defer></script>
-    <script src="js/staff.js?v=3016" defer></script>
-    <script src="js/pos.js?v=3016" defer></script>
-    <script src="js/menu.js?v=3016" defer></script>
-    <script src="js/customers.js?v=3016" defer></script>
-    <script src="js/dashboard.js?v=3016" defer></script>
-    <script src="js/marketing_inventory.js?v=3016" defer></script>
-    <script src="js/culinary_inventory.js?v=3016" defer></script>
-    <script src="js/settings.js?v=3016" defer></script>
-    <script src="app.js?v=3016" defer></script>
+    <script src="js/sw-register.js?v=3017" defer></script>
+    <script src="js/device-identity.js?v=3017" defer></script>
+    <script src="js/core.js?v=3017" defer></script>
+    <script src="js/staff.js?v=3017" defer></script>
+    <script src="js/pos.js?v=3017" defer></script>
+    <script src="js/menu.js?v=3017" defer></script>
+    <script src="js/customers.js?v=3017" defer></script>
+    <script src="js/dashboard.js?v=3017" defer></script>
+    <script src="js/marketing_inventory.js?v=3017" defer></script>
+    <script src="js/culinary_inventory.js?v=3017" defer></script>
+    <script src="js/settings.js?v=3017" defer></script>
+    <script src="app.js?v=3017" defer></script>
 
-    <script src="js/shop-auth.js?v=3016" defer></script>
+    <script src="js/shop-auth.js?v=3017" defer></script>
 
     <div id="appUpdatePopup" class="app-update-popup" style="display: none; position: fixed; bottom: 20px; right: 20px; z-index: 1000045; background: #0F3D33; color: #FFFFFF; padding: 14px 16px; border-radius: 16px; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.24); border: 1px solid rgba(255, 255, 255, 0.14); max-width: 340px;">
         <div style="display: flex; align-items: flex-start; gap: 12px;">
@@ -6470,8 +6612,8 @@
         </div>
     </div>
 
-    <script src="js/cloud-sync.js?v=3016" defer></script>
-    <script type="module" src="js/feature-controllers.js?v=3016"></script>
+    <script src="js/cloud-sync.js?v=3017" defer></script>
+    <script type="module" src="js/feature-controllers.js?v=3017"></script>
     <script type="module">
         import { ThermalPrinterBridge } from './src/core/platform-bridge.js';
         window.ThermalPrinterBridge = ThermalPrinterBridge;

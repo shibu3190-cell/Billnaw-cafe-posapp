@@ -800,7 +800,7 @@ export async function executeTenantInventoryMutation(storeCode = 'DEFAULT', muta
     const rollbackSnap = _captureTenantStateSnapshot(state);
     try {
       const result = await mutatorFn(storeCode);
-      if (result && result.status >= 200 && result.status < 300 && !result.data?.deduplicated) {
+      if (result && result.status >= 200 && result.status < 300 && !result.data?.deduplicated && !result.data?.skipped) {
         await persistTenantInventoryOrThrow(storeCode);
       }
       return result;
@@ -964,6 +964,121 @@ export function addRawMaterial(material, storeCode = 'DEFAULT') {
   return { status: 200, data: { success: true, material: normalized } };
 }
 
+export function updateRawMaterial(materialId, updates, storeCode = 'DEFAULT') {
+  const cleanId = String(materialId || '').trim();
+  if (!isValidEntityId(cleanId)) {
+    return { status: 400, data: { success: false, error: 'Invalid material ID' } };
+  }
+  const state = getTenantState(storeCode);
+  const existing = state.rawMaterialsStore.get(cleanId);
+  if (!existing) {
+    return { status: 404, data: { success: false, error: `Raw material ${cleanId} not found` } };
+  }
+  const rawInput = (updates && typeof updates === 'object' && updates.material && typeof updates.material === 'object')
+    ? updates.material
+    : (updates || {});
+  const parseNonNegStrict = (val, fallback, label) => {
+    if (val === undefined || val === null || val === '') return { ok: true, value: fallback };
+    if (typeof val === 'boolean' || (typeof val === 'string' && val.trim() === '')) {
+      return { ok: false, error: `Invalid ${label} value` };
+    }
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0) {
+      return { ok: false, error: `${label} must be a non-negative finite number` };
+    }
+    return { ok: true, value: n };
+  };
+  const stockParsed = parseNonNegStrict(rawInput.current_stock ?? rawInput.currentStock, existing.current_stock, 'current_stock');
+  if (!stockParsed.ok) return { status: 400, data: { success: false, error: stockParsed.error } };
+  const minParsed = parseNonNegStrict(rawInput.min_threshold ?? rawInput.minThreshold, existing.min_threshold, 'min_threshold');
+  if (!minParsed.ok) return { status: 400, data: { success: false, error: minParsed.error } };
+  const costParsed = parseNonNegStrict(rawInput.cost_per_unit ?? rawInput.costPerUnit, existing.cost_per_unit, 'cost_per_unit');
+  if (!costParsed.ok) return { status: 400, data: { success: false, error: costParsed.error } };
+  let nextConversion = existing.conversion_factor;
+  if (rawInput.conversion_factor !== undefined && rawInput.conversion_factor !== null && rawInput.conversion_factor !== '') {
+    const cf = typeof rawInput.conversion_factor === 'boolean' ? NaN : Number(rawInput.conversion_factor);
+    if (!Number.isFinite(cf) || cf <= 0) {
+      return { status: 400, data: { success: false, error: 'conversion_factor must be a positive finite number' } };
+    }
+    nextConversion = cf;
+  }
+  const nextUnit = (rawInput.consumption_unit || rawInput.unit)
+    ? _sanitizeInventoryText(rawInput.consumption_unit || rawInput.unit, 24)
+    : existing.consumption_unit;
+  const nextPurchaseUnit = rawInput.purchase_unit
+    ? _sanitizeInventoryText(rawInput.purchase_unit, 24)
+    : (rawInput.unit ? nextUnit : existing.purchase_unit);
+  const updated = {
+    ...existing,
+    name: rawInput.name !== undefined ? (_sanitizeInventoryText(rawInput.name, 80) || existing.name) : existing.name,
+    category: rawInput.category !== undefined ? (_sanitizeInventoryText(rawInput.category, 48) || existing.category) : existing.category,
+    unit: nextUnit || existing.unit,
+    consumption_unit: nextUnit || existing.consumption_unit,
+    purchase_unit: nextPurchaseUnit || existing.purchase_unit,
+    conversion_factor: nextConversion,
+    current_stock: stockParsed.value,
+    min_threshold: minParsed.value,
+    cost_per_unit: costParsed.value,
+    supplier: rawInput.supplier !== undefined ? _sanitizeInventoryText(rawInput.supplier, 80) : existing.supplier
+  };
+  state.rawMaterialsStore.set(cleanId, updated);
+  syncStockAliases(state, cleanId, updated.current_stock);
+  return { status: 200, data: { success: true, material: updated } };
+}
+
+export function deleteRawMaterial(materialId, { force = false } = {}, storeCode = 'DEFAULT') {
+  const cleanId = String(materialId || '').trim();
+  if (!isValidEntityId(cleanId)) {
+    return { status: 400, data: { success: false, error: 'Invalid material ID' } };
+  }
+  const state = getTenantState(storeCode);
+  if (!state.rawMaterialsStore.has(cleanId)) {
+    return { status: 404, data: { success: false, error: `Raw material ${cleanId} not found` } };
+  }
+  const refSubRecipes = [];
+  for (const sub of state.subRecipesStore.values()) {
+    if (Array.isArray(sub.ingredients) && sub.ingredients.some(ing => ing && ing.material_id === cleanId)) {
+      refSubRecipes.push(sub.name);
+    }
+  }
+  const refRecipes = [];
+  for (const rec of state.recipesStore.values()) {
+    if (Array.isArray(rec.components) && rec.components.some(c => c && c.type !== 'sub_recipe' && c.id === cleanId)) {
+      refRecipes.push(rec.dish_name);
+    }
+  }
+  const refCount = refSubRecipes.length + refRecipes.length;
+  const referencedBy = { sub_recipes: refSubRecipes, recipes: refRecipes };
+  if (refCount > 0 && !force) {
+    const refLabels = [
+      ...refSubRecipes.map(n => `Morning Prep: ${n}`),
+      ...refRecipes.map(n => `Dish Recipe: ${n}`)
+    ];
+    return {
+      status: 409,
+      data: {
+        success: false,
+        error: `Raw material is used in ${refLabels.join(', ')}. Confirm force delete to remove it.`,
+        referencedBy
+      }
+    };
+  }
+  state.rawMaterialsStore.delete(cleanId);
+  if (force && refCount > 0) {
+    for (const sub of state.subRecipesStore.values()) {
+      if (Array.isArray(sub.ingredients)) {
+        sub.ingredients = sub.ingredients.filter(ing => !ing || ing.material_id !== cleanId);
+      }
+    }
+    for (const rec of state.recipesStore.values()) {
+      if (Array.isArray(rec.components)) {
+        rec.components = rec.components.filter(c => !c || c.type === 'sub_recipe' || c.id !== cleanId);
+      }
+    }
+  }
+  return { status: 200, data: { success: true, deletedId: cleanId, referencedBy } };
+}
+
 export function updateRawMaterialStock(materialId, adjustment, isAbsolute = false, storeCode = 'DEFAULT') {
   if (!isValidEntityId(String(materialId || ''))) {
     return { status: 400, data: { success: false, error: 'Invalid raw material ID' } };
@@ -1047,6 +1162,185 @@ export function getSubRecipes(storeCode = 'DEFAULT') {
       unit_production_cost: Math.round(unitProductionCost * 100) / 100
     };
   });
+}
+
+export function saveSubRecipe(subRecipeData, storeCode = 'DEFAULT') {
+  const rawInput = (subRecipeData && typeof subRecipeData === 'object' && subRecipeData.sub_recipe && typeof subRecipeData.sub_recipe === 'object')
+    ? subRecipeData.sub_recipe
+    : (subRecipeData || {});
+  const explicitId = (subRecipeData && subRecipeData.id ? String(subRecipeData.id).trim() : '') || (rawInput.id ? String(rawInput.id).trim() : '');
+  if (explicitId && !isValidEntityId(explicitId)) {
+    return { status: 400, data: { success: false, error: 'Invalid sub-recipe ID characters' } };
+  }
+  const state = getTenantState(storeCode);
+  const existing = explicitId ? state.subRecipesStore.get(explicitId) : null;
+  const nameStr = _sanitizeInventoryText(rawInput.name || existing?.name || '', 80);
+  if (!nameStr) {
+    return { status: 400, data: { success: false, error: 'Morning prep name is required' } };
+  }
+  const subId = explicitId || ('SUB-' + nameStr.toUpperCase().replace(/[^A-Z0-9]/g, '-').slice(0, 18) + '-' + Date.now().toString().slice(-4));
+
+  const rawYield = parseFloat(rawInput.yield_quantity ?? rawInput.yieldQuantity);
+  const yieldQuantity = Number.isFinite(rawYield) && rawYield > 0 ? rawYield : (existing?.yield_quantity || 1);
+  const yieldUnit = _sanitizeInventoryText(rawInput.yield_unit || rawInput.yieldUnit || existing?.yield_unit || 'Litre', 24) || 'Litre';
+  const rawMin = parseFloat(rawInput.min_threshold ?? rawInput.minThreshold);
+  const minThreshold = Number.isFinite(rawMin) && rawMin >= 0 ? rawMin : (existing?.min_threshold ?? 1);
+  const category = _sanitizeInventoryText(rawInput.category || existing?.category || 'Gravy / Sauce', 48) || 'Gravy / Sauce';
+
+  const rawIngredients = rawInput.ingredients !== undefined
+    ? (Array.isArray(rawInput.ingredients) ? rawInput.ingredients : [])
+    : (Array.isArray(existing?.ingredients) ? existing.ingredients : []);
+  const ingredients = [];
+  for (const ing of rawIngredients) {
+    if (!ing || typeof ing !== 'object') continue;
+    const matId = String(ing.material_id || ing.id || '').trim();
+    const qty = parseFloat(ing.quantity ?? ing.qty ?? 0);
+    if (!matId || !Number.isFinite(qty) || qty <= 0) continue;
+    if (!isValidEntityId(matId)) {
+      return { status: 400, data: { success: false, error: 'Invalid ingredient material ID' } };
+    }
+    const rm = state.rawMaterialsStore.get(matId);
+    ingredients.push({
+      material_id: matId,
+      quantity: Math.round(qty * 1000) / 1000,
+      unit: _sanitizeInventoryText(ing.unit || rm?.consumption_unit || rm?.unit || 'unit', 24) || 'unit'
+    });
+  }
+
+  let batchCost = 0;
+  ingredients.forEach(ing => {
+    const rm = state.rawMaterialsStore.get(ing.material_id);
+    if (rm) batchCost += (rm.cost_per_unit || 0) * ing.quantity;
+  });
+  const unitProductionCost = yieldQuantity > 0 ? Math.round((batchCost / yieldQuantity) * 100) / 100 : 0;
+
+  const normalized = {
+    id: subId,
+    name: nameStr,
+    category,
+    yield_quantity: yieldQuantity,
+    yield_unit: yieldUnit,
+    current_stock: existing ? existing.current_stock : 0,
+    min_threshold: minThreshold,
+    ingredients,
+    unit_production_cost: unitProductionCost,
+    updated_at: new Date().toISOString()
+  };
+  state.subRecipesStore.set(subId, normalized);
+
+  let batchResult = null;
+  if (rawInput.produceNow === true || subRecipeData?.produceNow === true) {
+    const prodRes = produceMorningBatch(subId, yieldQuantity, storeCode);
+    if (prodRes.status === 200) {
+      batchResult = prodRes.data;
+    } else {
+      batchResult = { warning: prodRes.data?.error || 'Saved prep formula; raw stock insufficient for immediate batch.' };
+    }
+  }
+
+  const enriched = getSubRecipes(storeCode).find(s => s.id === subId) || normalized;
+  return {
+    status: 200,
+    data: {
+      success: true,
+      sub_recipe: enriched,
+      ...(batchResult ? { batch_production: batchResult } : {})
+    }
+  };
+}
+
+export function deleteSubRecipe(subRecipeId, { force = false } = {}, storeCode = 'DEFAULT') {
+  const cleanId = String(subRecipeId || '').trim();
+  if (!isValidEntityId(cleanId)) {
+    return { status: 400, data: { success: false, error: 'Invalid sub-recipe ID' } };
+  }
+  const state = getTenantState(storeCode);
+  if (!state.subRecipesStore.has(cleanId)) {
+    return { status: 404, data: { success: false, error: `Morning prep ${cleanId} not found` } };
+  }
+  const refRecipes = [];
+  for (const rec of state.recipesStore.values()) {
+    if (Array.isArray(rec.components) && rec.components.some(c => c && c.type === 'sub_recipe' && c.id === cleanId)) {
+      refRecipes.push(rec.dish_name);
+    }
+  }
+  const referencedBy = { recipes: refRecipes };
+  if (refRecipes.length > 0 && !force) {
+    return {
+      status: 409,
+      data: {
+        success: false,
+        error: `Morning prep is used in Dish Recipes: ${refRecipes.join(', ')}. Confirm force delete to remove it.`,
+        referencedBy
+      }
+    };
+  }
+  state.subRecipesStore.delete(cleanId);
+  if (force && refRecipes.length > 0) {
+    for (const rec of state.recipesStore.values()) {
+      if (Array.isArray(rec.components)) {
+        rec.components = rec.components.filter(c => !c || c.type !== 'sub_recipe' || c.id !== cleanId);
+      }
+    }
+  }
+  return { status: 200, data: { success: true, deletedId: cleanId, referencedBy } };
+}
+
+export function deleteDishRecipe(recipeIdOrMenuId, storeCode = 'DEFAULT') {
+  const cleanId = String(recipeIdOrMenuId || '').trim();
+  if (!isValidEntityId(cleanId)) {
+    return { status: 400, data: { success: false, error: 'Invalid recipe ID' } };
+  }
+  const state = getTenantState(storeCode);
+  let targetKey = null;
+  if (state.recipesStore.has(cleanId)) {
+    targetKey = cleanId;
+  } else {
+    for (const [k, rec] of state.recipesStore.entries()) {
+      if (String(rec.menu_item_id || '') === cleanId || String(rec.id || '') === cleanId) {
+        targetKey = k;
+        break;
+      }
+    }
+  }
+  if (!targetKey) {
+    return { status: 404, data: { success: false, error: `Dish recipe ${cleanId} not found` } };
+  }
+  state.recipesStore.delete(targetKey);
+  return {
+    status: 200,
+    data: {
+      success: true,
+      deletedId: targetKey,
+      has_recipes: state.recipesStore.size > 0
+    }
+  };
+}
+
+export function getInventorySnapshot(storeCode = 'DEFAULT') {
+  const materials = getRawMaterials(storeCode);
+  const sub_recipes = getSubRecipes(storeCode);
+  const recipes = getDishRecipes(storeCode);
+  const costing = calculateDishCosting(storeCode);
+  const transfers = getTransfers(storeCode);
+  const purchase_orders = getPurchaseOrders(storeCode);
+  const forecast = getPredictiveForecast(storeCode);
+  const wastage = getWastageHistory(storeCode);
+  const has_recipes = recipes.length > 0;
+  const has_culinary_data = Boolean(materials.length || sub_recipes.length || recipes.length);
+  return {
+    success: true,
+    materials,
+    sub_recipes,
+    recipes,
+    costing,
+    transfers,
+    purchase_orders,
+    forecast,
+    wastage,
+    has_recipes,
+    has_culinary_data
+  };
 }
 
 /**
@@ -1211,18 +1505,40 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
     ? order.rawItems
     : (Array.isArray(order.items) ? order.items : []);
 
+  const isDefaultDemoStore = normalizeTenantInventoryKey(storeCode) === 'DEFAULT';
+  const allRecipes = Array.from(state.recipesStore.values());
+  const hasRecipes = allRecipes.length > 0;
+
   if (items.length === 0) {
-    return { status: 200, data: { success: true, message: 'No items to deduct', deductions: [] } };
+    return {
+      status: 200,
+      data: { success: true, skipped: true, has_recipes: hasRecipes, message: 'No items to deduct', deductions: [] }
+    };
+  }
+
+  // Zero-Load Guarantee: Real shops without any configured Dish Recipes skip deduction with 0 Firestore writes
+  if (!isDefaultDemoStore && !hasRecipes) {
+    return {
+      status: 200,
+      data: {
+        success: true,
+        skipped: true,
+        has_recipes: false,
+        message: 'No dish recipes configured for this shop — skipping culinary deduction',
+        deductions: []
+      }
+    };
   }
 
   const deductions = [];
-  const allRecipes = Array.from(state.recipesStore.values());
 
   items.forEach(cartItem => {
     if (!cartItem || typeof cartItem !== 'object') return;
     const dishName = (cartItem.name || '').toLowerCase().trim();
     const itemId = cartItem.id ? String(cartItem.id) : null;
-    const qty = parseInt(cartItem.qty || cartItem.quantity || 1, 10);
+    const rawQty = cartItem.qty !== undefined ? cartItem.qty : (cartItem.quantity !== undefined ? cartItem.quantity : 1);
+    const qty = typeof rawQty === 'boolean' ? NaN : Number(rawQty);
+    if (!Number.isFinite(qty) || qty <= 0 || qty > 10000) return;
 
     // 0. Match by menu_item_id or custom ID if available
     let recipe = null;
@@ -1231,20 +1547,19 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
     }
 
     // 1. Exact match in recipe store
-    if (!recipe) {
-      recipe = allRecipes.find(r => r.dish_name.toLowerCase() === dishName);
+    if (!recipe && dishName) {
+      recipe = allRecipes.find(r => String(r.dish_name || '').toLowerCase().trim() === dishName);
     }
 
-    // 2. Substring or token match
-    if (!recipe) {
+    // 2. Substring / alias matching ONLY for Demo DEFAULT store (real shops strictly deduct ONLY mapped dish recipes)
+    if (!recipe && isDefaultDemoStore && dishName) {
       recipe = allRecipes.find(r => {
-        const target = r.dish_name.toLowerCase();
-        return dishName.includes(target) || target.includes(dishName);
+        const target = String(r.dish_name || '').toLowerCase();
+        return target && (dishName.includes(target) || target.includes(dishName));
       });
     }
 
-    // 3. Indian culinary alias matching
-    if (!recipe) {
+    if (!recipe && isDefaultDemoStore && dishName) {
       const aliasMap = [
         { matches: ['samosa', 'hot samosa', 'singara', 'crispy samosa'], id: 'REC-SAMOSA' },
         { matches: ['masala chai', 'chai', 'tea', 'kadak chai', 'hot chai', 'special tea', 'masala tea'], id: 'REC-TEA' },
@@ -1274,11 +1589,14 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
     }
 
     if (recipe && Array.isArray(recipe.components)) {
+      const yieldDivisor = Math.max(1, Number(recipe.yield_quantity || 1));
       recipe.components.forEach(comp => {
+        const compPerPortion = (Number(comp.exact_quantity ?? comp.quantity ?? 0) || 0) / yieldDivisor;
+        if (compPerPortion <= 0) return;
         if (comp.type === 'sub_recipe') {
           let sub = state.subRecipesStore.get(comp.id);
           if (!sub && comp.id === 'SUB-GRAVY-BASE') sub = state.subRecipesStore.get('SUB-BROWN-01');
-          const totalDeduct = Math.round(comp.exact_quantity * qty * 1000) / 1000;
+          const totalDeduct = Math.round(compPerPortion * qty * 1000) / 1000;
           if (sub) {
             sub.current_stock = Math.max(0, Math.round((sub.current_stock - totalDeduct) * 1000) / 1000);
             syncStockAliases(state, sub.id, sub.current_stock);
@@ -1288,12 +1606,12 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
               name: sub.name,
               deducted: totalDeduct,
               remaining_stock: sub.current_stock,
-              unit: comp.unit
+              unit: comp.unit || sub.yield_unit
             });
           }
         } else if (comp.type === 'spirit') {
           const rm = state.rawMaterialsStore.get(comp.id);
-          const totalMl = Math.round(comp.exact_quantity * qty);
+          const totalMl = Math.round(compPerPortion * qty);
           if (rm) {
             rm.current_stock = Math.max(0, Math.round(rm.current_stock - totalMl));
             deductions.push({
@@ -1308,7 +1626,7 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
         } else if (comp.type === 'draught_beer') {
           const rm = state.rawMaterialsStore.get(comp.id);
           const frothPct = typeof comp.froth_buffer_pct === 'number' ? comp.froth_buffer_pct : 6.0;
-          const servedVolume = comp.exact_quantity * qty;
+          const servedVolume = compPerPortion * qty;
           const bufferMl = servedVolume * (frothPct / 100.0);
           const totalDeductedMl = Math.round(servedVolume + bufferMl);
 
@@ -1330,7 +1648,7 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
           let rm = state.rawMaterialsStore.get(comp.id);
           if (!rm && comp.id === 'RM-POULTRY') rm = state.rawMaterialsStore.get('RM-CHICKEN');
           if (!rm && comp.id === 'RM-ONION-SPICES') rm = state.rawMaterialsStore.get('RM-ONION');
-          const totalDeduct = Math.round(comp.exact_quantity * qty * 1000) / 1000;
+          const totalDeduct = Math.round(compPerPortion * qty * 1000) / 1000;
           if (rm) {
             rm.current_stock = Math.max(0, Math.round((rm.current_stock - totalDeduct) * 1000) / 1000);
             syncStockAliases(state, rm.id, rm.current_stock);
@@ -1340,12 +1658,12 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
               name: rm.name,
               deducted: totalDeduct,
               remaining_stock: rm.current_stock,
-              unit: comp.unit
+              unit: comp.unit || rm.consumption_unit || rm.unit
             });
           }
         }
       });
-    } else {
+    } else if (isDefaultDemoStore) {
       if (dishName.includes('samosa')) {
         const rmMaida = state.rawMaterialsStore.get('RM-MAIDA');
         const rmPotato = state.rawMaterialsStore.get('RM-POTATO');
@@ -1443,6 +1761,20 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
     }
   });
 
+  // Zero-Load Guarantee: If no items in this order matched a mapped dish recipe, skip Firestore write!
+  if (!isDefaultDemoStore && deductions.length === 0) {
+    return {
+      status: 200,
+      data: {
+        success: true,
+        skipped: true,
+        has_recipes: hasRecipes,
+        message: 'No mapped recipe items in this order — zero database write',
+        deductions: []
+      }
+    };
+  }
+
   if (orderKey) {
     state.processedOrderIds.add(orderKey);
     while (state.processedOrderIds.size > MAX_PROCESSED_ORDER_IDS) {
@@ -1460,7 +1792,7 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
   };
   state.deductionHistory.unshift(record);
 
-  return { status: 200, data: { success: true, record } };
+  return { status: 200, data: { success: true, skipped: false, has_recipes: hasRecipes, record } };
 }
 
 // ==========================================
@@ -1516,7 +1848,8 @@ export function calculateDishCosting(storeCode = 'DEFAULT') {
       });
     });
 
-    const roundedCost = Math.round(dishCost * 100) / 100;
+    const yieldDivisor = Math.max(1, Number(recipe.yield_quantity || 1));
+    const roundedCost = Math.round((dishCost / yieldDivisor) * 100) / 100;
     const sellingPrice = recipe.selling_price;
     const grossProfit = Math.round((sellingPrice - roundedCost) * 100) / 100;
     const grossMarginPct = sellingPrice > 0 ? Math.round(((grossProfit / sellingPrice) * 100) * 10) / 10 : 0;
@@ -2086,13 +2419,25 @@ export function saveDishRecipe(recipeData, storeCode = 'DEFAULT') {
         return { status: 400, data: { success: false, error: 'Invalid recipe component ID characters' } };
       }
     }
-    components = rawComponents.map(c => ({
-      type: c.type === 'sub_recipe' ? 'sub_recipe' : 'raw',
-      id: c.id || c.rawMaterialId || c.material_id,
-      name: _sanitizeInventoryText(c.name || '', 80),
-      exact_quantity: parseFloat(c.exact_quantity ?? c.qty ?? c.quantity ?? 0) || 0,
-      unit: _sanitizeInventoryText(c.unit || 'unit', 24) || 'unit'
-    }));
+    for (const c of rawComponents) {
+      const compId = String(c.id || c.rawMaterialId || c.material_id || '').trim();
+      const isSub = c.type === 'sub_recipe' || compId.startsWith('SUB-');
+      const refObj = isSub ? state.subRecipesStore.get(compId) : state.rawMaterialsStore.get(compId);
+      const resolvedName = _sanitizeInventoryText(c.name || refObj?.name || compId, 80);
+      const resolvedUnit = _sanitizeInventoryText(c.unit || (isSub ? refObj?.yield_unit : (refObj?.consumption_unit || refObj?.unit)) || 'unit', 24) || 'unit';
+      const rawCompQty = c.exact_quantity ?? c.qty ?? c.quantity ?? 0;
+      const parsedCompQty = typeof rawCompQty === 'boolean' ? NaN : Number(rawCompQty);
+      if (!Number.isFinite(parsedCompQty) || parsedCompQty < 0 || parsedCompQty > 100000) {
+        return { status: 400, data: { success: false, error: 'Invalid component quantity' } };
+      }
+      components.push({
+        type: isSub ? 'sub_recipe' : 'raw',
+        id: compId,
+        name: resolvedName,
+        exact_quantity: Math.round(parsedCompQty * 10000) / 10000,
+        unit: resolvedUnit
+      });
+    }
   } else {
     // Construct components from dedicated portion fields
     for (const [label, fieldId] of [['gravy_id', rawRecipe.gravy_id], ['protein_id', rawRecipe.protein_id], ['flour_id', rawRecipe.flour_id]]) {
@@ -2165,20 +2510,34 @@ export function saveDishRecipe(recipeData, storeCode = 'DEFAULT') {
     }
   }
 
+  const rawYieldQty = parseInt(rawRecipe.yield_quantity ?? rawRecipe.yieldQuantity ?? 1, 10);
+  const yieldQuantity = Number.isFinite(rawYieldQty) && rawYieldQty >= 1 ? Math.min(rawYieldQty, 1000) : 1;
+
+  const rawMenuItemId = (rawRecipe.menu_item_id || recipeData?.dishId) ? String(rawRecipe.menu_item_id || recipeData.dishId).trim() : '';
+  if (rawMenuItemId && !isValidEntityId(rawMenuItemId)) {
+    return { status: 400, data: { success: false, error: 'Invalid menu_item_id characters' } };
+  }
+  const sanitizedDishName = _sanitizeInventoryText(resolvedDishName, 120);
+  if (!sanitizedDishName) {
+    return { status: 400, data: { success: false, error: 'dish_name is required' } };
+  }
+  const sanitizedCategory = _sanitizeInventoryText(rawRecipe.menu_category || rawRecipe.category || 'Main Course', 60) || 'Main Course';
+
   const recipe = {
     id: recipeId,
-    menu_item_id: rawRecipe.menu_item_id || recipeData?.dishId ? String(rawRecipe.menu_item_id || recipeData.dishId) : recipeId,
-    dish_name: String(resolvedDishName).trim(),
-    menu_category: rawRecipe.menu_category || rawRecipe.category || 'Main Course',
+    menu_item_id: rawMenuItemId || recipeId,
+    dish_name: sanitizedDishName,
+    menu_category: sanitizedCategory,
     selling_price: sellingPrice,
     gst_percentage: gstPct,
+    yield_quantity: yieldQuantity,
     components,
     updated_at: new Date().toISOString()
   };
 
   state.recipesStore.set(recipe.id, recipe);
 
-  // Recalculate live costing for this single dish
+  // Recalculate live costing for this single dish (per-portion cost = batch cost / yield_quantity)
   let dishCost = 0;
   recipe.components.forEach(comp => {
     const qtyVal = parseFloat(comp.exact_quantity ?? comp.qty ?? 0) || 0;
@@ -2202,7 +2561,7 @@ export function saveDishRecipe(recipeData, storeCode = 'DEFAULT') {
     }
   });
 
-  const roundedCost = Math.round(dishCost * 100) / 100;
+  const roundedCost = Math.round((dishCost / yieldQuantity) * 100) / 100;
   const profitMargin = sellingPrice > 0 ? Math.round(((sellingPrice - roundedCost) / sellingPrice) * 1000) / 10 : 0;
 
   return {

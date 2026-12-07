@@ -53,14 +53,20 @@ import {
   getFirestoreAuthHeaders
 } from '../../server/sync-service.js';
 import {
+  getInventorySnapshot,
   getRawMaterials,
   addRawMaterial,
+  updateRawMaterial,
+  deleteRawMaterial,
   updateRawMaterialStock,
   updateRawMaterialPrice,
   getSubRecipes,
+  saveSubRecipe,
+  deleteSubRecipe,
   produceMorningBatch,
   getDishRecipes,
   saveDishRecipe,
+  deleteDishRecipe,
   calculateDishCosting,
   getTransfers,
   createTransfer,
@@ -2051,8 +2057,26 @@ export async function handler(event, context) {
     return jsonResponse(res.status, res.data, gate.extraHeaders);
   }
 
+  const safeDecodePathParam = (raw) => {
+    try {
+      return decodeURIComponent(raw);
+    } catch (_) {
+      return null;
+    }
+  };
+
   // -----------------------------------------------------------
-  // Route: /inventory/raw-materials
+  // Route: /inventory/snapshot (1-call bundled hydration; strict manage_inventory RBAC)
+  // -----------------------------------------------------------
+  if (event.httpMethod === 'GET' && cleanPath === '/inventory/snapshot') {
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
+    if (!gate.ok) return gate.response;
+    const snapshot = await executeTenantInventoryRead(gate.storeCode, (sc) => getInventorySnapshot(sc));
+    return jsonResponse(200, snapshot, gate.extraHeaders);
+  }
+
+  // -----------------------------------------------------------
+  // Route: /inventory/raw-materials (and /:id PUT/DELETE)
   // -----------------------------------------------------------
   if (cleanPath === '/inventory/raw-materials') {
     const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
@@ -2063,6 +2087,23 @@ export async function handler(event, context) {
     }
     if (event.httpMethod === 'POST') {
       const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => addRawMaterial(body || {}, sc));
+      return jsonResponse(res.status, res.data, gate.extraHeaders);
+    }
+  }
+
+  const rawMatIdMatch = cleanPath.match(/^\/inventory\/raw-materials\/([^/]+)$/);
+  if (rawMatIdMatch && rawMatIdMatch[1] !== 'stock' && rawMatIdMatch[1] !== 'price') {
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
+    if (!gate.ok) return gate.response;
+    const targetId = safeDecodePathParam(rawMatIdMatch[1]);
+    if (!targetId) return jsonResponse(400, { success: false, error: 'Malformed material ID encoding' }, gate.extraHeaders);
+    if (event.httpMethod === 'PUT') {
+      const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => updateRawMaterial(targetId, body || {}, sc));
+      return jsonResponse(res.status, res.data, gate.extraHeaders);
+    }
+    if (event.httpMethod === 'DELETE') {
+      const force = String(event.queryStringParameters?.force || body?.force || '').toLowerCase() === 'true';
+      const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => deleteRawMaterial(targetId, { force }, sc));
       return jsonResponse(res.status, res.data, gate.extraHeaders);
     }
   }
@@ -2084,11 +2125,34 @@ export async function handler(event, context) {
   // -----------------------------------------------------------
   // Route: /inventory/sub-recipes & /inventory/batch-produce
   // -----------------------------------------------------------
-  if (event.httpMethod === 'GET' && cleanPath === '/inventory/sub-recipes') {
+  if (cleanPath === '/inventory/sub-recipes') {
     const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
     if (!gate.ok) return gate.response;
-    const sub_recipes = await executeTenantInventoryRead(gate.storeCode, (sc) => getSubRecipes(sc));
-    return jsonResponse(200, { success: true, sub_recipes }, gate.extraHeaders);
+    if (event.httpMethod === 'GET') {
+      const sub_recipes = await executeTenantInventoryRead(gate.storeCode, (sc) => getSubRecipes(sc));
+      return jsonResponse(200, { success: true, sub_recipes }, gate.extraHeaders);
+    }
+    if (event.httpMethod === 'POST') {
+      const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => saveSubRecipe(body || {}, sc));
+      return jsonResponse(res.status, res.data, gate.extraHeaders);
+    }
+  }
+
+  const subRecIdMatch = cleanPath.match(/^\/inventory\/sub-recipes\/([^/]+)$/);
+  if (subRecIdMatch) {
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
+    if (!gate.ok) return gate.response;
+    const targetId = safeDecodePathParam(subRecIdMatch[1]);
+    if (!targetId) return jsonResponse(400, { success: false, error: 'Malformed sub-recipe ID encoding' }, gate.extraHeaders);
+    if (event.httpMethod === 'PUT') {
+      const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => saveSubRecipe({ ...(body || {}), id: targetId }, sc));
+      return jsonResponse(res.status, res.data, gate.extraHeaders);
+    }
+    if (event.httpMethod === 'DELETE') {
+      const force = String(event.queryStringParameters?.force || body?.force || '').toLowerCase() === 'true';
+      const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => deleteSubRecipe(targetId, { force }, sc));
+      return jsonResponse(res.status, res.data, gate.extraHeaders);
+    }
   }
 
   if (event.httpMethod === 'POST' && cleanPath === '/inventory/batch-produce') {
@@ -2118,6 +2182,16 @@ export async function handler(event, context) {
     const gate = guardNetlifyInventoryRoute({ allowedPermissions: ['manage_inventory', 'manage_menu'] });
     if (!gate.ok) return gate.response;
     const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => saveDishRecipe(body || {}, sc));
+    return jsonResponse(res.status, res.data, gate.extraHeaders);
+  }
+
+  const recipeIdMatch = cleanPath.match(/^\/inventory\/recipes\/([^/]+)$/);
+  if (recipeIdMatch && event.httpMethod === 'DELETE') {
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
+    if (!gate.ok) return gate.response;
+    const targetId = safeDecodePathParam(recipeIdMatch[1]);
+    if (!targetId) return jsonResponse(400, { success: false, error: 'Malformed recipe ID encoding' }, gate.extraHeaders);
+    const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => deleteDishRecipe(targetId, sc));
     return jsonResponse(res.status, res.data, gate.extraHeaders);
   }
 

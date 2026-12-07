@@ -74,13 +74,19 @@ import { getShopSubscription, updateShopSubscription, validateSubscriptionTransi
 import { executeValidateDeviceAndLogin } from './database/server-functions/device-security.js';
 import { getDbClient } from './src/core/db-client.js';
 import {
+  getInventorySnapshot,
   getRawMaterials,
   addRawMaterial,
+  updateRawMaterial,
+  deleteRawMaterial,
   updateRawMaterialStock,
   updateRawMaterialPrice,
   getSubRecipes,
+  saveSubRecipe,
+  deleteSubRecipe,
   produceMorningBatch,
   getDishRecipes,
+  deleteDishRecipe,
   deductOrderInventory,
   calculateDishCosting,
   getTransfers,
@@ -2621,6 +2627,18 @@ function guardInventoryRoute(req, res, rbacOptions = {}) {
   return { auth, storeCode: targetStore || auth.storeCode };
 }
 
+// Bundled zero-load snapshot (replaces 8 parallel /api/inventory/* calls; strict manage_inventory RBAC)
+app.get('/api/inventory/snapshot', async (req, res) => {
+  try {
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const snapshot = await executeTenantInventoryRead(ctx.storeCode, (sc) => getInventorySnapshot(sc));
+    res.json(snapshot);
+  } catch (err) {
+    sendInventoryError(res, err);
+  }
+});
+
 // Raw materials
 app.get('/api/inventory/raw-materials', async (req, res) => {
   try {
@@ -2638,6 +2656,29 @@ app.post('/api/inventory/raw-materials', async (req, res) => {
     const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
     if (!ctx) return;
     const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => addRawMaterial(req.body, sc));
+    res.status(result.status).json(result.data);
+  } catch (err) {
+    sendInventoryError(res, err);
+  }
+});
+
+app.put('/api/inventory/raw-materials/:id', async (req, res) => {
+  try {
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => updateRawMaterial(req.params.id, req.body, sc));
+    res.status(result.status).json(result.data);
+  } catch (err) {
+    sendInventoryError(res, err);
+  }
+});
+
+app.delete('/api/inventory/raw-materials/:id', async (req, res) => {
+  try {
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const force = String(req.query?.force || req.body?.force || '').toLowerCase() === 'true';
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => deleteRawMaterial(req.params.id, { force }, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
     sendInventoryError(res, err);
@@ -2680,6 +2721,40 @@ app.get('/api/inventory/sub-recipes', async (req, res) => {
   }
 });
 
+app.post('/api/inventory/sub-recipes', async (req, res) => {
+  try {
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => saveSubRecipe(req.body, sc));
+    res.status(result.status).json(result.data);
+  } catch (err) {
+    sendInventoryError(res, err);
+  }
+});
+
+app.put('/api/inventory/sub-recipes/:id', async (req, res) => {
+  try {
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => saveSubRecipe({ ...(req.body || {}), id: req.params.id }, sc));
+    res.status(result.status).json(result.data);
+  } catch (err) {
+    sendInventoryError(res, err);
+  }
+});
+
+app.delete('/api/inventory/sub-recipes/:id', async (req, res) => {
+  try {
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const force = String(req.query?.force || req.body?.force || '').toLowerCase() === 'true';
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => deleteSubRecipe(req.params.id, { force }, sc));
+    res.status(result.status).json(result.data);
+  } catch (err) {
+    sendInventoryError(res, err);
+  }
+});
+
 app.post('/api/inventory/batch-produce', async (req, res) => {
   try {
     const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
@@ -2710,6 +2785,17 @@ app.post(['/api/inventory/recipes', '/api/inventory/save-recipe'], async (req, r
     const ctx = guardInventoryRoute(req, res, { allowedPermissions: ['manage_inventory', 'manage_menu'] });
     if (!ctx) return;
     const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => saveDishRecipe(req.body, sc));
+    res.status(result.status).json(result.data);
+  } catch (err) {
+    sendInventoryError(res, err);
+  }
+});
+
+app.delete('/api/inventory/recipes/:id', async (req, res) => {
+  try {
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => deleteDishRecipe(req.params.id, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
     sendInventoryError(res, err);

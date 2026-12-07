@@ -50,16 +50,14 @@
     let activeHubTab = 'raw_stock';
     let rawStockSearchQuery = '';
     let rawStockActiveCategory = 'all';
+    let morningPrepStatusFilter = 'all';
+    let dishCostingStatusFilter = 'all';
+    let dishPickerSearchQuery = '';
     let commissaryBatchHistory = [];
     try {
-        commissaryBatchHistory = JSON.parse(localStorage.getItem('billnaw_culinary_batches') || 'null') || [];
+        const storedBatches = JSON.parse(localStorage.getItem('billnaw_culinary_batches') || 'null');
+        if (Array.isArray(storedBatches)) commissaryBatchHistory = storedBatches;
     } catch (e) {}
-    if (!commissaryBatchHistory || commissaryBatchHistory.length === 0) {
-        commissaryBatchHistory = [
-            { id: 'BATCH-0021', subRecipeId: 'SUB-MAK-01', name: 'Makhani Gravy Base', quantity: 20, unit: 'Litre', unitCost: 132.5, totalCost: 2650, timestamp: '08:30 AM', date: 'Today', status: 'Ready in Walk-in Chiller' },
-            { id: 'BATCH-0020', subRecipeId: 'SUB-GRAVY-BASE', name: 'Cooking Oil / Gravy Base', quantity: 15, unit: 'Litre', unitCost: 95.0, totalCost: 1425, timestamp: '07:15 AM', date: 'Today', status: 'Ready in Walk-in Chiller' }
-        ];
-    }
 
     // Clean initial arrays - strictly zero pre-loaded dummy seed data (pure user-created inventory only)
     const MATCHED_RAW_MATERIALS_IDS = [];
@@ -133,13 +131,44 @@
         return _hasAllowedInventoryRole(['owner', 'admin', 'manager', 'cashier', 'superadmin']);
     }
 
+    function resetLocalState() {
+        rawMaterials = [];
+        subRecipes = [];
+        recipes = [];
+        transfers = [];
+        purchaseOrders = [];
+        forecast = [];
+        wastage = { total_loss_inr: 0, history: [] };
+        costingReport = [];
+        commissaryBatchHistory = [];
+        rawStockSearchQuery = '';
+        rawStockActiveCategory = 'all';
+        morningPrepStatusFilter = 'all';
+        dishCostingStatusFilter = 'all';
+        dishPickerSearchQuery = '';
+        activeRecipeDetailDish = null;
+        if (typeof window !== 'undefined') window._culinaryInventoryLoadedOnce = false;
+    }
+
     function hydrateLocalInventoryFallback() {
-        rawMaterials = JSON.parse(localStorage.getItem('billnaw_culinary_materials') || '[]');
-        subRecipes = JSON.parse(localStorage.getItem('billnaw_culinary_subs') || '[]');
+        try {
+            const parsedMats = JSON.parse(localStorage.getItem('billnaw_culinary_materials') || '[]');
+            rawMaterials = Array.isArray(parsedMats) ? parsedMats : [];
+        } catch (_) {
+            rawMaterials = [];
+        }
+        try {
+            const parsedSubs = JSON.parse(localStorage.getItem('billnaw_culinary_subs') || '[]');
+            subRecipes = Array.isArray(parsedSubs) ? parsedSubs : [];
+        } catch (_) {
+            subRecipes = [];
+        }
         try {
             const cachedRecipes = JSON.parse(localStorage.getItem('billnaw_culinary_recipes') || 'null');
-            if (Array.isArray(cachedRecipes)) recipes = cachedRecipes;
-        } catch (_) {}
+            recipes = Array.isArray(cachedRecipes) ? cachedRecipes : [];
+        } catch (_) {
+            recipes = [];
+        }
         switchInventoryHubTab(activeHubTab || 'raw_stock');
         renderActiveSubTab();
         if (typeof renderInventoryTelemetryUI === 'function') renderInventoryTelemetryUI();
@@ -268,6 +297,78 @@
         }
     }
 
+    function _getHasRecipesFlagKey() {
+        const code = _getActiveCulinaryStoreCode();
+        return code ? `billnaw_culinary_has_recipes_${code}` : '';
+    }
+    function _readCachedHasRecipes() {
+        try {
+            if (typeof localStorage === 'undefined') return null;
+            const key = _getHasRecipesFlagKey();
+            if (!key) return null;
+            const val = localStorage.getItem(key);
+            return (val === 'true' || val === 'false') ? val : null;
+        } catch (_) {
+            return null;
+        }
+    }
+    function _writeCachedHasRecipes(hasRecipes) {
+        try {
+            if (typeof localStorage === 'undefined') return;
+            const key = _getHasRecipesFlagKey();
+            if (!key) return;
+            localStorage.setItem(key, hasRecipes ? 'true' : 'false');
+        } catch (_) {}
+    }
+
+    function _getMenuTrackedItems() {
+        let menuList = [];
+        if (typeof window !== 'undefined' && Array.isArray(window.menuItems) && window.menuItems.length > 0) {
+            menuList = window.menuItems;
+        } else {
+            try {
+                menuList = JSON.parse(localStorage.getItem('billnaw_menu') || '[]');
+            } catch (_) {
+                menuList = [];
+            }
+        }
+        return (Array.isArray(menuList) ? menuList : [])
+            .filter(item => item && item.trackStock === true && !item.isDeleted && item.is_active !== false)
+            .map(item => ({
+                id: item.id,
+                name: item.name || 'Unnamed Dish',
+                category: item.category || 'Menu Item',
+                price: Number(item.price || 0) || 0,
+                stock: Number(item.stockQty ?? item.stock ?? 0) || 0,
+                minStock: Number(item.minStock ?? item.lowStockThreshold ?? 5) || 0,
+                image: item.image || item.image_url || ''
+            }));
+    }
+
+    function _evaluateRecipeStockStatus(recipe) {
+        const comps = Array.isArray(recipe?.components) ? recipe.components : [];
+        if (comps.length === 0) return 'instock';
+        const yieldQty = Math.max(1, Number(recipe?.yield_quantity || 1));
+        let hasLow = false;
+        for (const comp of comps) {
+            const perPortion = Number(comp.exact_quantity ?? comp.quantity ?? 0) / yieldQty;
+            const isSub = comp.type === 'sub_recipe' || (comp.id && String(comp.id).startsWith('SUB-'));
+            const item = isSub
+                ? subRecipes.find(s => s.id === comp.id)
+                : rawMaterials.find(m => m.id === comp.id);
+            if (!item) continue;
+            const cur = Number(item.current_stock ?? 0);
+            const min = Number(item.min_threshold ?? 0);
+            if (cur <= 0 || (perPortion > 0 && cur < perPortion)) {
+                return 'out';
+            }
+            if (cur <= min) {
+                hasLow = true;
+            }
+        }
+        return hasLow ? 'low' : 'instock';
+    }
+
     async function loadAllInventoryData() {
         await flushPendingPosDeductQueue();
         if (!canManageInventoryRemote()) {
@@ -288,29 +389,32 @@
             }
         };
         try {
-            const [matRes, subRes, recipeRes, costRes, trfRes, poRes, fcastRes, wstRes] = await Promise.all([
-                _invFetchJson('/api/inventory/raw-materials'),
-                _invFetchJson('/api/inventory/sub-recipes'),
-                _invFetchJson('/api/inventory/recipes'),
-                _invFetchJson('/api/inventory/costing'),
-                _invFetchJson('/api/inventory/transfers'),
-                _invFetchJson('/api/inventory/purchase-orders'),
-                _invFetchJson('/api/inventory/forecast'),
-                _invFetchJson('/api/inventory/wastage')
-            ]);
-
-            if (matRes && matRes.materials) rawMaterials = matRes.materials;
-            else rawMaterials = JSON.parse(localStorage.getItem('billnaw_culinary_materials') || '[]');
-
-            if (subRes && subRes.sub_recipes) subRecipes = subRes.sub_recipes;
-            else subRecipes = JSON.parse(localStorage.getItem('billnaw_culinary_subs') || '[]');
-
-            if (recipeRes && recipeRes.recipes) recipes = recipeRes.recipes;
-            if (costRes && costRes.costing) costingReport = costRes.costing;
-            if (trfRes && trfRes.transfers) transfers = trfRes.transfers;
-            if (poRes && poRes.purchase_orders) purchaseOrders = poRes.purchase_orders;
-            if (fcastRes && fcastRes.forecast) forecast = fcastRes.forecast;
-            if (wstRes) wastage = wstRes;
+            // Single bundled snapshot request (replaces 8 parallel /api/inventory/* calls)
+            const snap = await _invFetchJson('/api/inventory/snapshot');
+            if (snap && snap.success !== false) {
+                if (Array.isArray(snap.materials)) rawMaterials = snap.materials;
+                if (Array.isArray(snap.sub_recipes)) subRecipes = snap.sub_recipes;
+                if (Array.isArray(snap.recipes)) recipes = snap.recipes;
+                if (Array.isArray(snap.costing)) costingReport = snap.costing;
+                if (Array.isArray(snap.transfers)) transfers = snap.transfers;
+                if (Array.isArray(snap.purchase_orders)) purchaseOrders = snap.purchase_orders;
+                if (Array.isArray(snap.forecast)) forecast = snap.forecast;
+                if (snap.wastage && typeof snap.wastage === 'object') wastage = snap.wastage;
+                _writeCachedHasRecipes(Boolean(snap.has_recipes || recipes.length > 0));
+            } else {
+                try {
+                    const m = JSON.parse(localStorage.getItem('billnaw_culinary_materials') || '[]');
+                    rawMaterials = Array.isArray(m) ? m : [];
+                } catch (_) { rawMaterials = []; }
+                try {
+                    const s = JSON.parse(localStorage.getItem('billnaw_culinary_subs') || '[]');
+                    subRecipes = Array.isArray(s) ? s : [];
+                } catch (_) { subRecipes = []; }
+                try {
+                    const cachedRecipes = JSON.parse(localStorage.getItem('billnaw_culinary_recipes') || 'null');
+                    recipes = Array.isArray(cachedRecipes) ? cachedRecipes : [];
+                } catch (_) { recipes = []; }
+            }
 
             persistLocalSnapshot();
             switchInventoryHubTab(activeHubTab || 'raw_stock');
@@ -318,8 +422,18 @@
             if (typeof renderInventoryTelemetryUI === 'function') renderInventoryTelemetryUI();
         } catch (e) {
             console.warn('[Culinary Inventory] Backend sync notice, using resilient offline store:', e);
-            rawMaterials = JSON.parse(localStorage.getItem('billnaw_culinary_materials') || '[]');
-            subRecipes = JSON.parse(localStorage.getItem('billnaw_culinary_subs') || '[]');
+            try {
+                const m = JSON.parse(localStorage.getItem('billnaw_culinary_materials') || '[]');
+                rawMaterials = Array.isArray(m) ? m : [];
+            } catch (_) { rawMaterials = []; }
+            try {
+                const s = JSON.parse(localStorage.getItem('billnaw_culinary_subs') || '[]');
+                subRecipes = Array.isArray(s) ? s : [];
+            } catch (_) { subRecipes = []; }
+            try {
+                const cachedRecipes = JSON.parse(localStorage.getItem('billnaw_culinary_recipes') || 'null');
+                recipes = Array.isArray(cachedRecipes) ? cachedRecipes : [];
+            } catch (_) { recipes = []; }
             switchInventoryHubTab(activeHubTab || 'raw_stock');
             renderActiveSubTab();
             if (typeof renderInventoryTelemetryUI === 'function') renderInventoryTelemetryUI();
@@ -327,61 +441,154 @@
     }
 
 
-    // --- Operational Inventory Telemetry UI Controller (4 Stat Cards & Badges) ---
+    // --- Operational Inventory Telemetry UI Controller (Context-Aware 4 KPI Cards & Tab Badges) ---
     function renderInventoryTelemetryUI() {
-        const totalMaterials = rawMaterials.length;
-        const categories = new Set(rawMaterials.map(m => m.category || 'General'));
-        const lowStock = rawMaterials.filter(m => m.current_stock > 0 && m.current_stock <= m.min_threshold);
-        const outStock = rawMaterials.filter(m => m.current_stock <= 0);
-        const inStock = rawMaterials.filter(m => m.current_stock > m.min_threshold);
+        const menuTracked = _getMenuTrackedItems();
+        const unmappedMenuTracked = menuTracked.filter(item => !findRecipeForDish(item.id, item.name));
 
-        const statTotal = document.getElementById('invStatTotalCount');
-        if (statTotal) statTotal.textContent = `${totalMaterials} Items`;
-
-        const statTotalSub = document.getElementById('invStatTotalSub');
-        if (statTotalSub) statTotalSub.textContent = `Across ${categories.size} categories`;
-
-        const statLow = document.getElementById('invStatRiskCount') || document.getElementById('invStatLowCount');
-        if (statLow) statLow.textContent = `${lowStock.length} Low Stock`;
-
-        const statLowSub = document.getElementById('invStatRiskSummary');
-        if (statLowSub) statLowSub.textContent = lowStock.length > 0 ? `${lowStock.length} items require reordering` : 'All safety levels normal';
-
-        const statInStock = document.getElementById('invStatReadyPercent') || document.getElementById('invStatInStockCount');
-        if (statInStock) statInStock.textContent = `${inStock.length} Items`;
-
-        const statInStockSub = document.getElementById('invStatReadySummary');
-        if (statInStockSub) statInStockSub.textContent = 'Optimal safety levels';
-
-        const statOut = document.getElementById('invStatOutCount');
-        if (statOut) statOut.textContent = `${outStock.length} Items`;
-
-        const statOutSub = document.getElementById('invStatOutSummary');
-        if (statOutSub) statOutSub.textContent = outStock.length > 0 ? `${outStock.length} items need attention` : 'Zero stockouts';
-
-        // Tab count badges
+        // Tab count badges (always reflect accurate counts across all 3 tabs)
         const badgeRaw = document.getElementById('invBadgeRawCount');
-        if (badgeRaw) badgeRaw.textContent = totalMaterials;
+        if (badgeRaw) badgeRaw.textContent = rawMaterials.length + menuTracked.length;
 
         const badgePrep = document.getElementById('invBadgePrepCount');
         if (badgePrep) badgePrep.textContent = subRecipes.length;
 
         const badgeRecipe = document.getElementById('invBadgeRecipeCount');
-        if (badgeRecipe) {
-            const menuCount = (window.menuItems && window.menuItems.length) || recipes.length || 0;
-            badgeRecipe.textContent = menuCount;
+        if (badgeRecipe) badgeRecipe.textContent = recipes.length + unmappedMenuTracked.length;
+
+        // Context-aware KPI numbers based on activeHubTab
+        let totalCount = 0;
+        let totalLabel = 'Total Items';
+        let totalUnit = 'Items';
+        let totalSub = '';
+        let lowItems = [];
+        let outItems = [];
+        let readyCount = 0;
+        let lowLabel = 'Low Stock';
+        let readyLabel = 'In Stock';
+        let outLabel = 'Out of Stock';
+        let activeFilterKey = rawStockActiveCategory || 'all';
+
+        if (activeHubTab === 'morning_batch') {
+            totalCount = subRecipes.length;
+            totalLabel = 'Prep Bases';
+            totalUnit = totalCount === 1 ? 'Base' : 'Bases';
+            const prepCats = new Set(subRecipes.map(s => s.category || 'Semi-Finished Base'));
+            totalSub = totalCount > 0 ? `Across ${prepCats.size} prep ${prepCats.size === 1 ? 'type' : 'types'}` : 'Gravy, sauce & mocktail bases';
+            lowItems = subRecipes.filter(s => Number(s.current_stock || 0) > 0 && Number(s.current_stock || 0) <= Number(s.min_threshold || 0));
+            outItems = subRecipes.filter(s => Number(s.current_stock || 0) <= 0);
+            readyCount = subRecipes.filter(s => Number(s.current_stock || 0) > Number(s.min_threshold || 0)).length;
+            lowLabel = 'Low Prep';
+            readyLabel = 'Ready in Chiller';
+            outLabel = 'Empty / Prep Needed';
+            activeFilterKey = morningPrepStatusFilter || 'all';
+        } else if (activeHubTab === 'dish_costing') {
+            const recipeEntries = recipes.map(r => ({ name: r.dish_name || r.id, status: _evaluateRecipeStockStatus(r) }));
+            const directEntries = unmappedMenuTracked.map(m => ({
+                name: m.name,
+                status: m.stock <= 0 ? 'out' : (m.stock <= m.minStock ? 'low' : 'instock')
+            }));
+            const combinedDishes = [...recipeEntries, ...directEntries];
+            totalCount = combinedDishes.length;
+            totalLabel = 'Tracked Dishes';
+            totalUnit = totalCount === 1 ? 'Dish' : 'Dishes';
+            if (recipes.length > 0 && unmappedMenuTracked.length > 0) {
+                totalSub = `${recipes.length} recipes + ${unmappedMenuTracked.length} direct stock`;
+            } else if (recipes.length > 0) {
+                totalSub = `${recipes.length} portion-mapped ${recipes.length === 1 ? 'recipe' : 'recipes'}`;
+            } else if (unmappedMenuTracked.length > 0) {
+                totalSub = `${unmappedMenuTracked.length} menu direct-stock (portion optional)`;
+            } else {
+                totalSub = 'Portion mapping optional';
+            }
+            lowItems = combinedDishes.filter(d => d.status === 'low');
+            outItems = combinedDishes.filter(d => d.status === 'out');
+            readyCount = combinedDishes.filter(d => d.status === 'instock').length;
+            lowLabel = 'Low Ingredients';
+            readyLabel = 'Ready to Serve';
+            outLabel = 'Out of Stock';
+            activeFilterKey = dishCostingStatusFilter || 'all';
+        } else {
+            // Raw Stock tab: Raw Materials + Menu trackStock items
+            const rawEntries = rawMaterials.map(m => ({
+                name: m.name,
+                category: m.category || 'General',
+                status: Number(m.current_stock || 0) <= 0 ? 'out' : (Number(m.current_stock || 0) <= Number(m.min_threshold || 0) ? 'low' : 'instock')
+            }));
+            const directEntries = menuTracked.map(m => ({
+                name: m.name,
+                category: m.category || 'Menu Stock',
+                status: m.stock <= 0 ? 'out' : (m.stock <= m.minStock ? 'low' : 'instock')
+            }));
+            const combinedRaw = [...rawEntries, ...directEntries];
+            const categories = new Set(combinedRaw.map(x => x.category));
+            totalCount = combinedRaw.length;
+            totalLabel = 'Total Items';
+            totalUnit = totalCount === 1 ? 'Item' : 'Items';
+            if (rawMaterials.length > 0 && menuTracked.length > 0) {
+                totalSub = `${rawMaterials.length} raw + ${menuTracked.length} menu tracked`;
+            } else if (menuTracked.length > 0 && rawMaterials.length === 0) {
+                totalSub = `${menuTracked.length} menu direct-stock items`;
+            } else {
+                totalSub = `Across ${categories.size} categories`;
+            }
+            lowItems = combinedRaw.filter(x => x.status === 'low');
+            outItems = combinedRaw.filter(x => x.status === 'out');
+            readyCount = combinedRaw.filter(x => x.status === 'instock').length;
+            activeFilterKey = rawStockActiveCategory || 'all';
         }
 
-        // Loss Aversion Banner if any critical items
+        const lblTotal = document.getElementById('invKpiLabelTotal');
+        if (lblTotal) lblTotal.textContent = totalLabel;
+        const lblLow = document.getElementById('invKpiLabelLow');
+        if (lblLow) lblLow.textContent = lowLabel;
+        const lblReady = document.getElementById('invKpiLabelReady');
+        if (lblReady) lblReady.textContent = readyLabel;
+        const lblOut = document.getElementById('invKpiLabelOut');
+        if (lblOut) lblOut.textContent = outLabel;
+
+        const statTotal = document.getElementById('invStatTotalCount');
+        if (statTotal) statTotal.textContent = `${totalCount} ${totalUnit}`;
+
+        const statTotalSub = document.getElementById('invStatTotalSub');
+        if (statTotalSub) statTotalSub.textContent = totalSub;
+
+        const statLow = document.getElementById('invStatRiskCount') || document.getElementById('invStatLowCount');
+        if (statLow) statLow.textContent = `${lowItems.length} Low`;
+
+        const statLowSub = document.getElementById('invStatRiskSummary');
+        if (statLowSub) statLowSub.textContent = lowItems.length > 0 ? `${lowItems.length} need restock/prep` : 'All safety levels normal';
+
+        const statInStock = document.getElementById('invStatReadyPercent') || document.getElementById('invStatInStockCount');
+        if (statInStock) statInStock.textContent = `${readyCount} ${totalUnit}`;
+
+        const statInStockSub = document.getElementById('invStatReadySummary');
+        if (statInStockSub) statInStockSub.textContent = activeHubTab === 'morning_batch' ? 'Batches ready to serve' : 'Optimal safety levels';
+
+        const statOut = document.getElementById('invStatOutCount');
+        if (statOut) statOut.textContent = `${outItems.length} ${totalUnit}`;
+
+        const statOutSub = document.getElementById('invStatOutSummary');
+        if (statOutSub) statOutSub.textContent = outItems.length > 0 ? `${outItems.length} need attention` : 'Zero stockouts';
+
+        // Keep KPI card active highlight in sync with active tab's filter
+        if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+            document.querySelectorAll('#inventory .inv-kpi-card').forEach(card => {
+                const f = card.getAttribute('data-inv-filter');
+                card.classList.toggle('is-active-kpi', f === activeFilterKey);
+            });
+        }
+
+        // Loss Aversion Banner if any critical items in current tab
         const lossBanner = document.getElementById('inventoryLossAversionBanner');
         const lossText = document.getElementById('inventoryLossAlertText');
         if (lossBanner && lossText) {
-            if (outStock.length > 0) {
-                const names = outStock.slice(0, 3).map(m => m.name).join(', ');
-                lossText.textContent = `⚠️ Critical: ${outStock.length} ingredients out of stock (${names}${outStock.length > 3 ? '...' : ''}). Reorder immediately.`;
-            } else if (lowStock.length > 0) {
-                const names = lowStock.slice(0, 3).map(m => m.name).join(', ');
-                lossText.textContent = `⚠️ Reorder Warning: ${lowStock.length} items low (${names}).`;
+            if (outItems.length > 0) {
+                const names = outItems.slice(0, 3).map(m => m.name).join(', ');
+                lossText.textContent = `Critical: ${outItems.length} out of stock (${names}${outItems.length > 3 ? '...' : ''}). Reorder or prep soon.`;
+            } else if (lowItems.length > 0) {
+                const names = lowItems.slice(0, 3).map(m => m.name).join(', ');
+                lossText.textContent = `Reorder Warning: ${lowItems.length} low (${names}${lowItems.length > 3 ? '...' : ''}).`;
             } else {
                 lossText.textContent = 'All inventory levels healthy.';
             }
@@ -393,6 +600,8 @@
         try {
             localStorage.setItem('billnaw_culinary_materials', JSON.stringify(rawMaterials));
             localStorage.setItem('billnaw_culinary_subs', JSON.stringify(subRecipes));
+            localStorage.setItem('billnaw_culinary_recipes', JSON.stringify(recipes));
+            localStorage.setItem('billnaw_culinary_batches', JSON.stringify(commissaryBatchHistory.slice(0, 100)));
         } catch (e) {}
     }
     // Global escapeHtml utilized from js/core.js
@@ -512,7 +721,23 @@
     }
 
     function filterRawStockCategory(cat) {
-        rawStockActiveCategory = cat || 'all';
+        const nextFilter = cat || 'all';
+        const isStatusFilter = ['all', 'low', 'instock', 'out'].includes(nextFilter);
+
+        if (isStatusFilter && activeHubTab === 'morning_batch') {
+            morningPrepStatusFilter = nextFilter;
+            renderMorningPrepTab();
+            renderInventoryTelemetryUI();
+            return;
+        }
+        if (isStatusFilter && activeHubTab === 'dish_costing') {
+            dishCostingStatusFilter = nextFilter;
+            renderDishCostingTab();
+            renderInventoryTelemetryUI();
+            return;
+        }
+
+        rawStockActiveCategory = nextFilter;
         document.querySelectorAll('#inventory .inv-kpi-card').forEach(card => {
             const f = card.getAttribute('data-inv-filter');
             card.classList.toggle('is-active-kpi', f === rawStockActiveCategory);
@@ -548,12 +773,81 @@
         }
     }
 
+    function _renderMenuDirectStockSection(menuTracked, activeFilter, query) {
+        if (!Array.isArray(menuTracked) || menuTracked.length === 0) return '';
+        const filteredDirect = menuTracked.filter(item => {
+            const isOut = item.stock <= 0;
+            const isLow = !isOut && item.stock <= item.minStock;
+            if (activeFilter === 'low' && !isLow) return false;
+            if (activeFilter === 'out' && !isOut) return false;
+            if (activeFilter === 'instock' && (isOut || isLow)) return false;
+            if (query) {
+                const hay = `${item.name} ${item.category}`.toLowerCase();
+                if (!hay.includes(query)) return false;
+            }
+            return true;
+        });
+        if (filteredDirect.length === 0) return '';
+        return `
+            <div class="inv-telemetry-container inv-menu-direct-section" style="margin-top: 16px;">
+                <div style="padding: 13px 18px; border-bottom: 1.5px solid var(--border); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; background: #FAF7F4;">
+                    <div>
+                        <div style="font-size: 14px; font-weight: 800; color: #143832; display: flex; align-items: center; gap: 8px;">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1-2.5-2.5Z"/><path d="M6 6h10"/></svg>
+                            <span>Menu Direct Stock Items</span>
+                            <span class="inv-menu-stock-pill">Menu Stock</span>
+                        </div>
+                        <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;">
+                            Dishes with stock tracking enabled in Menu (portion recipe optional)
+                        </div>
+                    </div>
+                    <span style="font-size: 11px; font-weight: 700; color: #475569;">${filteredDirect.length} Tracked</span>
+                </div>
+                <div class="inv-direct-stock-grid">
+                    ${filteredDirect.map(item => {
+                        const isOut = item.stock <= 0;
+                        const isLow = !isOut && item.stock <= item.minStock;
+                        const hasRecipe = Boolean(findRecipeForDish(item.id, item.name));
+                        const badgeHtml = isOut
+                            ? `<span class="inv-badge-out">Out</span>`
+                            : (isLow ? `<span class="inv-badge-low">Low</span>` : `<span class="inv-badge-instock">In Stock</span>`);
+                        const stockColor = isOut ? '#DC2626' : (isLow ? '#D97706' : '#143832');
+                        return `
+                            <div class="inv-direct-stock-card">
+                                <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;">
+                                    <div style="min-width: 0;">
+                                        <div style="font-size: 13.5px; font-weight: 800; color: var(--text-dark); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${_escHtml(item.name)}</div>
+                                        <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">${_escHtml(item.category)} • ₹ ${item.price}</div>
+                                    </div>
+                                    ${badgeHtml}
+                                </div>
+                                <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); gap: 8px;">
+                                    <div style="font-size: 13px; font-weight: 800; color: ${stockColor};">
+                                        ${item.stock} <span style="font-size: 10.5px; font-weight: 600; color: var(--text-muted);">units (Min ${item.minStock})</span>
+                                    </div>
+                                    <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openRecipeDetailModal('${_escJs(item.id)}')" style="font-size: 10.5px; padding: 4px 9px; border-radius: 10px; white-space: nowrap;">
+                                        <span>${hasRecipe ? 'Edit Portion' : 'Map Portion'}</span>
+                                    </button>
+                                </div>
+                            </div>
+                        `;
+                    }).join('')}
+                </div>
+            </div>
+        `;
+    }
+
     // --- TAB 1: RAW STOCK & RESTOCK TELEMETRY ---
     function renderRawStockTab(container) {
         const targetContainer = (container && container.nodeType) ? container : document.getElementById('invTabRawStock');
         if (!targetContainer) return;
 
+        const menuTracked = _getMenuTrackedItems();
+        const query = (rawStockSearchQuery || '').toLowerCase().trim();
+        const activeCat = rawStockActiveCategory || 'all';
+
         if (rawMaterials.length === 0) {
+            const directSectionHtml = _renderMenuDirectStockSection(menuTracked, activeCat, query);
             targetContainer.innerHTML = `
                 <div class="empty-inventory-state" style="padding: 36px 20px; text-align: center; background: var(--surface); border: 1.5px dashed var(--border); border-radius: 18px; margin: 12px 0;">
                     <div style="width: 52px; height: 52px; border-radius: 14px; background: var(--mint-bg); color: var(--em-dark); display: inline-flex; align-items: center; justify-content: center; margin-bottom: 12px;">
@@ -570,12 +864,10 @@
                         </button>
                     </div>
                 </div>
+                ${directSectionHtml}
             `;
             return;
         }
-
-        const query = (rawStockSearchQuery || '').toLowerCase().trim();
-        const activeCat = rawStockActiveCategory || 'all';
 
         const filteredMaterials = rawMaterials.filter(item => {
             if (activeCat === 'low') {
@@ -788,16 +1080,17 @@
                                                     ${badgeHtml}
                                                 </td>
                                                 <td style="text-align: right;">
-                                                    <div style="display: inline-flex; gap: 6px; align-items: center;">
+                                                    <div style="display: inline-flex; gap: 5px; align-items: center; flex-wrap: wrap; justify-content: flex-end;">
                                                         <button type="button" class="btn btn-primary" onclick="window.culinaryInventory.openRestockModal('${_escJs(item.id)}')" style="font-size: 11px; padding: 5px 10px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;">
                                                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                                                             <span>Restock</span>
                                                         </button>
-                                                        <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.promptPriceEdit('${_escJs(item.id)}')" style="font-size: 11px; padding: 5px 9px; border-radius: 12px;" title="Edit Purchase Rate">
-                                                            <span>Rate</span>
+                                                        <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openEditMaterialModal('${_escJs(item.id)}')" style="font-size: 11px; padding: 5px 9px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;" title="Edit Raw Material">
+                                                            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                                                            <span>Edit</span>
                                                         </button>
-                                                        <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openItemAlertModal('${_escJs(item.id)}')" style="font-size: 11px; padding: 5px 9px; border-radius: 12px;" title="Set Safety Threshold">
-                                                            <span>Min</span>
+                                                        <button type="button" class="btn btn-outline inv-btn-danger-outline" onclick="window.culinaryInventory.deleteRawMaterial('${_escJs(item.id)}')" style="font-size: 11px; padding: 5px 8px; border-radius: 12px; display: inline-flex; align-items: center;" title="Delete Raw Material" aria-label="Delete Raw Material">
+                                                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
                                                         </button>
                                                     </div>
                                                 </td>
@@ -861,10 +1154,10 @@
                                                         <strong>₹ ${item.cost_per_unit} / ${escapeHtml(item.purchase_unit || unitLabel)}</strong>
                                                     </div>
                                                 </div>
-                                                <div class="inv-card-actions" style="display: flex; gap: 8px;">
+                                                <div class="inv-card-actions" style="display: flex; gap: 6px; flex-wrap: wrap;">
                                                     <button type="button" class="btn btn-primary" onclick="event.stopPropagation(); window.culinaryInventory.openRestockModal('${_escJs(item.id)}')" style="font-size: 11px; padding: 6px 12px; border-radius: 10px;">+ Restock</button>
-                                                    <button type="button" class="btn btn-outline" onclick="event.stopPropagation(); window.culinaryInventory.promptPriceEdit('${_escJs(item.id)}')" style="font-size: 11px; padding: 6px 10px; border-radius: 10px;">Rate</button>
-                                                    <button type="button" class="btn btn-outline" onclick="event.stopPropagation(); window.culinaryInventory.openItemAlertModal('${_escJs(item.id)}')" style="font-size: 11px; padding: 6px 10px; border-radius: 10px;">Min</button>
+                                                    <button type="button" class="btn btn-outline" onclick="event.stopPropagation(); window.culinaryInventory.openEditMaterialModal('${_escJs(item.id)}')" style="font-size: 11px; padding: 6px 10px; border-radius: 10px;">Edit</button>
+                                                    <button type="button" class="btn btn-outline inv-btn-danger-outline" onclick="event.stopPropagation(); window.culinaryInventory.deleteRawMaterial('${_escJs(item.id)}')" style="font-size: 11px; padding: 6px 10px; border-radius: 10px;">Delete</button>
                                                 </div>
                                             </div>
                                         </div>
@@ -873,13 +1166,14 @@
                             }).join('')}
                         </div>
                     </div>
+                    ${_renderMenuDirectStockSection(menuTracked, activeCat, query)}
                 </div>
 
                 <!-- RIGHT COLUMN: Morning Prep Checklist & Quick Actions (Matching Inspiration Sidebar) -->
                 <div class="inv-sidebar-aside">
                     <!-- 1. Morning Prep Checklist Card -->
                     <div class="inv-prep-checklist-card">
-                        <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;">
+                        <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px; gap: 8px;">
                             <div>
                                 <h3 style="margin: 0; font-size: 15px; font-weight: 800; color: #143832; display: flex; align-items: center; gap: 8px;">
                                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2c2 4 4 6 4 9a4 4 0 0 1-8 0c0-3 2-5 4-9z"/><path d="M4 14h16v3a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z"/></svg>
@@ -887,9 +1181,14 @@
                                 </h3>
                                 <p style="margin: 2px 0 0 0; font-size: 11px; color: var(--text-muted);">Daily kitchen bases &amp; batch progress</p>
                             </div>
-                            <span style="font-size: 11px; font-weight: 800; color: #166534; background: #DCFCE7; padding: 3px 8px; border-radius: 10px;">
-                                ${todayPrepCount}/${subRecipes.length} Done
-                            </span>
+                            <div style="display: flex; align-items: center; gap: 6px;">
+                                <span style="font-size: 11px; font-weight: 800; color: #166534; background: #DCFCE7; padding: 3px 8px; border-radius: 10px;">
+                                    ${todayPrepCount}/${subRecipes.length} Done
+                                </span>
+                                <button type="button" class="btn btn-primary" onclick="window.culinaryInventory.openSubRecipeModal()" title="Add Morning Prep Base" aria-label="Add Morning Prep Base" style="width: 26px; height: 26px; padding: 0; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center;">
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                                </button>
+                            </div>
                         </div>
 
                         <!-- Progress Bar -->
@@ -996,17 +1295,32 @@
                     <div style="width: 52px; height: 52px; border-radius: 14px; background: var(--mint-bg); color: var(--em-dark); display: inline-flex; align-items: center; justify-content: center; margin-bottom: 12px;">
                         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c2 4 4 6 4 9a4 4 0 0 1-8 0c0-3 2-5 4-9z"/><path d="M4 14h16v3a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z"/></svg>
                     </div>
-                    <h3 style="font-size: 15.5px; font-weight: 800; color: var(--ink); margin: 0 0 6px 0;">No morning prep batches configured</h3>
-                    <p style="font-size: 12px; color: var(--muted); max-width: 360px; margin: 0 auto 16px auto; line-height: 1.5;">
-                        Add raw ingredients first to track bulk sauces, gravies, and daily kitchen prep yields automatically.
+                    <h3 style="font-size: 15.5px; font-weight: 800; color: var(--ink); margin: 0 0 6px 0;">No morning prep bases configured</h3>
+                    <p style="font-size: 12px; color: var(--muted); max-width: 390px; margin: 0 auto 16px auto; line-height: 1.5;">
+                        Create bulk gravies, sauces, mocktail bases, or marinades made from Raw Stock. Tap Produce 1x each morning to deduct raw ingredients and track prep stock automatically.
                     </p>
-                    <button type="button" class="btn btn-outline" onclick="switchInventoryHubTab('raw_stock')" style="padding: 9px 16px; border-radius: 12px; font-weight: 700;">
-                        <span>Manage Raw Stock</span>
-                    </button>
+                    <div style="display: inline-flex; gap: 10px; flex-wrap: wrap; justify-content: center;">
+                        <button type="button" class="btn btn-primary" onclick="window.culinaryInventory.openSubRecipeModal()" style="padding: 10px 18px; border-radius: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 7px;">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                            <span>Add Morning Prep</span>
+                        </button>
+                        <button type="button" class="btn btn-outline" onclick="switchInventoryHubTab('raw_stock')" style="padding: 9px 16px; border-radius: 12px; font-weight: 700;">
+                            <span>Manage Raw Stock</span>
+                        </button>
+                    </div>
                 </div>
             `;
             return;
         }
+
+        const filteredSubs = subRecipes.filter(sub => {
+            const cur = Number(sub.current_stock || 0);
+            const min = Number(sub.min_threshold || 0);
+            if (morningPrepStatusFilter === 'out') return cur <= 0;
+            if (morningPrepStatusFilter === 'low') return cur > 0 && cur <= min;
+            if (morningPrepStatusFilter === 'instock') return cur > min;
+            return true;
+        });
 
         targetContainer.innerHTML = `
             <div style="margin-bottom: 24px;">
@@ -1015,13 +1329,17 @@
                     <div>
                         <h3 style="margin: 0; font-size: 18px; font-weight: 800; color: #143832; display: flex; align-items: center; gap: 8px;">
                             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2c2 4 4 6 4 9a4 4 0 0 1-8 0c0-3 2-5 4-9z"/><path d="M4 14h16v3a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z"/></svg>
-                            <span>Morning Commissary Batching &amp; Semi-Finished Bases</span>
+                            <span>Morning Prep &amp; Semi-Finished Bases</span>
                         </h3>
                         <p style="margin: 4px 0 0 0; font-size: 12.5px; color: var(--text-muted);">
-                            Cooks execute bulk base production in 1 tap. System validates ingredient availability, deducts exact raw materials, credits sub-recipe stock, and logs batch history.
+                            Prepare gravies, sauces &amp; mocktail bases from raw stock in 1 tap. Deducts exact raw ingredients and credits prep stock.
                         </p>
                     </div>
-                    <div style="display: flex; gap: 8px;">
+                    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                        <button type="button" class="btn btn-primary" onclick="window.culinaryInventory.openSubRecipeModal()" style="font-size: 11.5px; padding: 7px 14px; border-radius: 14px; font-weight: 700; display: inline-flex; align-items: center; gap: 5px;">
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                            <span>Add Morning Prep</span>
+                        </button>
                         <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.init()" style="font-size: 11px; padding: 6px 12px; border-radius: 14px; display: inline-flex; align-items: center; gap: 4px;">
                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
                             <span>Refresh Stock</span>
@@ -1030,9 +1348,16 @@
                 </div>
 
                 <!-- Batching Cards Grid -->
+                ${filteredSubs.length === 0 ? `
+                    <div style="padding: 28px; text-align: center; background: #FFFFFF; border: 1.5px dashed var(--border); border-radius: 14px; color: var(--text-muted); font-size: 12.5px;">
+                        No morning prep bases match the selected status filter.
+                        <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.filterRawStockCategory('all')" style="margin-left: 8px; font-size: 11px; padding: 4px 10px; border-radius: 10px;">Show All</button>
+                    </div>
+                ` : `
                 <div class="inv-batch-grid">
-                    ${subRecipes.map(sub => {
-                        const isLow = sub.current_stock <= sub.min_threshold;
+                    ${filteredSubs.map(sub => {
+                        const isOut = Number(sub.current_stock || 0) <= 0;
+                        const isLow = !isOut && Number(sub.current_stock || 0) <= Number(sub.min_threshold || 0);
                         const ingredientsList = sub.ingredients || [];
 
                         // Shortage analysis
@@ -1040,58 +1365,65 @@
                         let liveBatchRawCost = 0;
                         ingredientsList.forEach(ing => {
                             const rm = rawMaterials.find(m => m.id === ing.material_id);
-                            const avail = rm ? rm.current_stock : 0;
-                            const rate = rm ? rm.cost_per_unit : 0;
-                            liveBatchRawCost += ing.quantity * rate;
-                            if (avail < ing.quantity) {
+                            const avail = rm ? Number(rm.current_stock || 0) : 0;
+                            const rate = rm ? Number(rm.cost_per_unit || 0) : 0;
+                            liveBatchRawCost += Number(ing.quantity || 0) * rate;
+                            if (avail < Number(ing.quantity || 0)) {
                                 shortages.push({
                                     name: rm ? rm.name : ing.material_id,
                                     needed: ing.quantity,
                                     available: avail,
-                                    short: Math.round((ing.quantity - avail) * 10) / 10,
-                                    unit: ing.unit
+                                    short: Math.round((Number(ing.quantity || 0) - avail) * 100) / 100,
+                                    unit: ing.unit || (rm ? rm.consumption_unit : '')
                                 });
                             }
                         });
 
                         const hasShortage = shortages.length > 0;
-                        const liveUnitCost = sub.yield_quantity > 0 ? (liveBatchRawCost / sub.yield_quantity).toFixed(2) : (sub.unit_production_cost || 100);
+                        const liveUnitCost = sub.yield_quantity > 0 ? (liveBatchRawCost / sub.yield_quantity).toFixed(2) : Number(sub.unit_production_cost || 0).toFixed(2);
 
                         return `
                             <div class="inv-batch-card">
-                                <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px;">
-                                    <div>
+                                <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px; gap: 8px;">
+                                    <div style="min-width: 0;">
                                         <span style="font-size: 10px; font-weight: 800; text-transform: uppercase; color: #143832; background: #E6F4EA; padding: 2px 8px; border-radius: 8px;">
-                                            Semi-Finished Base
+                                            ${_escHtml(sub.category || 'Semi-Finished Base')}
                                         </span>
-                                        <div style="font-size: 16px; font-weight: 800; color: var(--text-dark); margin-top: 4px;">${escapeHtml(sub.name)}</div>
-                                        <div style="font-size: 10.5px; color: var(--text-muted); font-family: monospace;">${escapeHtml(sub.id)}</div>
+                                        <div style="font-size: 16px; font-weight: 800; color: var(--text-dark); margin-top: 4px;">${_escHtml(sub.name)}</div>
+                                        <div style="font-size: 10.5px; color: var(--text-muted); font-family: monospace;">${_escHtml(sub.id)}</div>
                                     </div>
-                                    <div style="text-align: right;">
-                                        <div style="font-size: 20px; font-weight: 800; color: ${isLow ? 'var(--danger)' : '#143832'};">
-                                            ${sub.current_stock} <span style="font-size: 11px;">${escapeHtml(sub.yield_unit)}</span>
+                                    <div style="text-align: right; flex-shrink: 0;">
+                                        <div style="font-size: 20px; font-weight: 800; color: ${isOut ? 'var(--danger)' : (isLow ? '#D97706' : '#143832')};">
+                                            ${Number(sub.current_stock || 0)} <span style="font-size: 11px;">${_escHtml(sub.yield_unit)}</span>
                                         </div>
-                                        <div style="font-size: 10px; color: var(--text-muted);">Safety Min: ${sub.min_threshold} ${escapeHtml(sub.yield_unit)}</div>
+                                        <div style="font-size: 10px; color: var(--text-muted);">Safety Min: ${Number(sub.min_threshold || 0)} ${_escHtml(sub.yield_unit)}</div>
+                                        <div style="display: inline-flex; gap: 4px; margin-top: 6px;">
+                                            <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openSubRecipeModal('${_escJs(sub.id)}')" style="font-size: 10px; padding: 3px 8px; border-radius: 8px;">Edit</button>
+                                            <button type="button" class="btn btn-outline inv-btn-danger-outline" onclick="window.culinaryInventory.deleteSubRecipe('${_escJs(sub.id)}')" style="font-size: 10px; padding: 3px 7px; border-radius: 8px;" title="Delete Prep Base" aria-label="Delete Prep Base">
+                                                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                                            </button>
+                                        </div>
                                     </div>
                                 </div>
 
                                 <!-- Ingredient Composition Box -->
                                 <div class="inv-ingredient-box">
                                     <div style="font-size: 11px; font-weight: 800; color: #143832; margin-bottom: 6px; text-transform: uppercase; display: flex; justify-content: space-between;">
-                                        <span>Composition for ${sub.yield_quantity} ${escapeHtml(sub.yield_unit)} Batch:</span>
+                                        <span>Composition for ${Number(sub.yield_quantity || 0)} ${_escHtml(sub.yield_unit)} Batch:</span>
                                         <span>Stock Status</span>
                                     </div>
                                     <div style="max-height: 120px; overflow-y: auto; font-size: 11px;">
-                                        ${ingredientsList.map(ing => {
+                                        ${ingredientsList.length === 0 ? `<div style="color: var(--text-muted); padding: 4px 0;">No raw ingredients mapped yet. Tap Edit to add.</div>` : ingredientsList.map(ing => {
                                             const rm = rawMaterials.find(m => m.id === ing.material_id);
-                                            const avail = rm ? rm.current_stock : 0;
-                                            const isIngShort = avail < ing.quantity;
+                                            const avail = rm ? Number(rm.current_stock || 0) : 0;
+                                            const isIngShort = avail < Number(ing.quantity || 0);
+                                            const unitText = ing.unit || (rm ? rm.consumption_unit : '');
                                             return `
                                                 <div style="display: flex; justify-content: space-between; align-items: center; padding: 3px 0; border-bottom: 1px dashed rgba(0,0,0,0.05);">
-                                                    <span style="color: var(--text-dark);">${escapeHtml(rm ? rm.name : ing.material_id)}: <strong>${ing.quantity} ${escapeHtml(ing.unit)}</strong></span>
+                                                    <span style="color: var(--text-dark);">${_escHtml(rm ? rm.name : (ing.name || ing.material_id))}: <strong>${Number(ing.quantity || 0)} ${_escHtml(unitText)}</strong></span>
                                                     ${isIngShort
-                                                        ? `<span class="batch-shortage-badge">Short by ${(ing.quantity - avail).toFixed(1)} ${escapeHtml(ing.unit)}</span>`
-                                                        : `<span style="color: #166534; font-weight: 700; font-size: 10.5px;">✓ In Stock (${avail} ${escapeHtml(ing.unit)})</span>`
+                                                        ? `<span class="batch-shortage-badge">Short by ${(Number(ing.quantity || 0) - avail).toFixed(2)} ${_escHtml(unitText)}</span>`
+                                                        : `<span style="color: #166534; font-weight: 700; font-size: 10.5px;">In Stock (${avail} ${_escHtml(unitText)})</span>`
                                                     }
                                                 </div>
                                             `;
@@ -1101,18 +1433,18 @@
 
                                 ${hasShortage ? `
                                     <div style="margin-bottom: 12px; padding: 8px 12px; background: #FEF2F2; border: 1px solid #FCA5A5; border-radius: 8px; font-size: 11px; color: #991B1B; line-height: 1.4;">
-                                        <strong>⚠️ Shortage Alert:</strong> Insufficient raw ingredients (${shortages.map(s => `${_escHtml(s.name)} short by ${_escHtml(s.short)} ${_escHtml(s.unit)}`).join(', ')}). Restock before batching.
+                                        <strong>Shortage Alert:</strong> Insufficient raw ingredients (${shortages.map(s => `${_escHtml(s.name)} short by ${_escHtml(s.short)} ${_escHtml(s.unit)}`).join(', ')}). Restock before batching.
                                     </div>
                                 ` : ''}
 
                                 <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 12px; padding-top: 10px; border-top: 1px solid #F1F5F9; flex-wrap: wrap; gap: 8px;">
                                     <div style="font-size: 11.5px; color: var(--text-muted);">
-                                        Unit Prep Cost: <strong style="color: #143832; font-size: 13px;">₹ ${liveUnitCost} / ${escapeHtml(sub.yield_unit)}</strong>
+                                        Unit Prep Cost: <strong style="color: #143832; font-size: 13px;">₹ ${liveUnitCost} / ${_escHtml(sub.yield_unit)}</strong>
                                     </div>
-                                    <div style="display: inline-flex; gap: 6px;">
-                                        <button type="button" class="inv-batch-btn" ${hasShortage ? 'disabled' : ''} onclick="window.culinaryInventory.produceMorningBatch('${_escJs(sub.id)}', 1.0)">
+                                    <div style="display: inline-flex; gap: 6px; flex-wrap: wrap;">
+                                        <button type="button" class="inv-batch-btn" style="width: auto; padding: 7px 12px; font-size: 11.5px;" ${hasShortage ? 'disabled' : ''} onclick="window.culinaryInventory.produceMorningBatch('${_escJs(sub.id)}', 1.0)">
                                             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 2c2 4 4 6 4 9a4 4 0 0 1-8 0c0-3 2-5 4-9z"/><path d="M4 14h16v3a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z"/></svg>
-                                            <span>Produce 1x (${sub.yield_quantity} ${escapeHtml(sub.yield_unit)})</span>
+                                            <span>Produce 1x (${sub.yield_quantity} ${_escHtml(sub.yield_unit)})</span>
                                         </button>
                                         <button type="button" class="btn btn-outline" ${hasShortage ? 'disabled' : ''} onclick="window.culinaryInventory.produceMorningBatch('${_escJs(sub.id)}', 2.0)" style="font-size: 11px; padding: 6px 10px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;">
                                             <span>2x Batch</span>
@@ -1126,6 +1458,7 @@
                         `;
                     }).join('')}
                 </div>
+                `}
 
                 <!-- Commissary Production Batch History Log -->
                 <div style="margin-top: 24px; background: #FFFFFF; border: 1.5px solid var(--border); border-radius: 16px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.03);">
@@ -1377,37 +1710,41 @@
             }));
         }
 
-        return menuList.map(item => {
-            const recipe = findRecipeForDish(item.id, item.name);
-            return {
-                id: item.id,
-                name: item.name,
-                category: item.category || 'General',
-                price: item.price || 0,
-                image: item.image || item.image_url || '',
-                recipe: recipe
-            };
-        });
+        return menuList
+            .filter(item => item && !item.isDeleted && item.is_active !== false)
+            .map(item => {
+                const recipe = findRecipeForDish(item.id, item.name);
+                return {
+                    id: item.id,
+                    name: item.name,
+                    category: item.category || 'General',
+                    price: Number(item.price || 0) || 0,
+                    image: item.image || item.image_url || '',
+                    trackStock: Boolean(item.trackStock),
+                    stock: Number(item.stockQty ?? item.stock ?? 0) || 0,
+                    minStock: Number(item.minStock ?? item.lowStockThreshold ?? 5) || 0,
+                    recipe: recipe
+                };
+            });
     }
 
     function findRecipeForDish(itemId, dishName) {
-        const strId = String(itemId);
+        const strId = itemId !== undefined && itemId !== null ? String(itemId).trim() : '';
         const nameClean = (dishName || '').toLowerCase().trim();
 
-        // 1. By menu_item_id or id
-        let rec = recipes.find(r => String(r.menu_item_id) === strId || String(r.id) === strId);
-        if (rec) return rec;
+        // 1. By exact menu_item_id or recipe id
+        if (strId) {
+            const byId = recipes.find(r => String(r.menu_item_id ?? '') === strId || String(r.id ?? '') === strId);
+            if (byId) return byId;
+        }
 
-        // 2. By exact dish name
-        rec = recipes.find(r => (r.dish_name || '').toLowerCase().trim() === nameClean);
-        if (rec) return rec;
+        // 2. By exact non-empty dish name (never partial substring match to prevent false collisions!)
+        if (nameClean) {
+            const byName = recipes.find(r => (r.dish_name || '').toLowerCase().trim() === nameClean);
+            if (byName) return byName;
+        }
 
-        // 3. By partial match
-        rec = recipes.find(r => {
-            const rName = (r.dish_name || '').toLowerCase().trim();
-            return nameClean.includes(rName) || rName.includes(nameClean);
-        });
-        return rec || null;
+        return null;
     }
 
     function renderRtrTrackerTab(container) {
@@ -1918,6 +2255,7 @@
         try {
             localStorage.setItem('billnaw_culinary_recipes', JSON.stringify(recipes));
         } catch (e) {}
+        _writeCachedHasRecipes(true);
 
         closeDishRecipeModal();
         renderActiveSubTab();
@@ -1930,90 +2268,27 @@
     }
 
     async function registerNewDishRecipe(dish) {
-        if (!dish || !dish.name) return;
-        const strId = String(dish.id);
-        const dishNameClean = dish.name.trim();
+        if (!dish || !dish.name) return null;
+        const strId = String(dish.id ?? '').trim();
+        const dishNameClean = String(dish.name).trim();
 
-        // 1. Check if recipe already exists for this dish
-        const existing = recipes.find(r => String(r.menu_item_id) === strId || (r.dish_name && r.dish_name.toLowerCase() === dishNameClean.toLowerCase()));
-        if (existing) {
-            existing.menu_item_id = strId;
-            existing.dish_name = dishNameClean;
-            if (dish.price) existing.selling_price = dish.price;
-            if (dish.category) existing.menu_category = dish.category;
-            renderActiveSubTab();
-            return existing;
+        // Zero-load policy: portion mapping is explicit & optional via Dish Picker.
+        // Only sync metadata (name/price/category) if this dish ALREADY has a mapped recipe; NEVER auto-create phantom recipes!
+        const existing = recipes.find(r =>
+            (strId && String(r.menu_item_id ?? '') === strId) ||
+            (r.dish_name && r.dish_name.toLowerCase().trim() === dishNameClean.toLowerCase())
+        );
+        if (!existing) {
+            return null;
         }
-
-        // 2. Fetch intelligent culinary auto-fill ratios
-        let fill = null;
-        try {
-            const afRes = await fetch(`/api/inventory/auto-fill?dish_name=${encodeURIComponent(dishNameClean)}&category=${encodeURIComponent(dish.category || '')}`).then(r => r.json());
-            if (afRes && afRes.auto_fill) fill = afRes.auto_fill;
-        } catch(e) {}
-
-        const gravyId = fill?.gravy_id || '';
-        const gravyQty = fill?.gravy_qty || 0;
-        const oilQty = (fill && fill.oil_qty !== undefined) ? fill.oil_qty : 0.02;
-        const proteinId = fill?.protein_id || '';
-        const proteinQty = fill?.protein_qty || 0;
-        const veggieQty = fill?.veggie_qty || 0;
-        const flourId = fill?.flour_id || 'RM-MAIDA';
-        const flourQty = fill?.flour_qty || 0;
-        const butterQty = fill?.butter_qty || 0;
-
-        const payload = {
-            id: 'REC-' + dishNameClean.toUpperCase().replace(/[^A-Z0-9]/g, '-').slice(0, 16) + '-' + Date.now().toString().slice(-4),
-            menu_item_id: strId,
-            dish_name: dishNameClean,
-            menu_category: dish.category || 'Main Course',
-            selling_price: dish.price || 0,
-            gravy_id: gravyId,
-            gravy_qty: gravyQty,
-            oil_qty: oilQty,
-            protein_id: proteinId,
-            protein_qty: proteinQty,
-            veggie_qty: veggieQty,
-            flour_id: flourId,
-            flour_qty: flourQty,
-            butter_qty: butterQty
-        };
-
-        try {
-            const res = await fetch('/api/inventory/recipes', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            }).then(r => r.json());
-            if (res && res.recipe) {
-                recipes.push(res.recipe);
-            }
-        } catch(e) {
-            const comps = [];
-            if (gravyId && gravyQty > 0) comps.push({ type: 'sub_recipe', id: gravyId, exact_quantity: gravyQty, unit: 'Litre' });
-            if (oilQty > 0) comps.push({ type: 'raw', id: 'RM-OIL', exact_quantity: oilQty, unit: 'Litre' });
-            if (proteinId && proteinQty > 0) comps.push({ type: 'raw', id: proteinId, exact_quantity: proteinQty, unit: 'kg' });
-            if (veggieQty > 0) comps.push({ type: 'raw', id: 'RM-ONION', exact_quantity: veggieQty, unit: 'kg' });
-            if (flourQty > 0) comps.push({ type: 'raw', id: flourId, exact_quantity: flourQty, unit: 'kg' });
-            if (butterQty > 0) comps.push({ type: 'raw', id: 'RM-BUTTER', exact_quantity: butterQty, unit: 'kg' });
-
-            const localRecipe = {
-                id: payload.id,
-                menu_item_id: payload.menu_item_id,
-                dish_name: payload.dish_name,
-                menu_category: payload.menu_category,
-                selling_price: payload.selling_price,
-                components: comps
-            };
-            recipes.push(localRecipe);
-        }
-
-        try {
-            localStorage.setItem('billnaw_culinary_recipes', JSON.stringify(recipes));
-        } catch (e) {}
-
+        existing.menu_item_id = strId || existing.menu_item_id;
+        existing.dish_name = dishNameClean;
+        if (dish.price !== undefined && Number.isFinite(Number(dish.price))) existing.selling_price = Number(dish.price);
+        if (dish.category) existing.menu_category = dish.category;
+        persistLocalSnapshot();
+        renderActiveHubTab();
         renderActiveSubTab();
-        return payload;
+        return existing;
     }
 
     // --- ITEM ALERT MODAL CONTROLLER ---
@@ -2396,75 +2671,147 @@
         `;
     }
 
+    function _renderUnmappedTrackedDishesSection(unmappedTracked, activeFilter) {
+        if (!Array.isArray(unmappedTracked) || unmappedTracked.length === 0) return '';
+        const filtered = unmappedTracked.filter(item => {
+            const isOut = item.stock <= 0;
+            const isLow = !isOut && item.stock <= item.minStock;
+            if (activeFilter === 'out') return isOut;
+            if (activeFilter === 'low') return isLow;
+            if (activeFilter === 'instock') return !isOut && !isLow;
+            return true;
+        });
+        if (filtered.length === 0) return '';
+        return `
+            <div style="margin-top: 20px; background: #FFFFFF; border: 1.5px solid var(--border); border-radius: 16px; overflow: hidden;">
+                <div style="padding: 13px 18px; border-bottom: 1px solid var(--border); background: #FAF7F4; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                    <div>
+                        <div style="font-size: 14px; font-weight: 800; color: #143832; display: flex; align-items: center; gap: 8px;">
+                            <span>Menu Direct-Stock Dishes</span>
+                            <span class="inv-menu-stock-pill">Portion Optional</span>
+                        </div>
+                        <div style="font-size: 11.5px; color: var(--text-muted); margin-top: 2px;">
+                            Tracked via Menu stock counter without a portion recipe. Configure portions only if you want automatic Raw Stock deduction.
+                        </div>
+                    </div>
+                    <span style="font-size: 11px; font-weight: 700; color: #475569;">${filtered.length} Dishes</span>
+                </div>
+                <div class="inv-direct-stock-grid">
+                    ${filtered.map(item => {
+                        const isOut = item.stock <= 0;
+                        const isLow = !isOut && item.stock <= item.minStock;
+                        const badgeHtml = isOut
+                            ? `<span class="inv-badge-out">Out</span>`
+                            : (isLow ? `<span class="inv-badge-low">Low</span>` : `<span class="inv-badge-instock">In Stock</span>`);
+                        return `
+                            <div class="inv-direct-stock-card">
+                                <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;">
+                                    <div style="min-width: 0;">
+                                        <div style="font-size: 13.5px; font-weight: 800; color: var(--text-dark); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${_escHtml(item.name)}</div>
+                                        <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">${_escHtml(item.category)} • ₹ ${item.price}</div>
+                                    </div>
+                                    ${badgeHtml}
+                                </div>
+                                <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); gap: 8px;">
+                                    <span style="font-size: 12px; font-weight: 700; color: ${isOut ? '#DC2626' : (isLow ? '#D97706' : '#143832')};">Stock: ${item.stock} (Min ${item.minStock})</span>
+                                    <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openRecipeDetailModal('${_escJs(item.id)}')" style="font-size: 10.5px; padding: 4px 9px; border-radius: 10px;">
+                                        <span>Configure Portions</span>
+                                    </button>
+                                </div>
+                            </div>
+                        `;
+                    }).join('')}
+                </div>
+            </div>
+        `;
+    }
+
     // --- TAB 3: LIVE FOOD COSTING & MARGIN ANALYSIS ---
     function renderDishCostingTab(container) {
         const targetContainer = (container && container.nodeType) ? container : document.getElementById('invTabDishCosting');
         if (!targetContainer) return;
 
+        const allDishes = typeof getAllMenuDishes === 'function' ? getAllMenuDishes() : [];
+        const menuTracked = _getMenuTrackedItems();
+        const unmappedMenuTracked = menuTracked.filter(item => !findRecipeForDish(item.id, item.name));
+
         if (recipes.length === 0) {
-            const firstMenuDish = (typeof getAllMenuDishes === 'function' ? getAllMenuDishes()[0] : null);
+            const unmappedHtml = _renderUnmappedTrackedDishesSection(unmappedMenuTracked, dishCostingStatusFilter);
             targetContainer.innerHTML = `
                 <div class="empty-recipe-state" style="padding: 36px 20px; text-align: center; background: var(--surface); border: 1.5px dashed var(--border); border-radius: 18px; margin: 12px 0;">
                     <div style="width: 52px; height: 52px; border-radius: 14px; background: var(--mint-bg); color: var(--em-dark); display: inline-flex; align-items: center; justify-content: center; margin-bottom: 12px;">
                         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1-2.5-2.5Z"/><path d="M6 6h10"/><path d="M6 10h10"/></svg>
                     </div>
                     <h3 style="font-size: 15.5px; font-weight: 800; color: var(--ink); margin: 0 0 6px 0;">No dish recipes configured</h3>
-                    <p style="font-size: 12px; color: var(--muted); max-width: 360px; margin: 0 auto 16px auto; line-height: 1.5;">
-                        Map your menu items to raw ingredients to calculate live food cost, margin %, and automate stock deductions per order.
+                    <p style="font-size: 12px; color: var(--muted); max-width: 390px; margin: 0 auto 16px auto; line-height: 1.5;">
+                        Map menu items to raw stock or morning prep bases to calculate live food cost and deduct raw ingredients automatically. Portion mapping is completely optional.
                     </p>
-                    ${firstMenuDish ? `
-                    <button type="button" class="btn btn-primary" onclick="window.culinaryInventory.openRecipeDetailModal('${_escJs(firstMenuDish.id)}')" style="padding: 10px 18px; border-radius: 12px; font-weight: 700;">
+                    ${allDishes.length > 0 ? `
+                    <button type="button" class="btn btn-primary" onclick="window.culinaryInventory.openDishPickerModal()" style="padding: 10px 18px; border-radius: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 7px;">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                         <span>Map First Dish Recipe</span>
                     </button>` : `
                     <button type="button" class="btn btn-outline" onclick="switchTab('menu')" style="padding: 9px 16px; border-radius: 12px; font-weight: 700;">
                         <span>Open Menu Manager</span>
                     </button>`}
                 </div>
+                ${unmappedHtml}
             `;
             return;
         }
 
-        // Calculate live dish costing for all recipes
+        // Calculate live dish costing for all recipes (filtered by KPI status if active)
         const costingData = recipes.map(recipe => {
-            let foodCost = 0;
+            const yieldQty = Math.max(1, Number(recipe.yield_quantity || 1));
+            let batchCost = 0;
             const compsBreakdown = (recipe.components || []).map(comp => {
                 let unitCost = 0;
                 let compName = comp.name || comp.id;
-                if (comp.type === 'sub_recipe') {
+                let compUnit = comp.unit || '';
+                if (comp.type === 'sub_recipe' || (comp.id && String(comp.id).startsWith('SUB-'))) {
                     const sub = subRecipes.find(s => s.id === comp.id);
                     if (sub) {
                         compName = sub.name;
-                        unitCost = sub.unit_production_cost || 100;
+                        unitCost = Number(sub.unit_production_cost || 0);
+                        if (!compUnit) compUnit = sub.yield_unit || 'Litre';
                     }
                 } else {
                     const rm = rawMaterials.find(m => m.id === comp.id);
                     if (rm) {
                         compName = rm.name;
-                        unitCost = rm.cost_per_unit || 50;
+                        unitCost = Number(rm.cost_per_unit || 0);
+                        if (!compUnit) compUnit = rm.consumption_unit || rm.purchase_unit || 'kg';
                     }
                 }
-                const compCost = Math.round(comp.exact_quantity * unitCost * 100) / 100;
-                foodCost += compCost;
+                const qty = Number(comp.exact_quantity ?? comp.quantity ?? 0);
+                const compCost = Math.round(qty * unitCost * 100) / 100;
+                batchCost += compCost;
                 return {
                     ...comp,
                     name: compName,
+                    unit: compUnit || 'units',
+                    exact_quantity: qty,
                     unit_cost: unitCost,
                     component_cost: compCost
                 };
             });
 
-            foodCost = Math.round(foodCost * 100) / 100;
-            const sellingPrice = recipe.selling_price || 100;
+            const foodCost = Math.round((batchCost / yieldQty) * 100) / 100;
+            const sellingPrice = Number(recipe.selling_price || 0);
             const grossProfit = Math.round((sellingPrice - foodCost) * 100) / 100;
             const grossMarginPct = sellingPrice > 0 ? Math.round(((sellingPrice - foodCost) / sellingPrice) * 1000) / 10 : 0;
+            const stockStatus = _evaluateRecipeStockStatus(recipe);
 
-            // Find corresponding dish image
+            // Find corresponding dish image & menu id
             let dishImg = (recipe.image || recipe.image_url || '');
-            if (!dishImg && typeof getAllMenuDishes === 'function') {
-                const dishes = getAllMenuDishes();
-                const matched = dishes.find(d => String(d.id) === String(recipe.menu_item_id) || (d.name && recipe.dish_name && d.name.toLowerCase().trim() === recipe.dish_name.toLowerCase().trim()));
-                if (matched && (matched.image || matched.image_url)) {
-                    dishImg = matched.image || matched.image_url;
+            let resolvedMenuId = recipe.menu_item_id || '';
+            if (allDishes.length > 0) {
+                const matched = allDishes.find(d => String(d.id) === String(recipe.menu_item_id) || (d.name && recipe.dish_name && d.name.toLowerCase().trim() === recipe.dish_name.toLowerCase().trim()));
+                if (matched) {
+                    if (!resolvedMenuId) resolvedMenuId = matched.id;
+                    if (!dishImg && (matched.image || matched.image_url)) {
+                        dishImg = matched.image || matched.image_url;
+                    }
                 }
             }
             if (!dishImg && typeof getCuratedFoodPhoto === 'function') {
@@ -2476,15 +2823,21 @@
 
             return {
                 recipe_id: recipe.id,
+                menu_item_id: resolvedMenuId || recipe.id,
                 dish_name: recipe.dish_name,
                 category: recipe.menu_category || 'Main Course',
+                yield_quantity: yieldQty,
                 selling_price: sellingPrice,
                 food_cost: foodCost,
                 gross_profit: grossProfit,
                 gross_margin_pct: grossMarginPct,
+                stock_status: stockStatus,
                 components: compsBreakdown,
                 image: dishImg
             };
+        }).filter(c => {
+            if (dishCostingStatusFilter === 'all') return true;
+            return c.stock_status === dishCostingStatusFilter;
         });
 
         targetContainer.innerHTML = `
@@ -2494,16 +2847,22 @@
                     <div>
                         <h3 style="margin: 0; font-size: 18px; font-weight: 800; color: #143832; display: flex; align-items: center; gap: 8px;">
                             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="20" x2="12" y2="10"/><line x1="18" y1="20" x2="18" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
-                            <span>Live Food Costing &amp; Real-Time Margin Simulator</span>
+                            <span>Dish Recipes &amp; Portion Costing</span>
                         </h3>
                         <p style="margin: 4px 0 0 0; font-size: 12.5px; color: var(--text-muted);">
-                            Portion mapping, dynamic food cost rollups, and real-time gross margin recalculation on wholesale commodity price shifts.
+                            Raw stock deducts automatically ONLY for dishes mapped below. Add, edit portions, or remove any recipe anytime.
                         </p>
                     </div>
-                    <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.refreshCosting()" style="font-size: 11px; padding: 6px 14px; border-radius: 16px; display: inline-flex; align-items: center; gap: 6px;">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-                        <span>Recalculate Margins</span>
-                    </button>
+                    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                        <button type="button" class="btn btn-primary" onclick="window.culinaryInventory.openDishPickerModal()" style="font-size: 11.5px; padding: 7px 14px; border-radius: 16px; font-weight: 700; display: inline-flex; align-items: center; gap: 5px;">
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                            <span>Add Dish Recipe</span>
+                        </button>
+                        <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.refreshCosting()" style="font-size: 11px; padding: 6px 14px; border-radius: 16px; display: inline-flex; align-items: center; gap: 6px;">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+                            <span>Recalculate Margins</span>
+                        </button>
+                    </div>
                 </div>
 
                 <!-- Rapid Market Price Fluctuation Simulator Card -->
@@ -2567,7 +2926,14 @@
                                 </tr>
                             </thead>
                             <tbody>
-                                ${costingData.map(c => {
+                                ${costingData.length === 0 ? `
+                                    <tr>
+                                        <td colspan="8" style="text-align: center; padding: 24px; color: var(--text-muted); font-size: 12.5px;">
+                                            No dish recipes match the selected KPI filter.
+                                            <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.filterRawStockCategory('all')" style="margin-left: 8px; font-size: 11px; padding: 4px 10px; border-radius: 10px;">Show All</button>
+                                        </td>
+                                    </tr>
+                                ` : costingData.map(c => {
                                     const isOptimal = c.gross_margin_pct >= 65;
                                     const isModerate = !isOptimal && c.gross_margin_pct >= 50;
                                     const badgeHtml = isOptimal
@@ -2589,10 +2955,15 @@
                                             <td style="font-weight: 800; font-size: 13.5px; color: #0F172A;">${c.gross_margin_pct.toFixed(1)}%</td>
                                             <td>${badgeHtml}</td>
                                             <td style="text-align: right;">
-                                                <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openDishRecipeModal('${_escJs(c.recipe_id)}')" style="font-size: 11px; padding: 4px 10px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;">
-                                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
-                                                    <span>Configure</span>
-                                                </button>
+                                                <div style="display: inline-flex; gap: 5px; align-items: center; justify-content: flex-end;">
+                                                    <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openRecipeDetailModal('${_escJs(c.menu_item_id || c.recipe_id)}')" style="font-size: 11px; padding: 4px 10px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;">
+                                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                                                        <span>Configure</span>
+                                                    </button>
+                                                    <button type="button" class="btn btn-outline inv-btn-danger-outline" onclick="window.culinaryInventory.deleteDishRecipe('${_escJs(c.recipe_id)}', '${_escJs(c.dish_name)}')" style="font-size: 11px; padding: 4px 8px; border-radius: 12px; display: inline-flex; align-items: center;" title="Delete Recipe" aria-label="Delete Recipe">
+                                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                                                    </button>
+                                                </div>
                                             </td>
                                         </tr>
                                     `;
@@ -2652,19 +3023,25 @@
                                     </div>
                                 </div>
 
-                                <div style="display: flex; justify-content: space-between; align-items: center; padding-top: 8px; border-top: 1px dashed var(--border); font-size: 11.5px;">
+                                <div style="display: flex; justify-content: space-between; align-items: center; padding-top: 8px; border-top: 1px dashed var(--border); font-size: 11.5px; gap: 6px; flex-wrap: wrap;">
                                     <div>
                                         Food Cost: <strong style="color: #DC2626;">₹ ${c.food_cost.toFixed(2)}</strong>
                                     </div>
-                                    <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openDishRecipeModal('${_escJs(c.recipe_id)}')" style="padding: 3px 9px; font-size: 11px; border-radius: 10px;">
-                                        Configure Portions
-                                    </button>
+                                    <div style="display: inline-flex; gap: 5px; align-items: center;">
+                                        <button type="button" class="btn btn-outline" onclick="window.culinaryInventory.openRecipeDetailModal('${_escJs(c.menu_item_id || c.recipe_id)}')" style="padding: 4px 9px; font-size: 11px; border-radius: 10px;">
+                                            <span>Configure Portions</span>
+                                        </button>
+                                        <button type="button" class="btn btn-outline inv-btn-danger-outline" onclick="window.culinaryInventory.deleteDishRecipe('${_escJs(c.recipe_id)}', '${_escJs(c.dish_name)}')" style="padding: 4px 8px; font-size: 11px; border-radius: 10px;" title="Delete Recipe" aria-label="Delete Recipe">
+                                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                                        </button>
+                                    </div>
                                 </div>
                             </div>
                         `;
                         }).join('')}
                     </div>
                 </div>
+                ${_renderUnmappedTrackedDishesSection(unmappedMenuTracked, dishCostingStatusFilter)}
             </div>
         `;
     }
@@ -3201,110 +3578,66 @@
         if (!order) return;
         try {
             const items = Array.isArray(order.rawItems) ? order.rawItems : (Array.isArray(order.items) ? order.items : []);
-            
-            // Immediate optimistic local deduction
+
+            // Zero-load client short-circuit: if we already know this shop has 0 dish recipes, do zero work & zero API calls!
+            if (_readCachedHasRecipes() === 'false' && recipes.length === 0) {
+                return;
+            }
+
+            // Strict recipe-only matching: deduct ONLY for menu items that have a mapped dish recipe!
+            let matchedAnyRecipe = false;
             items.forEach(cartItem => {
                 const dishName = (cartItem.name || '').toLowerCase().trim();
-                const itemId = cartItem.id ? String(cartItem.id) : null;
-                const qty = parseInt(cartItem.qty || cartItem.quantity || 1, 10);
+                const itemId = cartItem.id !== undefined && cartItem.id !== null ? String(cartItem.id).trim() : null;
+                const qty = Math.max(0, Number(cartItem.qty ?? cartItem.quantity ?? 1) || 0);
+                if (qty <= 0) return;
 
                 let rec = null;
                 if (itemId) {
-                    rec = recipes.find(r => String(r.menu_item_id) === itemId || String(r.id) === itemId);
+                    rec = recipes.find(r => String(r.menu_item_id ?? '') === itemId || String(r.id ?? '') === itemId);
                 }
-                if (!rec) {
+                if (!rec && dishName) {
                     rec = recipes.find(r => (r.dish_name || '').toLowerCase().trim() === dishName);
                 }
-                if (!rec) {
-                    rec = recipes.find(r => {
-                        const rName = (r.dish_name || '').toLowerCase().trim();
-                        return dishName.includes(rName) || rName.includes(dishName);
-                    });
-                }
 
-                if (!rec) {
-                    rec = DEFAULT_LOCAL_RECIPES.find(r => {
-                        const rName = (r.dish_name || '').toLowerCase().trim();
-                        return dishName.includes(rName) || rName.includes(dishName);
-                    });
-                }
-
-                if (rec && Array.isArray(rec.components)) {
+                if (rec && Array.isArray(rec.components) && rec.components.length > 0) {
+                    matchedAnyRecipe = true;
+                    const yieldQty = Math.max(1, Number(rec.yield_quantity || 1));
                     rec.components.forEach(comp => {
-                        const deductAmt = Math.round((comp.exact_quantity * qty) * 1000) / 1000;
-                        if (comp.type === 'sub_recipe' || (comp.id && comp.id.startsWith('SUB-'))) {
-                            let sub = subRecipes.find(s => s.id === comp.id);
-                            if (!sub && comp.id === 'SUB-GRAVY-BASE') sub = subRecipes.find(s => s.id === 'SUB-BROWN-01');
-                            if (!sub && comp.id === 'SUB-BROWN-01') sub = subRecipes.find(s => s.id === 'SUB-GRAVY-BASE');
+                        const baseQty = Number(comp.exact_quantity ?? comp.quantity ?? 0);
+                        const deductAmt = Math.round(((baseQty / yieldQty) * qty) * 1000) / 1000;
+                        if (deductAmt <= 0) return;
+                        if (comp.type === 'sub_recipe' || (comp.id && String(comp.id).startsWith('SUB-'))) {
+                            const sub = subRecipes.find(s => s.id === comp.id);
                             if (sub) {
-                                sub.current_stock = Math.max(0, Math.round((sub.current_stock - deductAmt) * 100) / 100);
+                                sub.current_stock = Math.max(0, Math.round((Number(sub.current_stock || 0) - deductAmt) * 100) / 100);
                             }
                         } else {
-                            let rm = rawMaterials.find(m => m.id === comp.id);
-                            if (!rm && comp.id === 'RM-POULTRY') rm = rawMaterials.find(m => m.id === 'RM-CHICKEN');
-                            if (!rm && comp.id === 'RM-CHICKEN') rm = rawMaterials.find(m => m.id === 'RM-POULTRY');
-                            if (!rm && comp.id === 'RM-ONION-SPICES') rm = rawMaterials.find(m => m.id === 'RM-ONION');
-                            if (!rm && comp.id === 'RM-ONION') rm = rawMaterials.find(m => m.id === 'RM-ONION-SPICES');
+                            const rm = rawMaterials.find(m => m.id === comp.id);
                             if (rm) {
-                                rm.current_stock = Math.max(0, Math.round((rm.current_stock - deductAmt) * 100) / 100);
+                                rm.current_stock = Math.max(0, Math.round((Number(rm.current_stock || 0) - deductAmt) * 100) / 100);
                             }
                         }
                     });
-                } else {
-                    // Fallback deduction for the 4 dishes
-                    if (dishName.includes('samosa')) {
-                        const m = rawMaterials.find(rm => rm.id === 'RM-MAIDA'); if (m) m.current_stock = Math.max(0, Math.round((m.current_stock - 0.04 * qty) * 100) / 100);
-                        const p = rawMaterials.find(rm => rm.id === 'RM-POTATO'); if (p) p.current_stock = Math.max(0, Math.round((p.current_stock - 0.05 * qty) * 100) / 100);
-                        const o = rawMaterials.find(rm => rm.id === 'RM-OIL'); if (o) o.current_stock = Math.max(0, Math.round((o.current_stock - 0.015 * qty) * 100) / 100);
-                    } else if (dishName.includes('tea') || dishName.includes('chai')) {
-                        const ml = rawMaterials.find(rm => rm.id === 'RM-MILK'); if (ml) ml.current_stock = Math.max(0, Math.round((ml.current_stock - 0.08 * qty) * 100) / 100);
-                        const tl = rawMaterials.find(rm => rm.id === 'RM-TEA-LEAVES'); if (tl) tl.current_stock = Math.max(0, Math.round((tl.current_stock - 0.005 * qty) * 100) / 100);
-                        const sg = rawMaterials.find(rm => rm.id === 'RM-SUGAR'); if (sg) sg.current_stock = Math.max(0, Math.round((sg.current_stock - 0.008 * qty) * 100) / 100);
-                    } else if (dishName.includes('chicken')) {
-                        const ch = rawMaterials.find(rm => rm.id === 'RM-POULTRY' || rm.id === 'RM-CHICKEN'); if (ch) ch.current_stock = Math.max(0, Math.round((ch.current_stock - 0.18 * qty) * 100) / 100);
-                        const on = rawMaterials.find(rm => rm.id === 'RM-ONION-SPICES' || rm.id === 'RM-ONION'); if (on) on.current_stock = Math.max(0, Math.round((on.current_stock - 0.05 * qty) * 100) / 100);
-                        const gr = subRecipes.find(sub => sub.id === 'SUB-GRAVY-BASE' || sub.id === 'SUB-BROWN-01'); if (gr) gr.current_stock = Math.max(0, Math.round((gr.current_stock - 0.15 * qty) * 100) / 100);
-                    } else if (dishName.includes('coke') || dishName.includes('cola')) {
-                        const cl = rawMaterials.find(rm => rm.id === 'RM-COLA'); if (cl) cl.current_stock = Math.max(0, Math.round((cl.current_stock - 1.0 * qty) * 100) / 100);
-                        const cm = rawMaterials.find(rm => rm.id === 'RM-CHAAT-MASALA'); if (cm) cm.current_stock = Math.max(0, Math.round((cm.current_stock - 0.005 * qty) * 100) / 100);
-                    } else if (dishName.includes('paneer')) {
-                        const p = rawMaterials.find(m => m.id === 'RM-PANEER'); if (p) p.current_stock = Math.max(0, Math.round((p.current_stock - 0.15 * qty) * 100) / 100);
-                        const o = rawMaterials.find(m => m.id === 'RM-OIL'); if (o) o.current_stock = Math.max(0, Math.round((o.current_stock - 0.02 * qty) * 100) / 100);
-                        const s = subRecipes.find(sub => sub.id === 'SUB-MAK-01'); if (s) s.current_stock = Math.max(0, Math.round((s.current_stock - 0.20 * qty) * 100) / 100);
-                    }
                 }
             });
 
-            // Synchronize alias pairs locally
-            const poultry = rawMaterials.find(m => m.id === 'RM-POULTRY');
-            const chicken = rawMaterials.find(m => m.id === 'RM-CHICKEN');
-            if (poultry && chicken) {
-                const minVal = Math.min(poultry.current_stock, chicken.current_stock);
-                poultry.current_stock = minVal;
-                chicken.current_stock = minVal;
-            }
-            const onions = rawMaterials.find(m => m.id === 'RM-ONION-SPICES');
-            const onion = rawMaterials.find(m => m.id === 'RM-ONION');
-            if (onions && onion) {
-                const minVal = Math.min(onions.current_stock, onion.current_stock);
-                onions.current_stock = minVal;
-                onion.current_stock = minVal;
-            }
-            const gravy = subRecipes.find(s => s.id === 'SUB-GRAVY-BASE');
-            const brown = subRecipes.find(s => s.id === 'SUB-BROWN-01');
-            if (gravy && brown) {
-                const minVal = Math.min(gravy.current_stock, brown.current_stock);
-                gravy.current_stock = minVal;
-                brown.current_stock = minVal;
+            // If we already loaded recipes locally and NONE of the ordered items have a mapped recipe, skip network call!
+            if (recipes.length > 0 && !matchedAnyRecipe) {
+                return;
             }
 
-            persistLocalSnapshot();
-            const contentArea = document.getElementById('culinarySubTabContent');
-            if (contentArea && activeSubTab === 'rtr_tracker') {
-                renderRtrTrackerTab(contentArea);
+            if (matchedAnyRecipe) {
+                persistLocalSnapshot();
+                const isInvVisible = typeof document !== 'undefined' && document.getElementById('inventory')?.classList?.contains('active');
+                if (isInvVisible) {
+                    renderActiveHubTab();
+                    renderInventoryTelemetryUI();
+                }
             }
 
-            // Sync with backend engine or queue cleanly (scoped by storeCode) when offline/locked so culinary stock never drifts silently
+            // Sync with backend engine or queue cleanly (scoped by storeCode) when offline/locked
+            let deductData = null;
             if (canDeductPosInventoryRemote()) {
                 try {
                     const deductRes = await fetch('/api/inventory/pos-deduct', {
@@ -3315,6 +3648,10 @@
                     if (!deductRes || (!deductRes.ok && (deductRes.status === 401 || deductRes.status === 408 || deductRes.status === 429 || deductRes.status >= 500))) {
                         _queuePendingPosDeduct(order);
                     } else if (deductRes.ok) {
+                        deductData = await deductRes.json().catch(() => null);
+                        if (deductData && typeof deductData.has_recipes === 'boolean') {
+                            _writeCachedHasRecipes(deductData.has_recipes);
+                        }
                         flushPendingPosDeductQueue().catch(() => {});
                     }
                 } catch (_) {
@@ -3323,7 +3660,10 @@
             } else {
                 _queuePendingPosDeduct(order);
             }
-            if (canManageInventoryRemote()) {
+
+            // Zero-load guard: NEVER fire snapshot refresh on POS checkout unless Inventory view is visibly open AND a deduction occurred
+            const isInvVisibleNow = typeof document !== 'undefined' && document.getElementById('inventory')?.classList?.contains('active');
+            if (canManageInventoryRemote() && isInvVisibleNow && !deductData?.skipped) {
                 loadAllInventoryData();
             }
         } catch (e) {
@@ -3336,12 +3676,63 @@
     // 📦 MODAL CONTROLLERS & ACTIONS
     // ============================================================
 
-    // --- 1. ADD RAW MATERIAL MODAL ---
+    // --- 1. ADD & EDIT RAW MATERIAL MODAL ---
     function openAddMaterialModal() {
         const modal = document.getElementById('invAddMaterialModal');
         if (!modal) return;
         const form = document.getElementById('invAddMaterialForm');
         if (form) form.reset();
+        const editIdEl = document.getElementById('editMatOriginalId');
+        if (editIdEl) editIdEl.value = '';
+        const idInput = document.getElementById('newMatId');
+        if (idInput) { idInput.readOnly = false; idInput.style.background = ''; }
+        const titleEl = document.getElementById('invAddMatTitle');
+        if (titleEl) titleEl.textContent = 'Add Raw Material';
+        const subEl = document.getElementById('invAddMatSubtitle');
+        if (subEl) subEl.textContent = 'Configure new ingredient, stock level & safety minimum';
+        const stockLbl = document.getElementById('invAddMatStockLabel');
+        if (stockLbl) stockLbl.textContent = 'Initial Stock';
+        const btnLbl = document.getElementById('invAddMatSubmitLabel');
+        if (btnLbl) btnLbl.textContent = 'Save Raw Material';
+        modal.style.display = 'flex';
+    }
+
+    function openEditMaterialModal(materialId) {
+        const mat = rawMaterials.find(m => m.id === materialId);
+        if (!mat) {
+            if (typeof showToast === 'function') showToast('Material not found.', 'error');
+            return;
+        }
+        const modal = document.getElementById('invAddMaterialModal');
+        if (!modal) return;
+        const editIdEl = document.getElementById('editMatOriginalId');
+        if (editIdEl) editIdEl.value = mat.id;
+        const titleEl = document.getElementById('invAddMatTitle');
+        if (titleEl) titleEl.textContent = 'Edit Raw Material';
+        const subEl = document.getElementById('invAddMatSubtitle');
+        if (subEl) subEl.textContent = `Update details, live stock level, safety min & rate for ${mat.name}`;
+        const stockLbl = document.getElementById('invAddMatStockLabel');
+        if (stockLbl) stockLbl.textContent = 'Current Stock';
+        const btnLbl = document.getElementById('invAddMatSubmitLabel');
+        if (btnLbl) btnLbl.textContent = 'Update Material';
+
+        const setVal = (elId, val) => { const el = document.getElementById(elId); if (el) el.value = val; };
+        setVal('newMatName', mat.name || '');
+        const idInput = document.getElementById('newMatId');
+        if (idInput) {
+            idInput.value = mat.id || '';
+            idInput.readOnly = true;
+            idInput.style.background = '#F1F5F9';
+        }
+        setVal('newMatCategory', mat.category || 'Produce');
+        setVal('newMatSupplier', mat.supplier || '');
+        setVal('newMatPurchaseUnit', mat.purchase_unit || 'kg');
+        setVal('newMatConsumptionUnit', mat.consumption_unit || mat.purchase_unit || 'kg');
+        setVal('newMatConversionFactor', mat.conversion_factor || 1);
+        setVal('newMatInitialStock', mat.current_stock ?? 0);
+        setVal('newMatMinThreshold', mat.min_threshold ?? 0);
+        setVal('newMatCostPerUnit', mat.cost_per_unit ?? 0);
+
         modal.style.display = 'flex';
     }
 
@@ -3377,25 +3768,26 @@
     async function submitAddMaterial() {
         const name = (document.getElementById('newMatName')?.value || '').trim();
         if (!name) {
-            if (typeof showToast === 'function') showToast('⚠️ Material name is required');
+            if (typeof showToast === 'function') showToast('Material name is required', 'warning');
             return;
         }
 
-        let id = (document.getElementById('newMatId')?.value || '').trim();
+        const editingId = (document.getElementById('editMatOriginalId')?.value || '').trim();
+        let id = editingId || (document.getElementById('newMatId')?.value || '').trim();
         if (!id) {
-            id = 'RM-' + name.toUpperCase().replace(/[^A-Z0-9]/g, '-').slice(0, 14);
+            id = 'RM-' + name.toUpperCase().replace(/[^A-Z0-9]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 14) + '-' + Date.now().toString().slice(-3);
         }
 
         const category = document.getElementById('newMatCategory')?.value || 'Produce';
         const supplier = (document.getElementById('newMatSupplier')?.value || 'Local Mandi').trim();
         const purchase_unit = document.getElementById('newMatPurchaseUnit')?.value || 'kg';
         const consumption_unit = document.getElementById('newMatConsumptionUnit')?.value || 'kg';
-        const conversion_factor = parseFloat(document.getElementById('newMatConversionFactor')?.value || '1') || 1;
-        const current_stock = parseFloat(document.getElementById('newMatInitialStock')?.value || '0') || 0;
-        const min_threshold = parseFloat(document.getElementById('newMatMinThreshold')?.value || '2') || 2;
-        const cost_per_unit = parseFloat(document.getElementById('newMatCostPerUnit')?.value || '0') || 0;
+        const conversion_factor = Math.max(0.001, parseFloat(document.getElementById('newMatConversionFactor')?.value || '1') || 1);
+        const current_stock = Math.max(0, parseFloat(document.getElementById('newMatInitialStock')?.value || '0') || 0);
+        const min_threshold = Math.max(0, parseFloat(document.getElementById('newMatMinThreshold')?.value || '0') || 0);
+        const cost_per_unit = Math.max(0, parseFloat(document.getElementById('newMatCostPerUnit')?.value || '0') || 0);
 
-        const newMaterial = {
+        const materialPayload = {
             id,
             name,
             category,
@@ -3409,29 +3801,430 @@
             unit_type: 'raw'
         };
 
-        const existingIdx = rawMaterials.findIndex(m => m.id === id);
-        if (existingIdx !== -1) {
-            rawMaterials[existingIdx] = newMaterial;
-        } else {
-            rawMaterials.unshift(newMaterial);
-        }
-
-        persistLocalSnapshot();
-
         try {
-            await fetch('/api/inventory/raw-materials', {
-                method: 'POST',
+            const url = editingId ? `/api/inventory/raw-materials/${encodeURIComponent(editingId)}` : '/api/inventory/raw-materials';
+            const method = editingId ? 'PUT' : 'POST';
+            const res = await fetch(url, {
+                method,
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(newMaterial)
+                body: JSON.stringify(materialPayload)
             });
+            const data = await res.json().catch(() => ({}));
+            if (res && !res.ok) {
+                if (typeof showToast === 'function') showToast(data?.error || 'Could not save raw material to server.', 'error');
+                return;
+            }
+            const savedMat = (data && data.material) ? data.material : materialPayload;
+            const idx = rawMaterials.findIndex(m => m.id === savedMat.id);
+            if (idx !== -1) rawMaterials[idx] = { ...rawMaterials[idx], ...savedMat };
+            else rawMaterials.unshift(savedMat);
+            persistLocalSnapshot();
         } catch (e) {
-            console.warn('[Culinary] Added material offline:', e);
+            console.warn('[Culinary] Saved raw material offline:', e);
+            const existingIdx = rawMaterials.findIndex(m => m.id === id);
+            if (existingIdx !== -1) rawMaterials[existingIdx] = { ...rawMaterials[existingIdx], ...materialPayload };
+            else rawMaterials.unshift(materialPayload);
+            persistLocalSnapshot();
         }
 
         closeAddMaterialModal();
         renderRawStockTab();
         renderInventoryTelemetryUI();
-        if (typeof showToast === 'function') showToast(`✓ Added "${name}" to raw inventory!`);
+        if (typeof showToast === 'function') {
+            showToast(editingId ? `Updated "${name}" successfully!` : `Added "${name}" to raw inventory!`);
+        }
+    }
+
+    async function deleteRawMaterial(materialId) {
+        const mat = rawMaterials.find(m => m.id === materialId);
+        if (!mat) return;
+        const ok = (typeof confirm === 'function')
+            ? confirm(`Delete raw material "${mat.name}" from inventory?`)
+            : true;
+        if (!ok) return;
+
+        try {
+            let res = await fetch(`/api/inventory/raw-materials/${encodeURIComponent(materialId)}`, { method: 'DELETE' });
+            let data = await res.json().catch(() => ({}));
+            if (res && res.status === 409 && data && data.referencedBy) {
+                const refs = [
+                    ...(data.referencedBy.sub_recipes || []).map(x => `Morning Prep: ${x}`),
+                    ...(data.referencedBy.recipes || []).map(x => `Dish Recipe: ${x}`)
+                ].join('\n');
+                const forceOk = (typeof confirm === 'function')
+                    ? confirm(`"${mat.name}" is used in:\n${refs}\n\nDelete anyway and remove it from those recipes?`)
+                    : false;
+                if (!forceOk) return;
+                res = await fetch(`/api/inventory/raw-materials/${encodeURIComponent(materialId)}?force=true`, { method: 'DELETE' });
+                data = await res.json().catch(() => ({}));
+            }
+            if (res && !res.ok) {
+                if (typeof showToast === 'function') showToast(data?.error || 'Failed to delete raw material.', 'error');
+                return;
+            }
+        } catch (e) {
+            console.warn('[Culinary] Deleted raw material offline:', e);
+        }
+
+        rawMaterials = rawMaterials.filter(m => m.id !== materialId);
+        // Clean local references if force-deleted
+        subRecipes = subRecipes.map(s => ({ ...s, ingredients: (s.ingredients || []).filter(i => i.material_id !== materialId) }));
+        recipes = recipes.map(r => ({ ...r, components: (r.components || []).filter(c => c.id !== materialId) }));
+        persistLocalSnapshot();
+        renderActiveHubTab();
+        renderInventoryTelemetryUI();
+        if (typeof showToast === 'function') showToast(`Deleted "${mat.name}" from raw stock.`);
+    }
+
+    // --- 1B. ALL MENU ITEMS PICKER POPUP (Dish Recipes -> Map First / + Add Dish Recipe) ---
+    function openDishPickerModal() {
+        const modal = document.getElementById('invDishPickerModal');
+        if (!modal) return;
+        dishPickerSearchQuery = '';
+        const searchEl = document.getElementById('invDishPickerSearch');
+        if (searchEl) searchEl.value = '';
+        renderDishPickerList();
+        modal.style.display = 'flex';
+        if (searchEl) setTimeout(() => { try { searchEl.focus(); } catch (_) {} }, 50);
+    }
+
+    function closeDishPickerModal() {
+        const modal = document.getElementById('invDishPickerModal');
+        if (modal) modal.style.display = 'none';
+    }
+
+    function filterDishPicker(query) {
+        dishPickerSearchQuery = (query || '').toLowerCase().trim();
+        renderDishPickerList();
+    }
+
+    function renderDishPickerList() {
+        const listEl = document.getElementById('invDishPickerList');
+        if (!listEl) return;
+        const dishes = getAllMenuDishes();
+        const q = dishPickerSearchQuery;
+        const filtered = dishes.filter(d => {
+            if (!q) return true;
+            return (d.name || '').toLowerCase().includes(q) || (d.category || '').toLowerCase().includes(q);
+        });
+
+        if (filtered.length === 0) {
+            listEl.innerHTML = `
+                <div style="padding: 28px 16px; text-align: center; color: var(--text-muted); font-size: 12.5px;">
+                    ${dishes.length === 0 ? 'No menu items found. Add items in Menu Manager first.' : 'No menu items match your search.'}
+                </div>
+            `;
+            return;
+        }
+
+        listEl.innerHTML = filtered.map(dish => {
+            const hasRecipe = Boolean(dish.recipe && Array.isArray(dish.recipe.components) && dish.recipe.components.length > 0);
+            const fallbackSrc = _safeImgUrl(typeof generateFallbackImage === 'function' ? generateFallbackImage(dish.name, dish.category) : 'assets/default-food.png');
+            const imgSrc = dish.image ? _safeImgUrl(dish.image) : fallbackSrc;
+            const statusBadge = hasRecipe
+                ? `<span class="inv-badge-instock" style="font-size: 10px; padding: 2px 8px;">Recipe Mapped</span>`
+                : (dish.trackStock
+                    ? `<span class="inv-menu-stock-pill">Direct Stock (${Number(dish.stock || 0)})</span>`
+                    : `<span style="font-size: 10px; font-weight: 700; color: #64748B; background: #F1F5F9; padding: 2px 8px; border-radius: 10px;">Unmapped</span>`);
+
+            return `
+                <button type="button" class="inv-dish-picker-item" onclick="window.culinaryInventory.selectDishForRecipe('${_escJs(dish.id)}')">
+                    <div style="display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1;">
+                        <img src="${_escHtml(imgSrc)}" alt="${_escHtml(dish.name)}" loading="lazy"
+                             data-fallback-src="${_escHtml(fallbackSrc)}"
+                             onerror="this.onerror=null; this.src=this.dataset.fallbackSrc||'assets/default-food.png';"
+                             style="width: 40px; height: 40px; border-radius: 10px; object-fit: cover; flex-shrink: 0;">
+                        <div style="min-width: 0; text-align: left;">
+                            <div style="font-size: 13.5px; font-weight: 800; color: var(--text-dark); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${_escHtml(dish.name)}</div>
+                            <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">${_escHtml(dish.category)} • ₹ ${Number(dish.price || 0)}</div>
+                        </div>
+                    </div>
+                    <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+                        ${statusBadge}
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#64748B" stroke-width="2.5"><polyline points="9 18 15 12 9 6"/></svg>
+                    </div>
+                </button>
+            `;
+        }).join('');
+    }
+
+    function selectDishForRecipe(dishId) {
+        closeDishPickerModal();
+        openRecipeDetailModal(dishId);
+    }
+
+    // --- 1C. MORNING PREP (SUB-RECIPE) CREATE / EDIT / DELETE MODAL ---
+    function openSubRecipeModal(subRecipeId) {
+        const modal = document.getElementById('invSubRecipeModal');
+        if (!modal) return;
+        const form = document.getElementById('invSubRecipeForm');
+        if (form) form.reset();
+
+        const existing = subRecipeId ? subRecipes.find(s => s.id === subRecipeId) : null;
+        const editIdEl = document.getElementById('subRecEditId');
+        if (editIdEl) editIdEl.value = existing ? existing.id : '';
+
+        const titleEl = document.getElementById('invSubRecModalTitle');
+        if (titleEl) titleEl.textContent = existing ? 'Edit Morning Prep Base' : 'Add Morning Prep Base';
+        const subEl = document.getElementById('invSubRecModalSubtitle');
+        if (subEl) subEl.textContent = existing ? `Update batch yield & raw stock ingredients for ${existing.name}` : 'Create gravy, sauce, or mocktail base from raw stock ingredients';
+        const btnLbl = document.getElementById('invSubRecSubmitLabel');
+        if (btnLbl) btnLbl.textContent = existing ? 'Update Morning Prep' : 'Save Morning Prep';
+
+        const prodWrap = document.getElementById('subRecProduceNowWrap');
+        const prodCheck = document.getElementById('subRecProduceNow');
+        if (prodWrap) prodWrap.style.display = existing ? 'none' : 'flex';
+        if (prodCheck) prodCheck.checked = false;
+
+        const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+        setVal('subRecName', existing ? existing.name : '');
+        setVal('subRecCategory', existing ? (existing.category || 'Gravy / Sauce') : 'Gravy / Sauce');
+        setVal('subRecYieldQty', existing ? (existing.yield_quantity || 5) : 5);
+        setVal('subRecYieldUnit', existing ? (existing.yield_unit || 'Litre') : 'Litre');
+        setVal('subRecMinThreshold', existing ? (existing.min_threshold ?? 1) : 1);
+
+        const tbody = document.getElementById('subRecIngredientsTbody');
+        if (tbody) {
+            tbody.innerHTML = '';
+            const rowsToRender = (existing && Array.isArray(existing.ingredients) && existing.ingredients.length > 0)
+                ? existing.ingredients
+                : (rawMaterials.length > 0 ? [{ material_id: rawMaterials[0].id, quantity: 1, unit: rawMaterials[0].consumption_unit || 'kg' }] : []);
+            rowsToRender.forEach(ing => addSubRecipeIngredientRow(ing));
+        }
+
+        recalcSubRecipeModalCost();
+        modal.style.display = 'flex';
+    }
+
+    function closeSubRecipeModal() {
+        const modal = document.getElementById('invSubRecipeModal');
+        if (modal) modal.style.display = 'none';
+    }
+
+    function addSubRecipeIngredientRow(initialIng) {
+        const tbody = document.getElementById('subRecIngredientsTbody');
+        if (!tbody) return;
+        if (rawMaterials.length === 0) {
+            tbody.innerHTML = `<tr><td colspan="4" style="padding: 14px; text-align: center; color: #B45309; font-size: 11.5px;">Add at least one Raw Material first in Raw Stock tab to map batch ingredients.</td></tr>`;
+            return;
+        }
+        const selectedId = initialIng?.material_id || rawMaterials[0].id;
+        const selectedRm = rawMaterials.find(m => m.id === selectedId) || rawMaterials[0];
+        const qtyVal = initialIng?.quantity ?? 1;
+        const unitLabel = selectedRm ? (selectedRm.consumption_unit || selectedRm.purchase_unit || 'kg') : 'kg';
+
+        const row = document.createElement('tr');
+        row.innerHTML = `
+            <td style="padding: 8px 10px;">
+                <select class="sub-ing-select form-input" onchange="window.culinaryInventory.recalcSubRecipeModalCost()" style="width: 100%; font-size: 11.5px; padding: 4px 6px;">
+                    ${rawMaterials.map(m => `<option value="${_escHtml(m.id)}" ${m.id === selectedId ? 'selected' : ''}>${_escHtml(m.name)} (${Number(m.current_stock || 0)} ${_escHtml(m.consumption_unit || m.purchase_unit || '')})</option>`).join('')}
+                </select>
+            </td>
+            <td style="padding: 8px 10px; white-space: nowrap;">
+                <input type="number" class="sub-ing-qty form-input" value="${Number(qtyVal) || 1}" step="any" min="0.001" oninput="window.culinaryInventory.recalcSubRecipeModalCost()" style="width: 72px; font-size: 12px; font-weight: 700; padding: 4px 6px;">
+                <span class="sub-ing-unit" style="font-size: 10.5px; color: var(--text-muted);">${_escHtml(unitLabel)}</span>
+            </td>
+            <td style="padding: 8px 10px; text-align: right; font-weight: 700; color: #143832;" class="sub-ing-cost">₹ 0.00</td>
+            <td style="padding: 8px 6px; text-align: center;">
+                <button type="button" onclick="window.culinaryInventory.removeSubRecipeIngredientRow(this)" aria-label="Remove Ingredient" style="background: none; border: none; color: #EF4444; cursor: pointer; padding: 2px;">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+            </td>
+        `;
+        tbody.appendChild(row);
+        recalcSubRecipeModalCost();
+    }
+
+    function removeSubRecipeIngredientRow(btn) {
+        const row = btn && btn.closest ? btn.closest('tr') : null;
+        if (row) {
+            row.remove();
+            recalcSubRecipeModalCost();
+        }
+    }
+
+    function recalcSubRecipeModalCost() {
+        const tbody = document.getElementById('subRecIngredientsTbody');
+        if (!tbody) return;
+        let totalBatchCost = 0;
+        tbody.querySelectorAll('tr').forEach(row => {
+            const sel = row.querySelector('.sub-ing-select');
+            const qtyIn = row.querySelector('.sub-ing-qty');
+            const unitEl = row.querySelector('.sub-ing-unit');
+            const costEl = row.querySelector('.sub-ing-cost');
+            if (!sel || !qtyIn) return;
+            const rm = rawMaterials.find(m => m.id === sel.value);
+            const qty = Math.max(0, parseFloat(qtyIn.value || '0') || 0);
+            const rate = rm ? Number(rm.cost_per_unit || 0) : 0;
+            const lineCost = Math.round(qty * rate * 100) / 100;
+            totalBatchCost += lineCost;
+            if (unitEl && rm) unitEl.textContent = rm.consumption_unit || rm.purchase_unit || 'units';
+            if (costEl) costEl.textContent = `₹ ${lineCost.toFixed(2)}`;
+        });
+        const yieldQty = Math.max(0.1, parseFloat(document.getElementById('subRecYieldQty')?.value || '1') || 1);
+        const yieldUnit = document.getElementById('subRecYieldUnit')?.value || 'Litre';
+        const unitCost = Math.round((totalBatchCost / yieldQty) * 100) / 100;
+        const batchEl = document.getElementById('subRecBatchCostPreview');
+        if (batchEl) batchEl.textContent = `₹ ${totalBatchCost.toFixed(2)}`;
+        const unitCostEl = document.getElementById('subRecUnitCostPreview');
+        if (unitCostEl) unitCostEl.textContent = `₹ ${unitCost.toFixed(2)} / ${yieldUnit}`;
+    }
+
+    async function saveSubRecipeModal() {
+        const name = (document.getElementById('subRecName')?.value || '').trim();
+        if (!name) {
+            if (typeof showToast === 'function') showToast('Prep base name is required.', 'warning');
+            return;
+        }
+        const editId = (document.getElementById('subRecEditId')?.value || '').trim();
+        const category = document.getElementById('subRecCategory')?.value || 'Gravy / Sauce';
+        const yield_quantity = Math.max(0.1, parseFloat(document.getElementById('subRecYieldQty')?.value || '1') || 1);
+        const yield_unit = document.getElementById('subRecYieldUnit')?.value || 'Litre';
+        const min_threshold = Math.max(0, parseFloat(document.getElementById('subRecMinThreshold')?.value || '0') || 0);
+        const produceNow = !editId && Boolean(document.getElementById('subRecProduceNow')?.checked);
+
+        const ingredients = [];
+        const tbody = document.getElementById('subRecIngredientsTbody');
+        if (tbody) {
+            tbody.querySelectorAll('tr').forEach(row => {
+                const sel = row.querySelector('.sub-ing-select');
+                const qtyIn = row.querySelector('.sub-ing-qty');
+                if (!sel || !qtyIn) return;
+                const matId = sel.value;
+                const qty = parseFloat(qtyIn.value || '0') || 0;
+                if (matId && qty > 0) {
+                    const rm = rawMaterials.find(m => m.id === matId);
+                    ingredients.push({
+                        material_id: matId,
+                        name: rm ? rm.name : matId,
+                        quantity: qty,
+                        unit: rm ? (rm.consumption_unit || rm.purchase_unit || 'kg') : 'kg'
+                    });
+                }
+            });
+        }
+
+        const payload = {
+            id: editId || undefined,
+            name,
+            category,
+            yield_quantity,
+            yield_unit,
+            min_threshold,
+            ingredients,
+            produceNow
+        };
+
+        let producedImmediate = false;
+        let productionWarning = '';
+        try {
+            const url = editId ? `/api/inventory/sub-recipes/${encodeURIComponent(editId)}` : '/api/inventory/sub-recipes';
+            const method = editId ? 'PUT' : 'POST';
+            const res = await fetch(url, {
+                method,
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res && !res.ok) {
+                if (typeof showToast === 'function') showToast(data?.error || 'Could not save morning prep base.', 'error');
+                return;
+            }
+            const savedSub = data?.sub_recipe || {
+                ...payload,
+                id: editId || ('SUB-' + name.toUpperCase().replace(/[^A-Z0-9]/g, '-').slice(0, 12) + '-' + Date.now().toString().slice(-3)),
+                current_stock: 0,
+                unit_production_cost: 0
+            };
+            const idx = subRecipes.findIndex(s => s.id === savedSub.id);
+            if (idx !== -1) subRecipes[idx] = savedSub;
+            else subRecipes.unshift(savedSub);
+
+            if (produceNow && data?.batch_production) {
+                if (data.batch_production.warning) {
+                    productionWarning = String(data.batch_production.warning);
+                } else {
+                    producedImmediate = true;
+                    const batchRec = data.batch_production.batch;
+                    if (batchRec) {
+                        commissaryBatchHistory.unshift({
+                            id: batchRec.batch_id || ('BATCH-' + Date.now().toString().slice(-4)),
+                            subRecipeId: savedSub.id,
+                            name: savedSub.name,
+                            quantity: Number(batchRec.produced_quantity || savedSub.yield_quantity || 0),
+                            unit: savedSub.yield_unit,
+                            unitCost: Number(savedSub.unit_production_cost || 0),
+                            totalCost: Number(batchRec.total_batch_cost || 0),
+                            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+                            date: 'Today',
+                            status: 'Ready in Walk-in Chiller'
+                        });
+                    }
+                    // Reload snapshot to sync exact deducted raw material stock values
+                    await loadAllInventoryData();
+                }
+            } else {
+                persistLocalSnapshot();
+            }
+        } catch (e) {
+            console.warn('[Culinary] Saved morning prep offline:', e);
+            const fallbackSub = {
+                ...payload,
+                id: editId || ('SUB-' + Date.now().toString().slice(-6)),
+                current_stock: editId ? (subRecipes.find(s => s.id === editId)?.current_stock || 0) : 0,
+                unit_production_cost: 0
+            };
+            const idx = subRecipes.findIndex(s => s.id === fallbackSub.id);
+            if (idx !== -1) subRecipes[idx] = fallbackSub;
+            else subRecipes.unshift(fallbackSub);
+            persistLocalSnapshot();
+        }
+
+        closeSubRecipeModal();
+        renderActiveHubTab();
+        renderInventoryTelemetryUI();
+        if (typeof showToast === 'function') {
+            if (editId) showToast(`Updated "${name}"!`);
+            else if (productionWarning) showToast(productionWarning, 'warning');
+            else if (producedImmediate) showToast(`Created & produced 1st batch of "${name}"!`);
+            else showToast(`Added "${name}" to Morning Prep!`);
+        }
+    }
+
+    async function deleteSubRecipe(subRecipeId) {
+        const sub = subRecipes.find(s => s.id === subRecipeId);
+        if (!sub) return;
+        const ok = (typeof confirm === 'function')
+            ? confirm(`Delete Morning Prep base "${sub.name}"?`)
+            : true;
+        if (!ok) return;
+
+        try {
+            let res = await fetch(`/api/inventory/sub-recipes/${encodeURIComponent(subRecipeId)}`, { method: 'DELETE' });
+            let data = await res.json().catch(() => ({}));
+            if (res && res.status === 409 && data && data.referencedBy) {
+                const refs = (data.referencedBy.recipes || []).join(', ');
+                const forceOk = (typeof confirm === 'function')
+                    ? confirm(`"${sub.name}" is used in Dish Recipes: ${refs}.\n\nDelete anyway and remove it from those recipes?`)
+                    : false;
+                if (!forceOk) return;
+                res = await fetch(`/api/inventory/sub-recipes/${encodeURIComponent(subRecipeId)}?force=true`, { method: 'DELETE' });
+                data = await res.json().catch(() => ({}));
+            }
+            if (res && !res.ok) {
+                if (typeof showToast === 'function') showToast(data?.error || 'Failed to delete morning prep base.', 'error');
+                return;
+            }
+        } catch (e) {
+            console.warn('[Culinary] Deleted morning prep offline:', e);
+        }
+
+        subRecipes = subRecipes.filter(s => s.id !== subRecipeId);
+        recipes = recipes.map(r => ({ ...r, components: (r.components || []).filter(c => c.id !== subRecipeId) }));
+        persistLocalSnapshot();
+        renderActiveHubTab();
+        renderInventoryTelemetryUI();
+        if (typeof showToast === 'function') showToast(`Deleted "${sub.name}" from Morning Prep.`);
     }
 
     // --- 2. RECIPE DETAIL & FOOD COST MODAL ---
@@ -3439,25 +4232,54 @@
 
     function openRecipeDetailModal(dishId) {
         const dishes = getAllMenuDishes();
-        const dish = dishes.find(d => String(d.id) === String(dishId)) || dishes[0];
-        if (!dish) return;
+        const keyStr = String(dishId ?? '').trim();
+        let dish = dishes.find(d =>
+            String(d.id) === keyStr ||
+            (d.recipe && String(d.recipe.id) === keyStr) ||
+            (d.name && d.name.toLowerCase().trim() === keyStr.toLowerCase())
+        );
+        if (!dish) {
+            const matchedRec = recipes.find(r => String(r.id) === keyStr || String(r.menu_item_id) === keyStr);
+            if (matchedRec) {
+                dish = {
+                    id: matchedRec.menu_item_id || matchedRec.id,
+                    name: matchedRec.dish_name,
+                    category: matchedRec.menu_category || 'Main Course',
+                    price: matchedRec.selling_price || 0,
+                    image: matchedRec.image || '',
+                    recipe: matchedRec
+                };
+            }
+        }
+        if (!dish) dish = dishes[0];
+        if (!dish) {
+            if (typeof showToast === 'function') showToast('Add a menu item first before mapping recipes.', 'warning');
+            return;
+        }
 
         activeRecipeDetailDish = dish;
         const modal = document.getElementById('invRecipeDetailModal');
         if (!modal) return;
 
         // Populate header & photo
+        const yieldQty = Math.max(1, Number(dish.recipe?.yield_quantity || 1));
         const titleEl = document.getElementById('recDetailModalTitle');
         if (titleEl) titleEl.textContent = dish.name;
         const catEl = document.getElementById('recDetailModalCategory');
-        if (catEl) catEl.textContent = `${dish.category || 'Main Course'} • 1 Portion Yield`;
+        if (catEl) catEl.textContent = `${dish.category || 'Main Course'} • ${yieldQty} Portion Yield`;
         const dishNameEl = document.getElementById('recDetailDishName');
         if (dishNameEl) dishNameEl.textContent = dish.name;
+
+        const yieldInput = document.getElementById('recDetailYieldInput');
+        if (yieldInput) yieldInput.value = String(yieldQty);
+
+        const delBtn = document.getElementById('btnDeleteRecipeDetail');
+        if (delBtn) delBtn.style.display = dish.recipe ? 'inline-flex' : 'none';
 
         const heroImg = document.getElementById('recDetailHeroImg');
         if (heroImg) {
             const photoUrl = dish.image || dish.image_url || (typeof getCuratedFoodPhoto === 'function' ? getCuratedFoodPhoto(dish.name, dish.category) : '') || (typeof generateFallbackImage === 'function' ? generateFallbackImage(dish.name, dish.category) : 'assets/default-food.png');
-            heroImg.src = photoUrl;
+            heroImg.src = _safeImgUrl(photoUrl);
             heroImg.onerror = function() {
                 this.onerror = null;
                 this.src = (typeof generateFallbackImage === 'function' ? generateFallbackImage(dish.name, dish.category) : 'assets/default-food.png');
@@ -3465,7 +4287,7 @@
         }
 
         const priceEl = document.getElementById('recDetailPrice');
-        if (priceEl) priceEl.textContent = `₹ ${(dish.price || 0).toFixed(2)}`;
+        if (priceEl) priceEl.textContent = `₹ ${(Number(dish.price) || 0).toFixed(2)}`;
 
         // Render ingredients table
         renderRecipeDetailIngredients(dish);
@@ -3479,6 +4301,19 @@
         activeRecipeDetailDish = null;
     }
 
+    function _buildRecipeIngredientOptionsHtml(selectedId) {
+        const subOpts = subRecipes.length > 0
+            ? `<optgroup label="Morning Prep Bases">${subRecipes.map(s => `<option value="${_escHtml(s.id)}" ${s.id === selectedId ? 'selected' : ''}>${_escHtml(s.name)} (₹ ${Number(s.unit_production_cost || 0).toFixed(2)}/${_escHtml(s.yield_unit)})</option>`).join('')}</optgroup>`
+            : '';
+        const rawOpts = rawMaterials.length > 0
+            ? `<optgroup label="Raw Materials">${rawMaterials.map(m => `<option value="${_escHtml(m.id)}" ${m.id === selectedId ? 'selected' : ''}>${_escHtml(m.name)} (₹ ${Number(m.cost_per_unit || 0).toFixed(2)}/${_escHtml(m.consumption_unit || m.purchase_unit || 'kg')})</option>`).join('')}</optgroup>`
+            : '';
+        if (!subOpts && !rawOpts) {
+            return '<option value="">-- Add Raw Stock or Morning Prep first --</option>';
+        }
+        return subOpts + rawOpts;
+    }
+
     function renderRecipeDetailIngredients(dish) {
         const tbody = document.getElementById('recDetailIngredientsTbody');
         if (!tbody) return;
@@ -3487,44 +4322,48 @@
         let components = [];
         if (rec && Array.isArray(rec.components) && rec.components.length > 0) {
             components = rec.components;
-        } else {
-            // Default breakdown for standard cafe dishes
-            components = [
-                { id: 'RM-OIL', quantity: 0.02, unit: 'Litre', type: 'raw' },
-                { id: 'RM-ONION', quantity: 0.05, unit: 'kg', type: 'raw' }
-            ];
+        } else if (rawMaterials.length > 0 || subRecipes.length > 0) {
+            const firstItem = rawMaterials[0] || subRecipes[0];
+            components = [{
+                id: firstItem.id,
+                name: firstItem.name,
+                quantity: 0.1,
+                exact_quantity: 0.1,
+                unit: firstItem.consumption_unit || firstItem.yield_unit || firstItem.purchase_unit || 'units',
+                type: rawMaterials[0] ? 'raw' : 'sub_recipe'
+            }];
+        }
+
+        if (components.length === 0) {
+            tbody.innerHTML = `<tr><td colspan="5" style="padding: 16px; text-align: center; color: var(--text-muted); font-size: 12px;">Add Raw Materials or Morning Prep bases first to map ingredients to this dish.</td></tr>`;
+            return;
         }
 
         tbody.innerHTML = components.map((c, idx) => {
-            let itemName = c.name || c.id;
             let unitCost = 0;
+            let unitLabel = c.unit || 'units';
             const rm = rawMaterials.find(m => m.id === c.id);
             const sub = subRecipes.find(s => s.id === c.id);
             if (rm) {
-                itemName = rm.name;
-                unitCost = rm.cost_per_unit || 0;
+                unitCost = Number(rm.cost_per_unit || 0);
+                unitLabel = rm.consumption_unit || rm.purchase_unit || unitLabel;
             } else if (sub) {
-                itemName = sub.name;
-                unitCost = sub.unit_production_cost || 100;
+                unitCost = Number(sub.unit_production_cost || 0);
+                unitLabel = sub.yield_unit || unitLabel;
             }
-            const qty = c.exact_quantity || c.quantity || 0.1;
+            const qty = Number(c.exact_quantity ?? c.quantity ?? 0.1);
             const contrib = Math.round(qty * unitCost * 100) / 100;
 
             return `
                 <tr data-row-idx="${idx}">
                     <td style="padding: 8px 10px;">
                         <select class="rec-ing-select form-input" onchange="window.culinaryInventory.recalcRecipeDetailMargin()" style="width: 100%; font-size: 11.5px; padding: 4px 6px;">
-                            <optgroup label="Semi-Finished Bases">
-                                ${subRecipes.map(s => `<option value="${escapeHtml(s.id)}" ${s.id === c.id ? 'selected' : ''}>${escapeHtml(s.name)} (₹ ${s.unit_production_cost}/${escapeHtml(s.yield_unit)})</option>`).join('')}
-                            </optgroup>
-                            <optgroup label="Raw Materials">
-                                ${rawMaterials.map(m => `<option value="${escapeHtml(m.id)}" ${m.id === c.id ? 'selected' : ''}>${escapeHtml(m.name)} (₹ ${m.cost_per_unit}/${escapeHtml(m.purchase_unit)})</option>`).join('')}
-                            </optgroup>
+                            ${_buildRecipeIngredientOptionsHtml(c.id)}
                         </select>
                     </td>
-                    <td style="padding: 8px 10px;">
-                        <input type="number" class="rec-ing-qty form-input" value="${qty}" step="0.005" min="0" oninput="window.culinaryInventory.recalcRecipeDetailMargin()" style="width: 70px; font-size: 12px; font-weight: 700; padding: 4px 6px;">
-                        <span style="font-size: 10px; color: var(--text-muted);">${escapeHtml(c.unit || 'units')}</span>
+                    <td style="padding: 8px 10px; white-space: nowrap;">
+                        <input type="number" class="rec-ing-qty form-input" value="${qty}" step="any" min="0.001" oninput="window.culinaryInventory.recalcRecipeDetailMargin()" style="width: 70px; font-size: 12px; font-weight: 700; padding: 4px 6px;">
+                        <span class="rec-ing-unit" style="font-size: 10px; color: var(--text-muted);">${_escHtml(unitLabel)}</span>
                     </td>
                     <td style="padding: 8px 10px; font-size: 11px; color: var(--text-muted);" class="rec-ing-rate">
                         ₹ ${unitCost.toFixed(2)}
@@ -3533,7 +4372,7 @@
                         ₹ ${contrib.toFixed(2)}
                     </td>
                     <td style="padding: 8px 6px; text-align: center;">
-                        <button type="button" onclick="window.culinaryInventory.removeRecipeDetailRow(this)" style="background: none; border: none; color: #EF4444; cursor: pointer; padding: 2px;">
+                        <button type="button" onclick="window.culinaryInventory.removeRecipeDetailRow(this)" aria-label="Remove Ingredient" style="background: none; border: none; color: #EF4444; cursor: pointer; padding: 2px;">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
                         </button>
                     </td>
@@ -3545,31 +4384,34 @@
     function addRecipeDetailRow() {
         const tbody = document.getElementById('recDetailIngredientsTbody');
         if (!tbody) return;
+        if (rawMaterials.length === 0 && subRecipes.length === 0) {
+            if (typeof showToast === 'function') showToast('Add Raw Materials or Morning Prep bases first.', 'warning');
+            return;
+        }
+        // Clear placeholder row if present
+        if (tbody.querySelector('td[colspan="5"]')) tbody.innerHTML = '';
+        const defaultItem = rawMaterials[0] || subRecipes[0];
+        const defaultUnit = defaultItem ? (defaultItem.consumption_unit || defaultItem.yield_unit || defaultItem.purchase_unit || 'units') : 'units';
+        const defaultRate = defaultItem ? Number(defaultItem.cost_per_unit ?? defaultItem.unit_production_cost ?? 0) : 0;
         const newRow = document.createElement('tr');
-        const defaultMat = rawMaterials[0] || { id: 'RM-OIL', name: 'Cooking Oil', cost_per_unit: 135, purchase_unit: 'Litre' };
         newRow.innerHTML = `
             <td style="padding: 8px 10px;">
                 <select class="rec-ing-select form-input" onchange="window.culinaryInventory.recalcRecipeDetailMargin()" style="width: 100%; font-size: 11.5px; padding: 4px 6px;">
-                    <optgroup label="Semi-Finished Bases">
-                        ${subRecipes.map(s => `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)} (₹ ${s.unit_production_cost}/${escapeHtml(s.yield_unit)})</option>`).join('')}
-                    </optgroup>
-                    <optgroup label="Raw Materials">
-                        ${rawMaterials.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)} (₹ ${m.cost_per_unit}/${escapeHtml(m.purchase_unit)})</option>`).join('')}
-                    </optgroup>
+                    ${_buildRecipeIngredientOptionsHtml(defaultItem?.id || '')}
                 </select>
             </td>
-            <td style="padding: 8px 10px;">
-                <input type="number" class="rec-ing-qty form-input" value="0.1" step="0.005" min="0" oninput="window.culinaryInventory.recalcRecipeDetailMargin()" style="width: 70px; font-size: 12px; font-weight: 700; padding: 4px 6px;">
-                <span style="font-size: 10px; color: var(--text-muted);">${escapeHtml(defaultMat.purchase_unit || 'units')}</span>
+            <td style="padding: 8px 10px; white-space: nowrap;">
+                <input type="number" class="rec-ing-qty form-input" value="0.1" step="any" min="0.001" oninput="window.culinaryInventory.recalcRecipeDetailMargin()" style="width: 70px; font-size: 12px; font-weight: 700; padding: 4px 6px;">
+                <span class="rec-ing-unit" style="font-size: 10px; color: var(--text-muted);">${_escHtml(defaultUnit)}</span>
             </td>
             <td style="padding: 8px 10px; font-size: 11px; color: var(--text-muted);" class="rec-ing-rate">
-                ₹ ${(defaultMat.cost_per_unit || 0).toFixed(2)}
+                ₹ ${defaultRate.toFixed(2)}
             </td>
             <td style="padding: 8px 10px; text-align: right; font-weight: 700; color: #143832;" class="rec-ing-contrib">
                 ₹ 0.00
             </td>
             <td style="padding: 8px 6px; text-align: center;">
-                <button type="button" onclick="window.culinaryInventory.removeRecipeDetailRow(this)" style="background: none; border: none; color: #EF4444; cursor: pointer; padding: 2px;">
+                <button type="button" onclick="window.culinaryInventory.removeRecipeDetailRow(this)" aria-label="Remove Ingredient" style="background: none; border: none; color: #EF4444; cursor: pointer; padding: 2px;">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
                 </button>
             </td>
@@ -3595,31 +4437,42 @@
         rows.forEach(row => {
             const select = row.querySelector('.rec-ing-select');
             const qtyInput = row.querySelector('.rec-ing-qty');
+            const unitEl = row.querySelector('.rec-ing-unit');
             const rateEl = row.querySelector('.rec-ing-rate');
             const contribEl = row.querySelector('.rec-ing-contrib');
+            if (!select || !qtyInput) return;
 
-            const itemId = select?.value;
-            const qty = parseFloat(qtyInput?.value || '0') || 0;
+            const itemId = select.value;
+            const qty = Math.max(0, parseFloat(qtyInput.value || '0') || 0);
 
             let rate = 0;
+            let unitLabel = 'units';
             const rm = rawMaterials.find(m => m.id === itemId);
             const sub = subRecipes.find(s => s.id === itemId);
-            if (rm) rate = rm.cost_per_unit || 0;
-            else if (sub) rate = sub.unit_production_cost || 100;
+            if (rm) {
+                rate = Number(rm.cost_per_unit || 0);
+                unitLabel = rm.consumption_unit || rm.purchase_unit || 'kg';
+            } else if (sub) {
+                rate = Number(sub.unit_production_cost || 0);
+                unitLabel = sub.yield_unit || 'Litre';
+            }
 
             const lineCost = Math.round(qty * rate * 100) / 100;
             totalCost += lineCost;
 
+            if (unitEl) unitEl.textContent = unitLabel;
             if (rateEl) rateEl.textContent = `₹ ${rate.toFixed(2)}`;
             if (contribEl) contribEl.textContent = `₹ ${lineCost.toFixed(2)}`;
         });
 
         const yieldInput = document.getElementById('recDetailYieldInput');
-        const yieldVal = Math.max(1, parseInt(yieldInput?.value || '1', 10));
-        const portionCost = Math.round((totalCost / yieldVal) * 100) / 100;
+        const yieldVal = Math.max(1, parseInt(yieldInput?.value || '1', 10) || 1);
+        const catEl = document.getElementById('recDetailModalCategory');
+        if (catEl) catEl.textContent = `${activeRecipeDetailDish.category || 'Main Course'} • ${yieldVal} Portion Yield`;
 
-        const sellingPrice = activeRecipeDetailDish.price || 200;
-        const grossProfit = Math.max(0, Math.round((sellingPrice - portionCost) * 100) / 100);
+        const portionCost = Math.round((totalCost / yieldVal) * 100) / 100;
+        const sellingPrice = Number(activeRecipeDetailDish.price || 0);
+        const grossProfit = Math.round((sellingPrice - portionCost) * 100) / 100;
         const marginPct = sellingPrice > 0 ? Math.round((grossProfit / sellingPrice) * 1000) / 10 : 0;
 
         const costEl = document.getElementById('recDetailCost');
@@ -3645,55 +4498,120 @@
         rows.forEach(row => {
             const select = row.querySelector('.rec-ing-select');
             const qtyInput = row.querySelector('.rec-ing-qty');
-            const itemId = select?.value;
-            const qty = parseFloat(qtyInput?.value || '0') || 0;
+            if (!select || !qtyInput) return;
+            const itemId = select.value;
+            const qty = parseFloat(qtyInput.value || '0') || 0;
             if (itemId && qty > 0) {
-                const isSub = itemId.startsWith('SUB-');
+                const sub = subRecipes.find(s => s.id === itemId);
+                const rm = rawMaterials.find(m => m.id === itemId);
+                const isSub = Boolean(sub) || itemId.startsWith('SUB-');
                 components.push({
                     id: itemId,
+                    name: sub ? sub.name : (rm ? rm.name : itemId),
                     type: isSub ? 'sub_recipe' : 'raw',
                     exact_quantity: qty,
                     quantity: qty,
-                    unit: isSub ? 'Litre' : 'kg'
+                    unit: sub ? (sub.yield_unit || 'Litre') : (rm ? (rm.consumption_unit || rm.purchase_unit || 'kg') : 'kg')
                 });
             }
         });
 
-        const yieldInput = document.getElementById('recDetailYieldInput');
-        const yieldVal = Math.max(1, parseInt(yieldInput?.value || '1', 10));
-
-        let existingRec = recipes.find(r => String(r.menu_item_id) === String(activeRecipeDetailDish.id) || String(r.id) === String(activeRecipeDetailDish.id));
-        if (!existingRec) {
-            existingRec = {
-                id: 'REC-' + String(activeRecipeDetailDish.id),
-                menu_item_id: activeRecipeDetailDish.id,
-                dish_name: activeRecipeDetailDish.name,
-                selling_price: activeRecipeDetailDish.price || 200,
-                components: []
-            };
-            recipes.push(existingRec);
+        if (components.length === 0) {
+            if (typeof showToast === 'function') showToast('Add at least one ingredient with quantity > 0.', 'warning');
+            return;
         }
 
-        existingRec.components = components;
-        existingRec.yield_quantity = yieldVal;
+        const yieldInput = document.getElementById('recDetailYieldInput');
+        const yieldVal = Math.max(1, parseInt(yieldInput?.value || '1', 10) || 1);
+        const dishIdStr = String(activeRecipeDetailDish.id);
+        const existingRec = recipes.find(r =>
+            String(r.menu_item_id ?? '') === dishIdStr ||
+            String(r.id ?? '') === dishIdStr ||
+            (activeRecipeDetailDish.recipe && String(r.id) === String(activeRecipeDetailDish.recipe.id))
+        );
+
+        const recipeId = existingRec ? existingRec.id : (dishIdStr.startsWith('REC-') ? dishIdStr : 'REC-' + dishIdStr);
+        const recipePayload = {
+            id: recipeId,
+            menu_item_id: activeRecipeDetailDish.id,
+            dish_name: activeRecipeDetailDish.name,
+            menu_category: activeRecipeDetailDish.category || 'Main Course',
+            selling_price: Number(activeRecipeDetailDish.price || 0),
+            yield_quantity: yieldVal,
+            components
+        };
 
         try {
-            await fetch('/api/inventory/save-recipe', {
+            const res = await fetch('/api/inventory/save-recipe', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     dishId: activeRecipeDetailDish.id,
-                    recipe: existingRec
+                    recipe: recipePayload
                 })
             });
+            const data = await res.json().catch(() => ({}));
+            if (res && !res.ok) {
+                if (typeof showToast === 'function') showToast(data?.error || 'Failed to save dish recipe.', 'error');
+                return;
+            }
+            const savedRec = data?.recipe || recipePayload;
+            const idx = recipes.findIndex(r => r.id === savedRec.id || String(r.menu_item_id ?? '') === String(savedRec.menu_item_id ?? ''));
+            if (idx !== -1) recipes[idx] = savedRec;
+            else recipes.push(savedRec);
         } catch (e) {
             console.warn('[Culinary] Recipe saved offline:', e);
+            const idx = recipes.findIndex(r => r.id === recipePayload.id);
+            if (idx !== -1) recipes[idx] = recipePayload;
+            else recipes.push(recipePayload);
         }
 
+        _writeCachedHasRecipes(true);
+        persistLocalSnapshot();
+        const savedDishName = activeRecipeDetailDish.name;
         closeRecipeDetailModal();
-        renderDishCostingTab();
+        renderActiveHubTab();
         renderInventoryTelemetryUI();
-        if (typeof showToast === 'function') showToast(`✓ Updated recipe for ${activeRecipeDetailDish.name}!`);
+        if (typeof showToast === 'function') showToast(`Saved recipe for "${savedDishName}"!`);
+    }
+
+    async function deleteDishRecipe(recipeId, dishName) {
+        const target = recipes.find(r => String(r.id) === String(recipeId) || String(r.menu_item_id) === String(recipeId));
+        const label = dishName || target?.dish_name || recipeId;
+        const ok = (typeof confirm === 'function')
+            ? confirm(`Delete recipe mapping for "${label}"?\n\n(The menu item itself will NOT be deleted — only its raw stock recipe mapping.)`)
+            : true;
+        if (!ok) return false;
+
+        try {
+            const res = await fetch(`/api/inventory/recipes/${encodeURIComponent(target ? target.id : recipeId)}`, { method: 'DELETE' });
+            const data = await res.json().catch(() => ({}));
+            if (res && !res.ok) {
+                if (typeof showToast === 'function') showToast(data?.error || 'Failed to delete dish recipe.', 'error');
+                return false;
+            }
+            if (typeof data.has_recipes === 'boolean') {
+                _writeCachedHasRecipes(data.has_recipes);
+            }
+        } catch (e) {
+            console.warn('[Culinary] Deleted recipe offline:', e);
+        }
+
+        recipes = recipes.filter(r => String(r.id) !== String(recipeId) && String(r.menu_item_id) !== String(recipeId));
+        _writeCachedHasRecipes(recipes.length > 0);
+        persistLocalSnapshot();
+        renderActiveHubTab();
+        renderInventoryTelemetryUI();
+        if (typeof showToast === 'function') showToast(`Removed recipe for "${label}".`);
+        return true;
+    }
+
+    async function deleteActiveRecipeDetail() {
+        if (!activeRecipeDetailDish || !activeRecipeDetailDish.recipe) return;
+        const recId = activeRecipeDetailDish.recipe.id;
+        const dishName = activeRecipeDetailDish.name;
+        const deleted = await deleteDishRecipe(recId, dishName);
+        if (deleted) closeRecipeDetailModal();
     }
 
     // --- 3. LOG WASTE & LOSS AUDIT MODAL ---
@@ -4036,15 +4954,30 @@
         toggleItemRow,
         // Upgraded Modals & Actions
         openAddMaterialModal,
+        openEditMaterialModal,
         closeAddMaterialModal,
         submitAddMaterial,
+        deleteRawMaterial,
         syncUnitDefaults,
+        openDishPickerModal,
+        closeDishPickerModal,
+        filterDishPicker,
+        selectDishForRecipe,
+        openSubRecipeModal,
+        closeSubRecipeModal,
+        addSubRecipeIngredientRow,
+        removeSubRecipeIngredientRow,
+        recalcSubRecipeModalCost,
+        saveSubRecipeModal,
+        deleteSubRecipe,
         openRecipeDetailModal,
         closeRecipeDetailModal,
         recalcRecipeDetailMargin,
         addRecipeDetailRow,
         removeRecipeDetailRow,
         saveRecipeDetailChanges,
+        deleteDishRecipe,
+        deleteActiveRecipeDetail,
         openLogWasteModal,
         closeLogWasteModal,
         recalcWasteCost,
@@ -4056,7 +4989,8 @@
         savePurchaseOrder,
         sharePoWhatsApp,
         renderDishRecipes,
-        flushPendingPosDeductQueue
+        flushPendingPosDeductQueue,
+        resetLocalState
     };
 
     window.toggleItemRow = toggleItemRow;
