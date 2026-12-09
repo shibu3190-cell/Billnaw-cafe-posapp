@@ -760,6 +760,7 @@ export async function persistTenantInventory(storeCode = 'DEFAULT') {
     const casQuery = state.firestoreUpdateTime
       ? `?currentDocument.updateTime=${encodeURIComponent(state.firestoreUpdateTime)}`
       : '';
+    state._lastPersistFailure = null;
     const res = await fetch(`${base}/${targetColl}/${encodeURIComponent(docId)}/culinary/state${casQuery}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', ...fsAuthHeaders },
@@ -772,18 +773,32 @@ export async function persistTenantInventory(storeCode = 'DEFAULT') {
       }),
       ...(ctrl ? { signal: ctrl.signal } : {})
     });
-    if (!res || !res.ok) return false;
+    if (!res || !res.ok) {
+      const status = Number(res?.status || 0);
+      let errBody = '';
+      if (res && typeof res.text === 'function') {
+        try { errBody = await res.text(); } catch (_) {}
+      }
+      const casConflict = Boolean(
+        state.firestoreUpdateTime &&
+        (status === 409 || status === 412 || (status === 400 && /FAILED_PRECONDITION|precondition|updateTime/i.test(errBody)))
+      );
+      state._lastPersistFailure = { status, casConflict };
+      return false;
+    }
     const savedDoc = (res.json && typeof res.json === 'function') ? await res.json().catch(() => null) : null;
     state.firestoreCollection = targetColl;
     state.firestoreDocId = docId;
     if (savedDoc && savedDoc.updateTime) {
       state.firestoreUpdateTime = savedDoc.updateTime;
     }
+    state._lastPersistFailure = null;
     state._dirty = false;
     state.hydratedAt = Date.now();
     hydratedTenants.add(key);
     return true;
   } catch (err) {
+    state._lastPersistFailure = { status: 0, casConflict: false };
     console.warn(`[Culinary Persist] Cloud save notice (${key}):`, err?.message || err);
     return false;
   } finally {
@@ -797,6 +812,8 @@ export async function persistTenantInventoryOrThrow(storeCode = 'DEFAULT') {
   const ok = await persistTenantInventory(storeCode);
   if (!ok) {
     const state = getTenantState(key);
+    const failureMeta = state._lastPersistFailure || null;
+    state._lastPersistFailure = null;
     state._dirty = false;
     state.firestoreUpdateTime = null;
     hydratedTenants.delete(key);
@@ -804,6 +821,9 @@ export async function persistTenantInventoryOrThrow(storeCode = 'DEFAULT') {
     err.status = 503;
     err.temporaryUnavailable = true;
     err.inventoryUnavailable = true;
+    if (failureMeta && failureMeta.casConflict === true) {
+      err.casConflict = true;
+    }
     throw err;
   }
   return true;
@@ -819,31 +839,41 @@ export async function executeTenantInventoryRead(storeCode = 'DEFAULT', readerFn
 
 export async function executeTenantInventoryMutation(storeCode = 'DEFAULT', mutatorFn) {
   const key = normalizeTenantInventoryKey(storeCode);
+  const MAX_CAS_ATTEMPTS = 3;
   return _withTenantLock(key, async () => {
-    await ensureTenantInventoryHydrated(storeCode);
-    const state = getTenantState(key);
-    const rollbackSnap = _captureTenantStateSnapshot(state);
-    try {
-      const result = await mutatorFn(storeCode);
-      if (result && result.status >= 200 && result.status < 300) {
-        if (!result.data?.deduplicated && !result.data?.skipped) {
-          state.culinaryVersion = Math.max(Date.now(), Number(state.culinaryVersion || 0) + 1);
-          await persistTenantInventoryOrThrow(storeCode);
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+      await ensureTenantInventoryHydrated(storeCode);
+      const state = getTenantState(key);
+      const rollbackSnap = _captureTenantStateSnapshot(state);
+      try {
+        const result = await mutatorFn(storeCode);
+        if (result && result.status >= 200 && result.status < 300) {
+          if (!result.data?.deduplicated && !result.data?.skipped) {
+            state.culinaryVersion = Math.max(Date.now(), Number(state.culinaryVersion || 0) + 1);
+            await persistTenantInventoryOrThrow(storeCode);
+          }
+          if (result.data && typeof result.data === 'object') {
+            result.data.culinary_version = Number(state.culinaryVersion || 0);
+            result.data.has_recipes = state.recipesStore.size > 0;
+            result.data.has_culinary_data = Boolean(
+              state.rawMaterialsStore.size || state.subRecipesStore.size || state.recipesStore.size
+            );
+          }
         }
-        if (result.data && typeof result.data === 'object') {
-          result.data.culinary_version = Number(state.culinaryVersion || 0);
-          result.data.has_recipes = state.recipesStore.size > 0;
-          result.data.has_culinary_data = Boolean(
-            state.rawMaterialsStore.size || state.subRecipesStore.size || state.recipesStore.size
-          );
+        return result;
+      } catch (err) {
+        _restoreTenantStateSnapshot(state, rollbackSnap);
+        state._dirty = false;
+        hydratedTenants.delete(key);
+        if (err && err.casConflict === true) {
+          state.firestoreUpdateTime = null;
+          if (attempt < MAX_CAS_ATTEMPTS - 1) {
+            await new Promise((resolve) => setTimeout(resolve, 40 * (attempt + 1)));
+            continue;
+          }
         }
+        throw err;
       }
-      return result;
-    } catch (err) {
-      _restoreTenantStateSnapshot(state, rollbackSnap);
-      state._dirty = false;
-      hydratedTenants.delete(key);
-      throw err;
     }
   });
 }

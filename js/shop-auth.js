@@ -1757,6 +1757,9 @@
             if (typeof window.resetOfflineQueueMemoryCaches === 'function') {
                 window.resetOfflineQueueMemoryCaches();
             }
+            if (typeof window.resetBackendSyncQueues === 'function') {
+                window.resetBackendSyncQueues();
+            }
             window._culinaryInventoryLoadedOnce = false;
             if (typeof sessionStorage !== 'undefined') {
                 sessionStorage.clear();

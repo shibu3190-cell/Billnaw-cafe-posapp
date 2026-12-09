@@ -5503,6 +5503,34 @@ if (typeof module !== 'undefined' && module.exports) {
 
 let backendSyncTimers = {};
 let pendingBackendSyncByStore = {};
+let inFlightBackendSyncByStore = {};
+let pendingImmediateDrainByStore = {};
+let pendingOfflineFlushByStore = {};
+let followUpBackendSyncByStore = {};
+let _backendSyncSessionEpoch = 0;
+
+function _normalizeSyncStoreKey(sc) {
+    return String(sc || '').trim().toUpperCase();
+}
+
+function resetBackendSyncQueues() {
+    _backendSyncSessionEpoch++;
+    Object.keys(backendSyncTimers || {}).forEach(k => {
+        try { clearTimeout(backendSyncTimers[k]); } catch (e) {}
+        delete backendSyncTimers[k];
+    });
+    pendingBackendSyncByStore = {};
+    inFlightBackendSyncByStore = {};
+    pendingImmediateDrainByStore = {};
+    pendingOfflineFlushByStore = {};
+    followUpBackendSyncByStore = {};
+    if (typeof window !== 'undefined') {
+        window._syncQueueGenByStore = {};
+    }
+}
+if (typeof window !== 'undefined') {
+    window.resetBackendSyncQueues = resetBackendSyncQueues;
+}
 
 let _inMemoryOfflineQueueMap = null;
 let _inMemoryUnsyncedOrders = null;
@@ -5815,9 +5843,10 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
         return nextQ;
     };
 
+    const normActiveStoreKey = _normalizeSyncStoreKey(activeStoreCode);
     const storeBucket = isFromOfflineQueue
-        ? { ...(pendingBackendSyncByStore[activeStoreCode] || {}), storeCode: activeStoreCode }
-        : _mergePendingPayloads(pendingBackendSyncByStore[activeStoreCode], sanitizedPartial, activeStoreCode);
+        ? { ...(pendingBackendSyncByStore[normActiveStoreKey] || {}), storeCode: activeStoreCode }
+        : _mergePendingPayloads(pendingBackendSyncByStore[normActiveStoreKey], sanitizedPartial, activeStoreCode);
     const activeOwnerEmail = (typeof shopProfile !== 'undefined' && (shopProfile?.ownerEmail || shopProfile?.email)) ||
                              localStorage.getItem('billnaw_auth_email') ||
                              localStorage.getItem('billnaw_owner_email') ||
@@ -5826,23 +5855,29 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
         storeBucket.ownerEmail = activeOwnerEmail.trim().toLowerCase();
     }
     if (!isFromOfflineQueue) {
-        pendingBackendSyncByStore[activeStoreCode] = storeBucket;
+        pendingBackendSyncByStore[normActiveStoreKey] = storeBucket;
         if (typeof window !== 'undefined') {
             window._syncQueueGenByStore = window._syncQueueGenByStore || {};
-            window._syncQueueGenByStore[activeStoreCode] = (window._syncQueueGenByStore[activeStoreCode] || 0) + 1;
+            window._syncQueueGenByStore[normActiveStoreKey] = (window._syncQueueGenByStore[normActiveStoreKey] || 0) + 1;
         }
     }
 
-    const doSync = async (targetStoreCode = activeStoreCode) => {
+    const _executeSingleSync = async (targetStoreCode = activeStoreCode, useOfflineSnapshot = false) => {
+        const mySyncEpoch = _backendSyncSessionEpoch;
+        const normTargetKey = _normalizeSyncStoreKey(targetStoreCode);
         if (typeof window !== 'undefined') window._lastBackendSyncStatus = 0;
         const dispatchGen = (typeof window !== 'undefined' && window._syncQueueGenByStore)
-            ? (window._syncQueueGenByStore[targetStoreCode] || 0)
+            ? (window._syncQueueGenByStore[normTargetKey] || 0)
             : 0;
-        const payloadToSend = isFromOfflineQueue ? {} : { ...(pendingBackendSyncByStore[targetStoreCode] || {}) };
-        if (!isFromOfflineQueue) delete pendingBackendSyncByStore[targetStoreCode];
-        if (backendSyncTimers[targetStoreCode]) {
-            clearTimeout(backendSyncTimers[targetStoreCode]);
-            delete backendSyncTimers[targetStoreCode];
+        const payloadToSend = useOfflineSnapshot ? {} : { ...(pendingBackendSyncByStore[normTargetKey] || {}) };
+        if (!useOfflineSnapshot) delete pendingBackendSyncByStore[normTargetKey];
+        if (backendSyncTimers[normTargetKey]) {
+            clearTimeout(backendSyncTimers[normTargetKey]);
+            delete backendSyncTimers[normTargetKey];
+        }
+
+        if (mySyncEpoch !== _backendSyncSessionEpoch) {
+            return false;
         }
 
         // Verify store is still active before dispatching over the network
@@ -5851,25 +5886,35 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
                                   localStorage.getItem('billnaw_shop_code') ||
                                   (shopProfile && (shopProfile.storeCode || shopProfile.id)) ||
                                   null;
-        if (!currentActiveCode || String(currentActiveCode).trim().toUpperCase() !== String(targetStoreCode).trim().toUpperCase()) {
-            const qMap = await _readOfflineSyncQueueMapWithIdbFallback();
-            if (Object.keys(payloadToSend).length > 0) {
-                qMap[targetStoreCode] = _mergePendingPayloads(qMap[targetStoreCode], payloadToSend, targetStoreCode);
-                writeOfflineSyncQueueMap(qMap);
+        if (!currentActiveCode || _normalizeSyncStoreKey(currentActiveCode) !== normTargetKey) {
+            if (mySyncEpoch === _backendSyncSessionEpoch) {
+                const qMap = await _readOfflineSyncQueueMapWithIdbFallback();
+                if (mySyncEpoch === _backendSyncSessionEpoch && Object.keys(payloadToSend).length > 0) {
+                    qMap[targetStoreCode] = _mergePendingPayloads(qMap[targetStoreCode], payloadToSend, targetStoreCode);
+                    writeOfflineSyncQueueMap(qMap);
+                }
             }
             console.warn(`[BACKEND SYNC] Active store changed during sync (${targetStoreCode} -> ${currentActiveCode}). Preserving queued payload under original storeCode.`);
             return false;
         }
 
         const qMapBefore = await _readOfflineSyncQueueMapWithIdbFallback();
+        if (mySyncEpoch !== _backendSyncSessionEpoch) {
+            return false;
+        }
         const existingQueueKey = Object.keys(qMapBefore).find(k =>
-            String(qMapBefore[k]?.storeCode || k).trim().toUpperCase() === String(targetStoreCode).trim().toUpperCase()
+            _normalizeSyncStoreKey(qMapBefore[k]?.storeCode || k) === normTargetKey
         );
         const queuedForStore = existingQueueKey ? qMapBefore[existingQueueKey] : null;
-        const finalPayload = isFromOfflineQueue
-            ? (queuedForStore ? { ...queuedForStore, storeCode: targetStoreCode } : { ...sanitizedPartial, storeCode: targetStoreCode })
+        if (useOfflineSnapshot && !queuedForStore) {
+            // Queue was already drained and cleared by the immediately preceding in-flight sync;
+            // never fall back to a stale closure's sanitizedPartial (prevents double stockDeltas deduction).
+            return true;
+        }
+        const finalPayload = useOfflineSnapshot
+            ? { ...queuedForStore, storeCode: targetStoreCode }
             : _mergePendingPayloads(queuedForStore, payloadToSend, targetStoreCode);
-        if (!isFromOfflineQueue && Object.keys(payloadToSend).length > 0) {
+        if (!useOfflineSnapshot && Object.keys(payloadToSend).length > 0) {
             const qKeySave = existingQueueKey || targetStoreCode;
             qMapBefore[qKeySave] = { ...finalPayload };
             writeOfflineSyncQueueMap(qMapBefore);
@@ -6103,6 +6148,16 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
             }
             const res = await fetch('/api/sync/store-data', fetchOptions);
             if (timeoutId) clearTimeout(timeoutId);
+            // Cross-tenant safety: if the store switched or tenant local data was purged while this fetch was in-flight,
+            // discard response side effects so Store A never mutates Store B's menu, stock, version, or auth tokens.
+            const postFetchStoreCode = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) ||
+                                       localStorage.getItem('billnaw_store_code') ||
+                                       localStorage.getItem('billnaw_shop_code') ||
+                                       (shopProfile && (shopProfile.storeCode || shopProfile.id)) ||
+                                       null;
+            if (mySyncEpoch !== _backendSyncSessionEpoch || !postFetchStoreCode || _normalizeSyncStoreKey(postFetchStoreCode) !== normTargetKey) {
+                return false;
+            }
             if (typeof window !== 'undefined') window._lastBackendSyncStatus = res ? Number(res.status || 0) : 0;
             if (res && res.ok) {
                 let respJson = null;
@@ -6139,7 +6194,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
                     if (typeof runBackgroundHealthCheck === 'function') runBackgroundHealthCheck(true, { forceFull: true });
                 }
                 const latestGen = (typeof window !== 'undefined' && window._syncQueueGenByStore)
-                    ? (window._syncQueueGenByStore[targetStoreCode] || 0)
+                    ? (window._syncQueueGenByStore[normTargetKey] || 0)
                     : dispatchGen;
                 const qMapAfter = readOfflineSyncQueueMap();
                 const qKeyAfter = existingQueueKey || targetStoreCode;
@@ -6236,7 +6291,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
                         }
                     });
                     const latestGenErr = (typeof window !== 'undefined' && window._syncQueueGenByStore)
-                        ? (window._syncQueueGenByStore[targetStoreCode] || 0)
+                        ? (window._syncQueueGenByStore[normTargetKey] || 0)
                         : dispatchGen;
                     const concurrentRemainder = (latestGenErr !== dispatchGen && existingBucket)
                         ? _subtractCommittedFromQueue(existingBucket, finalPayload)
@@ -6289,6 +6344,9 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
             }
         } catch (err) {
             if (timeoutId) clearTimeout(timeoutId);
+            if (mySyncEpoch !== _backendSyncSessionEpoch) {
+                return false;
+            }
             console.warn('[BACKEND SYNC] Network defer / offline:', err.message);
             const qMapErr = await _readOfflineSyncQueueMapWithIdbFallback();
             const qKey = existingQueueKey || targetStoreCode;
@@ -6319,13 +6377,71 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
         return false;
     };
 
+    const doSync = (targetStoreCode = activeStoreCode, wantImmediate = false, useOfflineSnapshot = false) => {
+        const mySyncEpoch = _backendSyncSessionEpoch;
+        const normTargetKey = _normalizeSyncStoreKey(targetStoreCode);
+        if (inFlightBackendSyncByStore[normTargetKey]) {
+            if (wantImmediate) pendingImmediateDrainByStore[normTargetKey] = true;
+            if (useOfflineSnapshot) pendingOfflineFlushByStore[normTargetKey] = true;
+            if (!followUpBackendSyncByStore[normTargetKey]) {
+                followUpBackendSyncByStore[normTargetKey] = inFlightBackendSyncByStore[normTargetKey]
+                    .catch(() => false)
+                    .then(() => {
+                        if (mySyncEpoch !== _backendSyncSessionEpoch) {
+                            return false;
+                        }
+                        const hasQueued = Boolean(
+                            pendingBackendSyncByStore[normTargetKey] &&
+                            Object.keys(pendingBackendSyncByStore[normTargetKey]).length > 0
+                        );
+                        const hasOfflinePending = Boolean(pendingOfflineFlushByStore[normTargetKey]);
+                        const shouldDrainNow = Boolean(pendingImmediateDrainByStore[normTargetKey]);
+                        delete followUpBackendSyncByStore[normTargetKey];
+                        delete pendingOfflineFlushByStore[normTargetKey];
+                        if (!hasQueued && !hasOfflinePending) {
+                            delete pendingImmediateDrainByStore[normTargetKey];
+                            return true;
+                        }
+                        if (shouldDrainNow || hasOfflinePending) {
+                            delete pendingImmediateDrainByStore[normTargetKey];
+                            return doSync(targetStoreCode, true, !hasQueued && hasOfflinePending);
+                        }
+                        if (!backendSyncTimers[normTargetKey]) {
+                            const debounceMs = (typeof _shouldDirectWriteFirestoreSdk === 'function' && _shouldDirectWriteFirestoreSdk()) ? 1200 : 250;
+                            backendSyncTimers[normTargetKey] = setTimeout(() => {
+                                delete backendSyncTimers[normTargetKey];
+                                doSync(targetStoreCode, false, false);
+                            }, debounceMs);
+                        }
+                        return true;
+                    });
+            }
+            return followUpBackendSyncByStore[normTargetKey];
+        }
+
+        const activePromise = (async () => {
+            try {
+                return await _executeSingleSync(targetStoreCode, useOfflineSnapshot);
+            } finally {
+                if (inFlightBackendSyncByStore[normTargetKey] === activePromise) {
+                    delete inFlightBackendSyncByStore[normTargetKey];
+                }
+            }
+        })();
+        inFlightBackendSyncByStore[normTargetKey] = activePromise;
+        return activePromise;
+    };
+
     if (immediate) {
-        return await doSync(activeStoreCode);
+        return await doSync(activeStoreCode, true, isFromOfflineQueue);
     } else {
-        if (backendSyncTimers[activeStoreCode]) clearTimeout(backendSyncTimers[activeStoreCode]);
+        if (backendSyncTimers[normActiveStoreKey]) clearTimeout(backendSyncTimers[normActiveStoreKey]);
         // Coalesce rapid non-critical taps: 250ms when Backend REST is the primary live writer, 1200ms only during dual SDK writes
         const debounceMs = (typeof _shouldDirectWriteFirestoreSdk === 'function' && _shouldDirectWriteFirestoreSdk()) ? 1200 : 250;
-        backendSyncTimers[activeStoreCode] = setTimeout(() => doSync(activeStoreCode), debounceMs);
+        backendSyncTimers[normActiveStoreKey] = setTimeout(() => {
+            delete backendSyncTimers[normActiveStoreKey];
+            doSync(activeStoreCode, false, isFromOfflineQueue);
+        }, debounceMs);
         return true;
     }
 }
@@ -7461,6 +7577,13 @@ async function persistCheckoutPacket({ tableId = null, tableData = null, newOrde
             }
             qMap[existingKey] = mergedPacket;
             writeOfflineSyncQueueMap(qMap);
+            // Bump per-store queue generation so any concurrently in-flight POST /api/sync/store-data
+            // subtracts only its own committed payload instead of wiping newly persisted checkout packets.
+            if (typeof window !== 'undefined') {
+                const normScKey = _normalizeSyncStoreKey(sc);
+                window._syncQueueGenByStore = window._syncQueueGenByStore || {};
+                window._syncQueueGenByStore[normScKey] = (window._syncQueueGenByStore[normScKey] || 0) + 1;
+            }
         }
     } catch (_) {}
 
@@ -8791,11 +8914,7 @@ function clearAllTenantLocalData() {
             try { window.culinaryInventory.resetLocalState(); } catch (_) {}
         }
 
-        Object.keys(backendSyncTimers || {}).forEach(k => {
-            try { clearTimeout(backendSyncTimers[k]); } catch (e) {}
-            delete backendSyncTimers[k];
-        });
-        pendingBackendSyncByStore = {};
+        resetBackendSyncQueues();
         _lastPersistedTableState = {};
 
         if (typeof shopProfile !== 'undefined') {
@@ -9874,7 +9993,7 @@ async function initDatabase() {
             TENANT_CACHE_LOCALSTORAGE_KEYS.forEach(k => {
                 try { localStorage.removeItem(k); } catch (e) {}
             });
-            pendingBackendSyncByStore = {};
+            resetBackendSyncQueues();
             _lastPersistedTableState = {};
             shopProfile = { name: '', storeCode: currentStoreCode };
             menuItems = [];

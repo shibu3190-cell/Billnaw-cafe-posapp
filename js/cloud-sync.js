@@ -485,12 +485,24 @@ function activateStaffProfileSession(staff, options = {}) {
 // ============================================================================
 
 let _staffPresenceHeartbeatTimer = null;
+let _staffPresenceInitRetryTimer = null;
+let _presenceSessionEpoch = 0;
 let _currentSessionStaffId = null;
 let _sessionStartTime = Date.now();
 let _cachedActiveMinutes = 0;
 
+function _clearStaffPresenceInitRetry() {
+    if (_staffPresenceInitRetryTimer) {
+        clearTimeout(_staffPresenceInitRetryTimer);
+        _staffPresenceInitRetryTimer = null;
+    }
+}
+
 async function registerStaffSessionCloud(staff) {
     if (!staff || !staff.id) return;
+    _clearStaffPresenceInitRetry();
+    const myEpoch = ++_presenceSessionEpoch;
+    const expectedStaffId = String(staff.id);
     _currentSessionStaffId = staff.id;
     _sessionStartTime = Date.now();
     _cachedActiveMinutes = 0;
@@ -500,7 +512,7 @@ async function registerStaffSessionCloud(staff) {
     const devInfo = `${navigator.userAgent.slice(0, 60)} | ${(navigator.userAgentData?.platform || navigator.platform || 'web')}`;
 
     const sessionPayload = {
-        staffId: String(staff.id),
+        staffId: expectedStaffId,
         staffName: staff.name,
         role: staff.role,
         status: 'online',
@@ -511,31 +523,82 @@ async function registerStaffSessionCloud(staff) {
         totalActiveMinutesToday: 0
     };
 
+    const _isStillCurrentSession = () => (
+        myEpoch === _presenceSessionEpoch &&
+        String(_currentSessionStaffId || '') === expectedStaffId &&
+        !(typeof window !== 'undefined' && window.isTerminalLocked === true)
+    );
+
+    const _writeOnlinePresence = async () => {
+        if (!_isStillCurrentSession()) return false;
+        if (!window.firestoreDB || !window.firestoreDoc || !window.firestoreSetDoc) return false;
+        // Wait for Firebase Auth hydration when window.auth is present so rules never reject with permission-denied
+        if (window.auth && !window.auth.currentUser) return false;
+        const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
+        const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', expectedStaffId);
+        if (!docRef) return false;
+        await window.firestoreSetDoc(docRef, { ...sessionPayload, lastHeartbeat: new Date().toISOString() }, { merge: true });
+        return true;
+    };
+
     // Write to Firestore /{rootCollection}/{shopId}/staffSessions/{staffId}
+    let wroteNow = false;
     try {
-        if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
-            const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
-            const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', String(staff.id));
-            if (docRef) {
-                await window.firestoreSetDoc(docRef, sessionPayload, { merge: true });
-            }
-        }
+        wroteNow = await _writeOnlinePresence();
     } catch(e) {
         console.warn("[Presence] Cloud registration offline fallback:", e.message);
     }
 
+    if (!_isStillCurrentSession()) return;
+
+    // On page reload within a 24h shift, unlockTerminal can run before Firebase SDK/Auth finishes initializing.
+    // Use a serialized setTimeout chain (~8s bounded wait) so staffSessions recovers from beforeunload's 'offline' status.
+    if (!wroteNow) {
+        let attempts = 0;
+        const maxAttempts = 32; // ~8s bounded wait
+        const scheduleRetry = () => {
+            if (!_isStillCurrentSession() || attempts >= maxAttempts) {
+                _clearStaffPresenceInitRetry();
+                return;
+            }
+            _staffPresenceInitRetryTimer = setTimeout(async () => {
+                _staffPresenceInitRetryTimer = null;
+                attempts++;
+                if (!_isStillCurrentSession()) return;
+                let ok = false;
+                try {
+                    ok = await _writeOnlinePresence();
+                } catch (_) {
+                    ok = false;
+                }
+                if (!ok && _isStillCurrentSession() && attempts < maxAttempts) {
+                    scheduleRetry();
+                }
+            }, 250);
+        };
+        scheduleRetry();
+    }
+
     // Start 5-minute active-only presence heartbeat (cuts ~80% of idle Firestore writes)
-    _startStaffPresenceHeartbeat(shopId, String(staff.id));
+    _startStaffPresenceHeartbeat(shopId, expectedStaffId, myEpoch);
 }
 
-function _startStaffPresenceHeartbeat(shopId, staffId) {
+function _isActivePresenceSession(sessionEpoch, expectedStaffId) {
+    return (
+        sessionEpoch === _presenceSessionEpoch &&
+        String(_currentSessionStaffId || '') === String(expectedStaffId) &&
+        !(typeof window !== 'undefined' && window.isTerminalLocked === true)
+    );
+}
+
+function _startStaffPresenceHeartbeat(shopId, staffId, sessionEpoch) {
     if (_staffPresenceHeartbeatTimer) {
         clearInterval(_staffPresenceHeartbeatTimer);
         _staffPresenceHeartbeatTimer = null;
     }
 
     _staffPresenceHeartbeatTimer = setInterval(async () => {
-        if (!_currentSessionStaffId || !shopId) return;
+        if (!_isActivePresenceSession(sessionEpoch, staffId) || !shopId) return;
 
         const isHidden = (typeof document !== 'undefined' && document.visibilityState === 'hidden');
         if (isHidden) return;
@@ -562,6 +625,8 @@ function _startStaffPresenceHeartbeat(shopId, staffId) {
 }
 
 function stopStaffPresenceHeartbeat() {
+    _presenceSessionEpoch++;
+    _clearStaffPresenceInitRetry();
     if (_staffPresenceHeartbeatTimer) {
         clearInterval(_staffPresenceHeartbeatTimer);
         _staffPresenceHeartbeatTimer = null;

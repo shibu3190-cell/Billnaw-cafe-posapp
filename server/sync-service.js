@@ -1018,6 +1018,11 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
 
   let resolvedMenuVersion = null;
   let staleMenuRejected = false;
+  let isUnchangedMenuEcho = false;
+  const existingCloudMenuCount = (() => {
+    const rawCloudMenu = existingRootFields?.menu ? firestoreValueToJson(existingRootFields.menu) : cachedStore?.menu;
+    return Array.isArray(rawCloudMenu) ? rawCloudMenu.length : null;
+  })();
   const isMenuCatalogWrite = Array.isArray(payload.menu) ||
                              Array.isArray(payload.categories) ||
                              Array.isArray(payload.deletedMenuIds) ||
@@ -1046,6 +1051,8 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
 
     const existingCloudMenu = (existingRootFields?.menu ? firestoreValueToJson(existingRootFields.menu) : null) ||
                               (Array.isArray(cachedStore?.menu) ? cachedStore.menu : null);
+    const existingCloudCategories = (existingRootFields?.categories ? firestoreValueToJson(existingRootFields.categories) : null) ||
+                                    (Array.isArray(cachedStore?.categories) ? cachedStore.categories : null);
     const existingDeletedIds = (existingRootFields?.deletedMenuIds ? firestoreValueToJson(existingRootFields.deletedMenuIds) : null) ||
                                (Array.isArray(cachedStore?.deletedMenuIds) ? cachedStore.deletedMenuIds : []);
     const existingDeletedNames = (existingRootFields?.deletedMenuNames ? firestoreValueToJson(existingRootFields.deletedMenuNames) : null) ||
@@ -1150,9 +1157,50 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       fieldsToPatch.deletedMenuNames = sourceDelNames.filter(n => !finalActiveNames.has(String(n).trim().toLowerCase()));
     }
     if (Array.isArray(payload.categories)) fieldsToPatch.categories = payload.categories;
+    // Cost Guard: On same-version reload echoes where merged menu/categories/tombstones are strictly identical
+    // to existing cloud state, keep existingCloudMenuVer instead of triggering a spurious +1 version bump.
+    if (isSameVerConcurrent && existingCloudMenuVer > 0) {
+      const _catalogFp = (menuArr, catsArr, delIdsArr, delNamesArr) => JSON.stringify({
+        menu: Array.isArray(menuArr) ? menuArr.map(m => {
+          if (!m || typeof m !== 'object') return m;
+          const { _stockUnchanged, stockUpdatedAt, ...rest } = m;
+          return rest;
+        }) : null,
+        categories: Array.isArray(catsArr) ? catsArr : null,
+        deletedMenuIds: Array.isArray(delIdsArr) ? [...delIdsArr].map(id => String(id).trim()).filter(Boolean).sort() : [],
+        deletedMenuNames: Array.isArray(delNamesArr) ? [...delNamesArr].map(n => String(n).trim().toLowerCase()).filter(Boolean).sort() : []
+      });
+      const prevFp = _catalogFp(existingCloudMenu, existingCloudCategories, existingDeletedIds, existingDeletedNames);
+      const nextFp = _catalogFp(
+        Array.isArray(fieldsToPatch.menu) ? fieldsToPatch.menu : existingCloudMenu,
+        Array.isArray(fieldsToPatch.categories) ? fieldsToPatch.categories : existingCloudCategories,
+        Array.isArray(fieldsToPatch.deletedMenuIds) ? fieldsToPatch.deletedMenuIds : existingDeletedIds,
+        Array.isArray(fieldsToPatch.deletedMenuNames) ? fieldsToPatch.deletedMenuNames : existingDeletedNames
+      );
+      if (prevFp === nextFp) {
+        resolvedMenuVersion = existingCloudMenuVer;
+        fieldsToPatch.menuVersion = existingCloudMenuVer;
+        isUnchangedMenuEcho = true;
+      }
+    }
   } else if (incomingMenuVer !== null) {
     resolvedMenuVersion = Math.max(existingCloudMenuVer, incomingMenuVer);
     fieldsToPatch.menuVersion = resolvedMenuVersion;
+    if (existingCloudMenuVer > 0 && resolvedMenuVersion === existingCloudMenuVer) {
+      isUnchangedMenuEcho = true;
+    }
+  }
+
+  // Keep profile.menuVersion aligned with authoritative root/cloud menuVersion so profile metadata never drifts behind
+  const authoritativeMenuVerForProfile = Math.max(
+    Number(resolvedMenuVersion || 0) || 0,
+    Number(existingCloudMenuVer || 0) || 0
+  );
+  if (fieldsToPatch.profile && typeof fieldsToPatch.profile === 'object' && authoritativeMenuVerForProfile > 0) {
+    const currentProfileVer = Number(fieldsToPatch.profile.menuVersion || 0) || 0;
+    if (currentProfileVer < authoritativeMenuVerForProfile) {
+      fieldsToPatch.profile = { ...fieldsToPatch.profile, menuVersion: authoritativeMenuVerForProfile };
+    }
   }
 
   let mergedTables = null;
@@ -1459,11 +1507,17 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       if (resolvedKey) {
         const merged = _mergeClientOrderEntry(rootHistMap.get(resolvedKey), item);
         if (merged) {
-          rootHistMap.set(resolvedKey, merged);
+          const normalizedMerged = (merged && typeof merged === 'object' && (merged.status === undefined || merged.status === null || String(merged.status).trim() === ''))
+            ? { ...merged, status: _isServerOrderVoid(merged) ? 'VOID' : 'PAID' }
+            : merged;
+          rootHistMap.set(resolvedKey, normalizedMerged);
           if (bKey && !billNoToKeyMap.has(bKey)) billNoToKeyMap.set(bKey, resolvedKey);
         }
       } else if (payload.allowVoidAndEdit !== false) {
-        rootHistMap.set(String(Math.random()), item);
+        const normalizedFallback = (item && typeof item === 'object' && (item.status === undefined || item.status === null || String(item.status).trim() === ''))
+          ? { ...item, status: _isServerOrderVoid(item) ? 'VOID' : 'PAID' }
+          : item;
+        rootHistMap.set(String(Math.random()), normalizedFallback);
       }
     });
     if (unauthorizedOrderMutationAttempted && payload.allowVoidAndEdit === false) {
@@ -1689,16 +1743,28 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     const stockModSet = Array.isArray(payload.stockModifiedIds)
       ? new Set(payload.stockModifiedIds.map(id => String(id).trim()).filter(Boolean))
       : null;
+    const existingDocStockLevels = existingStockDoc?.fields?.levels ? firestoreValueToJson(existingStockDoc.fields.levels) : null;
+    const existingDocItemTs = existingStockDoc?.fields?.itemTimestamps ? firestoreValueToJson(existingStockDoc.fields.itemTimestamps) : null;
+    const existingDocUpdatedStr = existingStockDoc?.fields?.updatedAt ? firestoreValueToJson(existingStockDoc.fields.updatedAt) : (existingStockDoc?.updateTime || '');
+    const existingDocFallbackTs = existingDocUpdatedStr ? (Date.parse(existingDocUpdatedStr) || 0) : 0;
     for (const m of fieldsToPatch.menu) {
       if (m && m.trackStock === true && m.id !== undefined) {
         const idStr = String(m.id).trim();
+        const qty = (m.stockQty !== undefined) ? m.stockQty : m.stock;
+        const numQty = Number(qty);
+        const hasCloudDocLevel = Boolean(existingDocStockLevels && Object.prototype.hasOwnProperty.call(existingDocStockLevels, idStr));
+        const cloudDocQty = hasCloudDocLevel ? Number(existingDocStockLevels[idStr]) : null;
+        const cloudDocTs = Number(existingDocItemTs?.[idStr] || 0) || existingDocFallbackTs;
+        if (hasCloudDocLevel && Number.isFinite(cloudDocQty) && !Object.prototype.hasOwnProperty.call(carriedStockLevels, idStr)) {
+          carriedStockLevels[idStr] = { qty: cloudDocQty, updatedAt: cloudDocTs };
+        }
         const cachedStockTs = Number(carriedStockLevels[idStr]?.updatedAt || 0) || 0;
         const itemTs = Number(m.stockUpdatedAt ?? m.updatedAt ?? 0) || 0;
+        const matchesCloudLevel = Boolean(hasCloudDocLevel && Number.isFinite(cloudDocQty) && Number.isFinite(numQty) && cloudDocQty === numQty);
         const shouldRecordFromMenu = stockModSet
-          ? stockModSet.has(idStr)
-          : (!Object.prototype.hasOwnProperty.call(carriedStockLevels, idStr) || (itemTs > 0 && itemTs >= cachedStockTs));
+          ? (stockModSet.has(idStr) && !matchesCloudLevel)
+          : (!matchesCloudLevel && (!Object.prototype.hasOwnProperty.call(carriedStockLevels, idStr) || (itemTs > 0 && itemTs >= cachedStockTs)));
         if (shouldRecordFromMenu) {
-          const qty = (m.stockQty !== undefined) ? m.stockQty : m.stock;
           _recordCleanStock(m.id, qty, { isExplicitOverride: true });
         }
       }
@@ -1917,10 +1983,46 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   }
 
   const staffToSubdoc = Array.isArray(finalStaffArray) ? finalStaffArray : (Array.isArray(payload.staff) ? payload.staff : []);
+  const _staffSemanticKey = (st) => {
+    if (!st || typeof st !== 'object') return '';
+    return JSON.stringify({
+      id: String(st.id ?? st.staffId ?? '').trim(),
+      name: String(st.name ?? '').trim(),
+      role: String(st.role ?? '').trim(),
+      pin: st.pin ?? null,
+      pinHash: st.pinHash ?? st.pin_hash ?? null,
+      pinSalt: st.pinSalt ?? st.pin_salt ?? null,
+      pinVersion: st.pinVersion ?? null,
+      status: st.status ?? null,
+      active: st.active ?? null,
+      isActive: st.isActive ?? null,
+      isLocked: Boolean(st.isLocked),
+      mustChangePin: st.mustChangePin ?? null,
+      otpConsumed: st.otpConsumed ?? null,
+      stationProfile: st.stationProfile ?? null,
+      allowedTabs: st.allowedTabs ?? null,
+      phone: st.phone ?? null,
+      email: st.email ?? null,
+      permissions: st.permissions ?? null
+    });
+  };
+  const existingStaffBaseline = (existingStaff.length > 0)
+    ? existingStaff
+    : (Array.isArray(cachedStore?.staff) ? cachedStore.staff : []);
+  const existingStaffKeyMap = new Map();
+  if ((rootReadSucceeded || existingStaffBaseline.length > 0) && payload.replaceStaff !== true) {
+    for (const es of existingStaffBaseline) {
+      const esId = String(es?.id || es?.staffId || '').trim();
+      if (esId) existingStaffKeyMap.set(esId, _staffSemanticKey(es));
+    }
+  }
   for (const s of staffToSubdoc) {
     if (s && (s.id || s.staffId)) {
       const sId = String(s.id || s.staffId).trim();
       if (!sId || deletedStaffIdSet.has(sId)) continue;
+      if (existingStaffKeyMap.size > 0 && existingStaffKeyMap.has(sId) && existingStaffKeyMap.get(sId) === _staffSemanticKey(s)) {
+        continue;
+      }
       const subdocUrl = `${base}/${collection}/${encodeURIComponent(code)}/staff/${encodeURIComponent(sId)}`;
       postRootTasks.push(
         fetchWithTimeout(subdocUrl, {
@@ -2002,27 +2104,39 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   }
 
   // 4. Sync Menu Metadata Subcollection (/{collection}/{storeCode}/menu_meta/version)
+  // Cost Guard: Skip redundant PATCH when reload echoes an unchanged menuVersion & itemCount.
   if (fieldsToPatch.menuVersion !== undefined || Array.isArray(fieldsToPatch.menu) || Array.isArray(fieldsToPatch.categories)) {
-    const metaDocUrl = `${base}/${collection}/${encodeURIComponent(code)}/menu_meta/version`;
     const finalVer = resolvedMenuVersion !== null ? resolvedMenuVersion : Date.now();
-    const metaFields = {
-      version: finalVer,
-      menuVersion: finalVer,
-      updatedAt: timestamp,
-      updatedBy: payload.profile?.name || payload.updatedBy || 'Admin'
-    };
-    if (Array.isArray(fieldsToPatch.menu)) {
-      metaFields.itemCount = fieldsToPatch.menu.length;
-    }
-    postRootTasks.push(
-      fetchWithTimeout(metaDocUrl, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fields: jsonToFirestoreFields(metaFields) })
-      }).catch((err) => {
-        console.warn('[SYNC REST] menu_meta patch notice:', err?.message || err);
-      })
+    const nextItemCount = Array.isArray(fieldsToPatch.menu) ? fieldsToPatch.menu.length : null;
+    const itemCountUnchanged = (nextItemCount === null || existingCloudMenuCount === null || nextItemCount === existingCloudMenuCount);
+    const shouldSkipMenuMetaPatch = Boolean(
+      (rootReadSucceeded || existingCloudMenuVer > 0) &&
+      existingCloudMenuVer > 0 &&
+      finalVer === existingCloudMenuVer &&
+      isUnchangedMenuEcho &&
+      itemCountUnchanged
     );
+    if (!shouldSkipMenuMetaPatch) {
+      const metaDocUrl = `${base}/${collection}/${encodeURIComponent(code)}/menu_meta/version`;
+      const metaFields = {
+        version: finalVer,
+        menuVersion: finalVer,
+        updatedAt: timestamp,
+        updatedBy: payload.profile?.name || payload.updatedBy || 'Admin'
+      };
+      if (Array.isArray(fieldsToPatch.menu)) {
+        metaFields.itemCount = fieldsToPatch.menu.length;
+      }
+      postRootTasks.push(
+        fetchWithTimeout(metaDocUrl, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fields: jsonToFirestoreFields(metaFields) })
+        }).catch((err) => {
+          console.warn('[SYNC REST] menu_meta patch notice:', err?.message || err);
+        })
+      );
+    }
   }
 
   // 5. Sync Invoices Subcollection (/{collection}/{storeCode}/invoices/{invoiceId})

@@ -886,6 +886,9 @@ function unlockTerminal(staff, showWelcomeToast = true, options = {}) {
     if (typeof startSessionHeartbeat === 'function') {
         startSessionHeartbeat(sessionRecord);
     }
+    if (typeof registerStaffSessionCloud === 'function') {
+        registerStaffSessionCloud(staff);
+    }
 
     const overlay = document.getElementById('loginOverlay');
     if (overlay) overlay.style.display = 'none';
@@ -939,6 +942,8 @@ function lockTerminal(notify = true) {
 
     isTerminalLocked = true;
     window.isTerminalLocked = true;
+    if (typeof stopSessionHeartbeat === 'function') stopSessionHeartbeat();
+    if (typeof stopStaffPresenceHeartbeat === 'function') stopStaffPresenceHeartbeat();
     currentStaff = null;
     window.currentStaff = null;
     if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
@@ -1111,6 +1116,7 @@ function lockTerminalByRemote(lockedSession) {
 
     // 2. Purge active staff
     if (typeof stopSessionHeartbeat === 'function') stopSessionHeartbeat();
+    if (typeof stopStaffPresenceHeartbeat === 'function') stopStaffPresenceHeartbeat();
     if (typeof window !== 'undefined') {
         window.currentSessionId = null;
         window.currentStaff = null;
@@ -2291,6 +2297,9 @@ async function logoutStaff() {
     // 2. End active staff session & stop heartbeats
     if (typeof stopSessionHeartbeat === 'function') {
         stopSessionHeartbeat();
+    }
+    if (typeof stopStaffPresenceHeartbeat === 'function') {
+        stopStaffPresenceHeartbeat();
     }
     const currentSessId = (typeof window !== 'undefined' && window.currentSessionId) || (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_current_session_id') : null);
     if (currentSessId && typeof syncSessionRecordToCloud === 'function') {
