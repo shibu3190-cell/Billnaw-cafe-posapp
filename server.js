@@ -89,6 +89,7 @@ import {
   deleteDishRecipe,
   deductOrderInventory,
   deductOrdersBatch,
+  adjustOrderInventoryDelta,
   calculateDishCosting,
   getTransfers,
   createTransfer,
@@ -2361,13 +2362,15 @@ app.post('/api/sync/store-data', async (req, res) => {
     );
     const allowVoidOnly = Boolean(voidAndEditRbac.allowed && voidAndEditRbac.elevatedVoid === true);
 
+    const verifiedEditorRole = String(voidAndEditRbac.role || supervisorEditRbac.role || auth.role || '').trim();
     const result = await syncStoreToFirestoreREST(code, {
       ownerEmail: normalizedEmail || undefined,
       profile: safeProfile,
       allowVoidAndEdit,
       allowVoidOnly,
+      verifiedEditorRole,
       staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates, stockDeltas, stockModifiedIds, replaceMenu
-    }, { canEditStock: Boolean(menuStockRbac.allowed) });
+    }, { canEditStock: Boolean(menuStockRbac.allowed), canRestoreStock: allowVoidAndEdit });
     res.status(result.success ? 200 : (result.status >= 400 ? result.status : 500)).json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message || 'Sync failed' });
@@ -2887,6 +2890,18 @@ app.post('/api/inventory/pos-deduct-batch', async (req, res) => {
     const ctx = guardInventoryRoute(req, res, { allowedPermissions: ['settle_bills', 'manage_inventory'] });
     if (!ctx) return;
     const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => deductOrdersBatch(req.body?.orders ?? req.body, sc));
+    res.status(result.status).json(result.data);
+  } catch (err) {
+    sendInventoryError(res, err);
+  }
+});
+
+// Settled Bill Edit Net Inventory Delta Adjustment (strict manage_inventory supervisor RBAC, idempotent by orderId + editVersion)
+app.post('/api/inventory/pos-adjust-delta', async (req, res) => {
+  try {
+    const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
+    if (!ctx) return;
+    const result = await executeTenantInventoryMutation(ctx.storeCode, (sc) => adjustOrderInventoryDelta(req.body, sc));
     res.status(result.status).json(result.data);
   } catch (err) {
     sendInventoryError(res, err);

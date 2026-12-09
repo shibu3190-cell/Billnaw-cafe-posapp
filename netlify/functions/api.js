@@ -84,6 +84,7 @@ import {
   getRestockExpenses,
   deductOrderInventory,
   deductOrdersBatch,
+  adjustOrderInventoryDelta,
   ensureTenantInventoryHydrated,
   persistTenantInventoryOrThrow,
   executeTenantInventoryRead,
@@ -1439,14 +1440,16 @@ export async function handler(event, context) {
     );
     const allowVoidOnly = Boolean(voidAndEditRbac.allowed && voidAndEditRbac.elevatedVoid === true);
 
+    const verifiedEditorRole = String(voidAndEditRbac.role || supervisorEditRbac.role || auth.role || '').trim();
     try {
       const result = await syncStoreToFirestoreREST(storeCode, {
         ownerEmail: normalizedEmail || undefined,
         profile: safeProfile,
         allowVoidAndEdit,
         allowVoidOnly,
+        verifiedEditorRole,
         staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates, stockDeltas, stockModifiedIds, replaceMenu
-      }, { canEditStock: Boolean(menuStockRbac.allowed) });
+      }, { canEditStock: Boolean(menuStockRbac.allowed), canRestoreStock: allowVoidAndEdit });
       return jsonResponse(result.success ? 200 : (result.status >= 400 ? result.status : 500), result, extraHeaders);
     } catch (err) {
       return jsonResponse(500, { success: false, error: err.message || 'Sync failed' }, extraHeaders);
@@ -2225,6 +2228,13 @@ export async function handler(event, context) {
     const gate = guardNetlifyInventoryRoute({ allowedPermissions: ['settle_bills', 'manage_inventory'] });
     if (!gate.ok) return gate.response;
     const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => deductOrdersBatch(body?.orders ?? body, sc));
+    return jsonResponse(res.status, res.data, gate.extraHeaders);
+  }
+
+  if (event.httpMethod === 'POST' && cleanPath === '/inventory/pos-adjust-delta') {
+    const gate = guardNetlifyInventoryRoute({ requiredPermission: 'manage_inventory' });
+    if (!gate.ok) return gate.response;
+    const res = await executeTenantInventoryMutation(gate.storeCode, (sc) => adjustOrderInventoryDelta(body || {}, sc));
     return jsonResponse(res.status, res.data, gate.extraHeaders);
   }
 

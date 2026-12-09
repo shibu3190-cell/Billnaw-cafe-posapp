@@ -2099,7 +2099,7 @@ async function confirmClearAllData() {
             'billnaw_culinary_batches', 'billnaw_culinary_recipes', 'billnaw_culinary_subs',
             'billnaw_deleted_menu_ids', 'billnaw_deleted_menu_names', 'billnaw_deleted_staff_ids',
             'billnaw_menu_version', 'billnaw_menu_customized', 'billnaw_offline_sync_queue',
-            'billnaw_pending_pos_deduct_queue', 'pos_order_history'
+            'billnaw_pending_pos_deduct_queue', 'billnaw_pending_pos_adjust_delta_queue', 'pos_order_history'
         ].forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
         try {
             const recipeFlagKeys = [];

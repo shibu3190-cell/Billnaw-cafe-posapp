@@ -1680,7 +1680,7 @@
                 'billnaw_session_revoked', 'billnaw_last_device_email', 'billnaw_last_store_code',
                 // R1.4 & tombstone / queue keys
                 'billnaw_menu_version', 'billnaw_deleted_menu_ids', 'billnaw_deleted_menu_names',
-                'billnaw_menu_customized', 'billnaw_offline_sync_queue', 'billnaw_pending_pos_deduct_queue', 'billnaw_deleted_staff_ids',
+                'billnaw_menu_customized', 'billnaw_offline_sync_queue', 'billnaw_pending_pos_deduct_queue', 'billnaw_pending_pos_adjust_delta_queue', 'billnaw_deleted_staff_ids',
                 'billnaw_active_kots', 'billnaw_last_kot_no', 'billnaw_last_bill_no', 'billnaw_daily_summary_v1', 'billnaw_unsynced_orders',
                 // Shop profile & legacy keys
                 'billnaw_shop_name', 'billnaw_store_profile', 'billnaw_shop_phone', 'billnaw_shop_address',
@@ -2689,6 +2689,13 @@
                 if (rawPosDeduct) {
                     const deductList = JSON.parse(rawPosDeduct);
                     if (Array.isArray(deductList) && deductList.some(e => e && e._storeCode && (!activeCode || String(e._storeCode).trim().toUpperCase() === activeCode))) {
+                        queueDrained = false;
+                    }
+                }
+                const rawPosAdjustDelta = localStorage.getItem('billnaw_pending_pos_adjust_delta_queue');
+                if (rawPosAdjustDelta) {
+                    const deltaList = JSON.parse(rawPosAdjustDelta);
+                    if (Array.isArray(deltaList) && deltaList.some(e => e && e._storeCode && (!activeCode || String(e._storeCode).trim().toUpperCase() === activeCode))) {
                         queueDrained = false;
                     }
                 }

@@ -240,102 +240,217 @@
         } catch (_) {}
     }
 
+    function _queuePendingPosAdjustDelta(deltaPayload) {
+        if (!deltaPayload || typeof deltaPayload !== 'object' || typeof localStorage === 'undefined') return;
+        if (!_isRealAuthenticatedCulinarySession()) return;
+        const activeCode = _getActiveCulinaryStoreCode();
+        const oid = String(deltaPayload.orderId || '').trim();
+        const editVer = Number(deltaPayload.editVersion);
+        const deltas = Array.isArray(deltaPayload.deltas) ? deltaPayload.deltas : [];
+        if (!activeCode || !oid || !Number.isInteger(editVer) || editVer < 1 || deltas.length === 0) return;
+        try {
+            const raw = localStorage.getItem('billnaw_pending_pos_adjust_delta_queue') || '[]';
+            const arr = JSON.parse(raw);
+            const list = Array.isArray(arr) ? arr : [];
+            const alreadyQueued = list.some(entry => {
+                if (!entry || typeof entry !== 'object') return false;
+                const entryStore = entry._storeCode ? String(entry._storeCode).trim().toUpperCase() : '';
+                return entryStore === activeCode && String(entry.orderId || '') === oid && Number(entry.editVersion) === editVer;
+            });
+            if (!alreadyQueued) {
+                list.push({ _storeCode: activeCode, orderId: oid, editVersion: editVer, deltas });
+                localStorage.setItem('billnaw_pending_pos_adjust_delta_queue', JSON.stringify(list.slice(-100)));
+            }
+        } catch (_) {}
+    }
+
+    async function _flushPendingPosAdjustDeltaQueue() {
+        const canManage = (typeof canManageInventoryRemote === 'function')
+            ? canManageInventoryRemote()
+            : (typeof _hasAllowedInventoryRole === 'function' ? _hasAllowedInventoryRole(['owner', 'admin', 'manager', 'superadmin']) : false);
+        if (!canManage || !_isRealAuthenticatedCulinarySession() || typeof localStorage === 'undefined') return;
+        const activeCode = _getActiveCulinaryStoreCode();
+        if (!activeCode) return;
+        const raw = localStorage.getItem('billnaw_pending_pos_adjust_delta_queue');
+        if (!raw) return;
+        let list;
+        try { list = JSON.parse(raw); } catch (_) { return; }
+        if (!Array.isArray(list) || list.length === 0) return;
+
+        const remaining = [];
+        const attemptedKeys = new Set();
+        const activeEntries = [];
+        const _deltaKey = (storeCode, orderId, editVersion) => {
+            const oid = String(orderId || '').trim();
+            const ver = Number(editVersion);
+            return (storeCode && oid && Number.isInteger(ver)) ? `${storeCode}:${oid}:${ver}` : '';
+        };
+
+        for (const entry of list) {
+            if (!entry || typeof entry !== 'object') continue;
+            const entryStore = entry._storeCode ? String(entry._storeCode).trim().toUpperCase() : '';
+            if (!entryStore) continue;
+            if (entryStore !== activeCode) {
+                remaining.push(entry);
+                continue;
+            }
+            const key = _deltaKey(activeCode, entry.orderId, entry.editVersion);
+            if (!key || !Array.isArray(entry.deltas) || entry.deltas.length === 0) continue;
+            attemptedKeys.add(key);
+            activeEntries.push(entry);
+        }
+
+        // Dispatch ascending by editVersion so monotonic server guard accepts every version in order
+        activeEntries.sort((a, b) => Number(a.editVersion || 0) - Number(b.editVersion || 0));
+
+        for (const entry of activeEntries) {
+            try {
+                const res = await fetch('/api/inventory/pos-adjust-delta', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        orderId: String(entry.orderId),
+                        editVersion: Number(entry.editVersion),
+                        deltas: entry.deltas
+                    })
+                });
+                const retryableStatus = res && (res.status === 401 || res.status === 408 || res.status === 429 || res.status >= 500);
+                if (!res || retryableStatus) {
+                    remaining.push(entry);
+                }
+            } catch (_) {
+                remaining.push(entry);
+            }
+        }
+
+        const merged = [...remaining];
+        const seenKeys = new Set(merged.map(e => _deltaKey(String(e?._storeCode || '').trim().toUpperCase(), e?.orderId, e?.editVersion)).filter(Boolean));
+        try {
+            const latestRaw = localStorage.getItem('billnaw_pending_pos_adjust_delta_queue');
+            const latestList = latestRaw ? JSON.parse(latestRaw) : [];
+            if (Array.isArray(latestList)) {
+                for (const cur of latestList) {
+                    if (!cur || !cur._storeCode) continue;
+                    const curStore = String(cur._storeCode).trim().toUpperCase();
+                    const curKey = _deltaKey(curStore, cur.orderId, cur.editVersion);
+                    if (curKey) {
+                        if (seenKeys.has(curKey) || (curStore === activeCode && attemptedKeys.has(curKey))) continue;
+                        seenKeys.add(curKey);
+                        merged.push(cur);
+                    } else if (curStore !== activeCode) {
+                        merged.push(cur);
+                    }
+                }
+            }
+        } catch (_) {}
+
+        if (merged.length > 0) {
+            localStorage.setItem('billnaw_pending_pos_adjust_delta_queue', JSON.stringify(merged.slice(-100)));
+        } else {
+            localStorage.removeItem('billnaw_pending_pos_adjust_delta_queue');
+        }
+    }
+
     async function flushPendingPosDeductQueue() {
         if (_isFlushingPosDeductQueue || !canDeductPosInventoryRemote() || !_isRealAuthenticatedCulinarySession() || typeof localStorage === 'undefined') return;
         _isFlushingPosDeductQueue = true;
         try {
             const activeCode = _getActiveCulinaryStoreCode();
             const raw = localStorage.getItem('billnaw_pending_pos_deduct_queue');
-            if (!raw) return;
-            const list = JSON.parse(raw);
-            if (!Array.isArray(list) || list.length === 0) return;
-            const remaining = [];
-            const attemptedOrderKeys = new Set();
-            const _entryDedupKey = (storeCode, orderObj) => {
-                const oid = String(orderObj?.id || orderObj?.orderId || '').trim();
-                return oid ? `${storeCode}:${oid}` : '';
-            };
-            const activeOrders = [];
-            const activeEntries = [];
-            for (const entry of list) {
-                if (!entry) continue;
-                const entryStore = entry._storeCode ? String(entry._storeCode).trim().toUpperCase() : '';
-                if (!entryStore) continue; // Discard untagged/corrupt entries cleanly
-                if (entryStore !== activeCode) {
-                    remaining.push(entry);
-                    continue; // Preserve other store's pending queue untouched without cross-tenant dispatch
-                }
-                const queuedOrder = entry.order || entry;
-                if (!queuedOrder || typeof queuedOrder !== 'object') continue;
-                const dedupKey = _entryDedupKey(activeCode, queuedOrder);
-                if (dedupKey) attemptedOrderKeys.add(dedupKey);
-                activeOrders.push(queuedOrder);
-                activeEntries.push({ _storeCode: activeCode, order: queuedOrder });
-            }
+            if (raw) {
+                const list = JSON.parse(raw);
+                if (Array.isArray(list) && list.length > 0) {
+                    const remaining = [];
+                    const attemptedOrderKeys = new Set();
+                    const _entryDedupKey = (storeCode, orderObj) => {
+                        const oid = String(orderObj?.id || orderObj?.orderId || '').trim();
+                        return oid ? `${storeCode}:${oid}` : '';
+                    };
+                    const activeOrders = [];
+                    const activeEntries = [];
+                    for (const entry of list) {
+                        if (!entry) continue;
+                        const entryStore = entry._storeCode ? String(entry._storeCode).trim().toUpperCase() : '';
+                        if (!entryStore) continue; // Discard untagged/corrupt entries cleanly
+                        if (entryStore !== activeCode) {
+                            remaining.push(entry);
+                            continue; // Preserve other store's pending queue untouched without cross-tenant dispatch
+                        }
+                        const queuedOrder = entry.order || entry;
+                        if (!queuedOrder || typeof queuedOrder !== 'object') continue;
+                        const dedupKey = _entryDedupKey(activeCode, queuedOrder);
+                        if (dedupKey) attemptedOrderKeys.add(dedupKey);
+                        activeOrders.push(queuedOrder);
+                        activeEntries.push({ _storeCode: activeCode, order: queuedOrder });
+                    }
 
-            if (activeOrders.length === 1) {
-                // Single queued order -> direct /api/inventory/pos-deduct
-                try {
-                    const res = await fetch('/api/inventory/pos-deduct', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ order: activeOrders[0] })
-                    });
-                    const retryableStatus = res && (res.status === 401 || res.status === 408 || res.status === 429 || res.status >= 500);
-                    if (!res || retryableStatus) {
-                        remaining.push(activeEntries[0]);
+                    if (activeOrders.length === 1) {
+                        // Single queued order -> direct /api/inventory/pos-deduct
+                        try {
+                            const res = await fetch('/api/inventory/pos-deduct', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ order: activeOrders[0] })
+                            });
+                            const retryableStatus = res && (res.status === 401 || res.status === 408 || res.status === 429 || res.status >= 500);
+                            if (!res || retryableStatus) {
+                                remaining.push(activeEntries[0]);
+                            }
+                        } catch (_) {
+                            remaining.push(activeEntries[0]);
+                        }
+                    } else if (activeOrders.length > 1) {
+                        // Rush-hour reconnect protection: flush up to 50 queued orders in 1 single batch call (1 Netlify call + 1 Firestore write!)
+                        const BATCH_MAX = 50;
+                        for (let i = 0; i < activeOrders.length; i += BATCH_MAX) {
+                            const chunkOrders = activeOrders.slice(i, i + BATCH_MAX);
+                            const chunkEntries = activeEntries.slice(i, i + BATCH_MAX);
+                            try {
+                                const res = await fetch('/api/inventory/pos-deduct-batch', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ orders: chunkOrders })
+                                });
+                                const retryableStatus = res && (res.status === 401 || res.status === 408 || res.status === 429 || res.status >= 500);
+                                if (!res || retryableStatus) {
+                                    remaining.push(...chunkEntries);
+                                }
+                            } catch (_) {
+                                remaining.push(...chunkEntries);
+                            }
+                        }
                     }
-                } catch (_) {
-                    remaining.push(activeEntries[0]);
-                }
-            } else if (activeOrders.length > 1) {
-                // Rush-hour reconnect protection: flush up to 50 queued orders in 1 single batch call (1 Netlify call + 1 Firestore write!)
-                const BATCH_MAX = 50;
-                for (let i = 0; i < activeOrders.length; i += BATCH_MAX) {
-                    const chunkOrders = activeOrders.slice(i, i + BATCH_MAX);
-                    const chunkEntries = activeEntries.slice(i, i + BATCH_MAX);
+                    // Merge any concurrent entries queued while async network flush was in flight
+                    const merged = [...remaining];
+                    const seenKeys = new Set(merged.map(e => _entryDedupKey(String(e?._storeCode || '').trim().toUpperCase(), e?.order || e)).filter(Boolean));
                     try {
-                        const res = await fetch('/api/inventory/pos-deduct-batch', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ orders: chunkOrders })
-                        });
-                        const retryableStatus = res && (res.status === 401 || res.status === 408 || res.status === 429 || res.status >= 500);
-                        if (!res || retryableStatus) {
-                            remaining.push(...chunkEntries);
+                        const latestRaw = localStorage.getItem('billnaw_pending_pos_deduct_queue');
+                        const latestList = latestRaw ? JSON.parse(latestRaw) : [];
+                        if (Array.isArray(latestList)) {
+                            for (const cur of latestList) {
+                                if (!cur || !cur._storeCode) continue;
+                                const curStore = String(cur._storeCode).trim().toUpperCase();
+                                const curOrder = cur.order || cur;
+                                const curKey = _entryDedupKey(curStore, curOrder);
+                                if (curKey) {
+                                    if (seenKeys.has(curKey) || (curStore === activeCode && attemptedOrderKeys.has(curKey))) continue;
+                                    seenKeys.add(curKey);
+                                    merged.push(cur);
+                                } else if (curStore !== activeCode) {
+                                    merged.push(cur);
+                                }
+                            }
                         }
-                    } catch (_) {
-                        remaining.push(...chunkEntries);
+                    } catch (_) {}
+                    if (merged.length > 0) {
+                        localStorage.setItem('billnaw_pending_pos_deduct_queue', JSON.stringify(merged.slice(-100)));
+                    } else {
+                        localStorage.removeItem('billnaw_pending_pos_deduct_queue');
                     }
                 }
             }
-            // Merge any concurrent entries queued while async network flush was in flight
-            const merged = [...remaining];
-            const seenKeys = new Set(merged.map(e => _entryDedupKey(String(e?._storeCode || '').trim().toUpperCase(), e?.order || e)).filter(Boolean));
-            try {
-                const latestRaw = localStorage.getItem('billnaw_pending_pos_deduct_queue');
-                const latestList = latestRaw ? JSON.parse(latestRaw) : [];
-                if (Array.isArray(latestList)) {
-                    for (const cur of latestList) {
-                        if (!cur || !cur._storeCode) continue;
-                        const curStore = String(cur._storeCode).trim().toUpperCase();
-                        const curOrder = cur.order || cur;
-                        const curKey = _entryDedupKey(curStore, curOrder);
-                        if (curKey) {
-                            if (seenKeys.has(curKey) || (curStore === activeCode && attemptedOrderKeys.has(curKey))) continue;
-                            seenKeys.add(curKey);
-                            merged.push(cur);
-                        } else if (curStore !== activeCode) {
-                            merged.push(cur);
-                        }
-                    }
-                }
-            } catch (_) {}
-            if (merged.length > 0) {
-                localStorage.setItem('billnaw_pending_pos_deduct_queue', JSON.stringify(merged.slice(-100)));
-            } else {
-                localStorage.removeItem('billnaw_pending_pos_deduct_queue');
-            }
+            // Also flush any offline-queued settled-bill edit deltas (Manager/Admin only, store-scoped)
+            await _flushPendingPosAdjustDeltaQueue();
         } catch (_) {
         } finally {
             _isFlushingPosDeductQueue = false;
@@ -3991,6 +4106,128 @@
         }
     }
 
+    async function adjustOrderDelta({ orderId, editVersion, deltas } = {}) {
+        if (!orderId || !Number.isInteger(Number(editVersion)) || !Array.isArray(deltas) || deltas.length === 0) return null;
+        try {
+            // Zero-load client short-circuit: opted-out or 0-recipe shops make ZERO network calls!
+            if (_isCulinaryOptedOut() || (_readCachedHasRecipes() === 'false' && recipes.length === 0)) {
+                return { success: true, skipped: true };
+            }
+            const cleanDeltas = deltas
+                .filter(d => {
+                    if (!d || typeof d !== 'object') return false;
+                    if (d.isCustom === true) return false;
+                    const idStr = d.id !== undefined && d.id !== null ? String(d.id).trim() : '';
+                    if (idStr.toUpperCase().startsWith('CUSTOM-')) return false;
+                    const q = Number(d.deltaQty);
+                    return Number.isFinite(q) && q !== 0 && Math.abs(q) <= 10000;
+                })
+                .map(d => ({
+                    id: d.id !== undefined && d.id !== null ? String(d.id).trim() : '',
+                    name: String(d.name || '').trim(),
+                    deltaQty: Number(d.deltaQty)
+                }));
+            if (cleanDeltas.length === 0) return { success: true, skipped: true };
+
+            // Optimistic local adjustment ONLY for explicit mapped recipes — aggregate component net deltas before clamping at 0
+            let matchedAnyRecipe = false;
+            const netSubDeltas = new Map();
+            const netRawDeltas = new Map();
+            cleanDeltas.forEach(entry => {
+                const dishName = entry.name.toLowerCase().trim();
+                let rec = null;
+                if (entry.id) {
+                    rec = recipes.find(r => String(r.menu_item_id ?? '') === entry.id || String(r.id ?? '') === entry.id);
+                }
+                if (!rec && dishName) {
+                    rec = recipes.find(r => (r.dish_name || '').toLowerCase().trim() === dishName);
+                }
+                if (rec && Array.isArray(rec.components) && rec.components.length > 0) {
+                    matchedAnyRecipe = true;
+                    const yieldQty = Math.max(1, Number(rec.yield_quantity || 1));
+                    rec.components.forEach(comp => {
+                        const baseQty = Number(comp.exact_quantity ?? comp.quantity ?? 0);
+                        const deltaAmt = (baseQty / yieldQty) * entry.deltaQty;
+                        if (!Number.isFinite(deltaAmt) || deltaAmt === 0) return;
+                        if (comp.type === 'sub_recipe' || (comp.id && String(comp.id).startsWith('SUB-'))) {
+                            netSubDeltas.set(comp.id, (netSubDeltas.get(comp.id) || 0) + deltaAmt);
+                        } else {
+                            netRawDeltas.set(comp.id, (netRawDeltas.get(comp.id) || 0) + deltaAmt);
+                        }
+                    });
+                }
+            });
+
+            if (recipes.length > 0 && !matchedAnyRecipe) {
+                return { success: true, skipped: true };
+            }
+
+            if (matchedAnyRecipe) {
+                netSubDeltas.forEach((rawDelta, subId) => {
+                    const rounded = Math.round(rawDelta * 1000) / 1000;
+                    if (rounded === 0) return;
+                    const sub = subRecipes.find(s => s.id === subId);
+                    if (sub) {
+                        sub.current_stock = Math.max(0, Math.round((Number(sub.current_stock || 0) - rounded) * 100) / 100);
+                    }
+                });
+                netRawDeltas.forEach((rawDelta, rawId) => {
+                    const rounded = Math.round(rawDelta * 1000) / 1000;
+                    if (rounded === 0) return;
+                    const rm = rawMaterials.find(m => m.id === rawId);
+                    if (rm) {
+                        rm.current_stock = Math.max(0, Math.round((Number(rm.current_stock || 0) - rounded) * 100) / 100);
+                    }
+                });
+                persistLocalSnapshot();
+                const isInvVis = typeof document !== 'undefined' && document.getElementById('inventory')?.classList?.contains('active');
+                if (isInvVis) {
+                    renderActiveHubTab();
+                    renderInventoryTelemetryUI();
+                }
+            }
+
+            const deltaPayload = { orderId: String(orderId), editVersion: Number(editVersion), deltas: cleanDeltas };
+            if (!canManageInventoryRemote()) {
+                _queuePendingPosAdjustDelta(deltaPayload);
+                return { success: true, queued: true };
+            }
+
+            try {
+                const res = await fetch('/api/inventory/pos-adjust-delta', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(deltaPayload)
+                });
+                const retryableStatus = res && (res.status === 401 || res.status === 408 || res.status === 429 || res.status >= 500);
+                if (!res || retryableStatus) {
+                    _queuePendingPosAdjustDelta(deltaPayload);
+                    return { success: true, queued: true };
+                }
+                if (res.ok) {
+                    const data = await res.json().catch(() => null);
+                    if (data && typeof data === 'object') {
+                        _syncShopProfileCulinaryMeta({
+                            enabled: typeof data.has_culinary_data === 'boolean' ? data.has_culinary_data : undefined,
+                            hasRecipes: typeof data.has_recipes === 'boolean' ? data.has_recipes : undefined,
+                            version: Number(data.culinary_version || 0),
+                            broadcast: !data.skipped
+                        });
+                    }
+                    flushPendingPosDeductQueue().catch(() => {});
+                    return data;
+                }
+            } catch (_) {
+                _queuePendingPosAdjustDelta(deltaPayload);
+                return { success: true, queued: true };
+            }
+            return null;
+        } catch (e) {
+            console.warn('[Culinary Inventory] Bill edit delta adjustment notice:', e);
+            return null;
+        }
+    }
+
 
     // ============================================================
     // 📦 MODAL CONTROLLERS & ACTIONS
@@ -5322,6 +5559,7 @@
         updateAuditVariance,
         submitAudit,
         deductOrder,
+        adjustOrderDelta,
         refreshCosting: loadAllInventoryData,
         // RTR Tracker & Recipe Config API
         openDishRecipeModal,

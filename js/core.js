@@ -7557,8 +7557,14 @@ async function persistHistoryFirebase(newOrder = null, options = {}) {
         }
     }
     if (!syncPromise) {
+        const extraStockDeltas = (options && options.stockDeltas && typeof options.stockDeltas === 'object' && Object.keys(options.stockDeltas).length > 0)
+            ? options.stockDeltas
+            : null;
+        const syncPayload = extraStockDeltas
+            ? { history: deltaHistoryPayload, stockDeltas: extraStockDeltas }
+            : { history: deltaHistoryPayload };
         syncPromise = (typeof dispatchBackendStoreSync === 'function')
-            ? dispatchBackendStoreSync({ history: deltaHistoryPayload }, true).then((ok) => {
+            ? dispatchBackendStoreSync(syncPayload, true).then((ok) => {
                 if (ok) _markOrdersSyncedFromLocalLedger(deltaHistoryPayload);
                 return ok;
             })
@@ -8673,7 +8679,7 @@ window.stopBackgroundSync = stopBackgroundSync;
 const TENANT_CACHE_LOCALSTORAGE_KEYS = [
     // R1.4 mandatory keys
     'billnaw_menu_version', 'billnaw_deleted_menu_ids', 'billnaw_deleted_menu_names',
-    'billnaw_menu_customized', 'billnaw_offline_sync_queue', 'billnaw_pending_pos_deduct_queue',
+    'billnaw_menu_customized', 'billnaw_offline_sync_queue', 'billnaw_pending_pos_deduct_queue', 'billnaw_pending_pos_adjust_delta_queue',
     // Tombstones & KOT/Menu/History/POS caches
     'billnaw_deleted_staff_ids', 'billnaw_active_kots', 'billnaw_last_kot_no', 'billnaw_last_bill_no',
     'billnaw_daily_summary_v1', 'billnaw_unsynced_orders',

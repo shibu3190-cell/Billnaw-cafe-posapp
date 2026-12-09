@@ -1284,6 +1284,69 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   };
   let unauthorizedOrderMutationAttempted = false;
   const canVoidOnly = payload.allowVoidOnly === true;
+  const verifiedEditorRole = typeof payload.verifiedEditorRole === 'string' && payload.verifiedEditorRole.trim()
+    ? payload.verifiedEditorRole.trim().slice(0, 32)
+    : '';
+  const _isValidEditedOrderFinancials = (ord) => {
+    if (!ord || typeof ord !== 'object') return false;
+    if (ord.rawItems !== undefined) {
+      if (!Array.isArray(ord.rawItems) || ord.rawItems.length === 0) return false;
+      for (const it of ord.rawItems) {
+        if (!it || typeof it !== 'object') return false;
+        const q = Number(it.qty ?? it.quantity);
+        const p = Number(it.price ?? it.rate ?? it.unitPrice ?? 0);
+        if (!Number.isFinite(q) || q <= 0 || !Number.isFinite(p) || p < 0) return false;
+      }
+    }
+    if (ord.amount !== undefined) {
+      if (ord.amount === null || ord.amount === '' || typeof ord.amount === 'boolean') return false;
+      const amt = Number(ord.amount);
+      if (!Number.isFinite(amt) || amt < 0) return false;
+    }
+    return true;
+  };
+  const _sanitizeEditHistoryEntry = (entry, { forceServerRole = false } = {}) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    const ver = Number(entry.editVersion);
+    if (!Number.isFinite(ver) || ver < 1) return null;
+    const rawTs = entry.editedAt;
+    const parsedTs = (rawTs !== null && rawTs !== '' && typeof rawTs !== 'boolean' && Number.isFinite(Number(rawTs)) && Number(rawTs) > 0)
+      ? Number(rawTs)
+      : Date.now();
+    return {
+      editVersion: Math.floor(ver),
+      editedAt: parsedTs,
+      editedBy: String(entry.editedBy || 'Admin').slice(0, 60),
+      editedByRole: (forceServerRole && verifiedEditorRole) ? verifiedEditorRole : String(entry.editedByRole || 'Admin').slice(0, 32),
+      previousAmount: Number.isFinite(Number(entry.previousAmount)) ? Math.max(0, Math.round(Number(entry.previousAmount) * 100) / 100) : 0,
+      newAmount: Number.isFinite(Number(entry.newAmount)) ? Math.max(0, Math.round(Number(entry.newAmount) * 100) / 100) : 0,
+      reason: String(entry.reason || '').trim().slice(0, 140),
+      summary: String(entry.summary || '').trim().slice(0, 260)
+    };
+  };
+  const _mergeOrderEditHistory = (baseOrder, editedOrder) => {
+    const mergedMap = new Map();
+    const maxAllowedVer = Math.max(_finiteEditVer(baseOrder), _finiteEditVer(editedOrder));
+    const priorList = Array.isArray(baseOrder?.editHistory) ? baseOrder.editHistory : [];
+    const nextList = Array.isArray(editedOrder?.editHistory) ? editedOrder.editHistory : [];
+    // Prior audit entries are immutable once persisted
+    priorList.forEach(e => {
+      const clean = _sanitizeEditHistoryEntry(e, { forceServerRole: false });
+      if (clean) mergedMap.set(clean.editVersion, clean);
+    });
+    nextList.forEach(e => {
+      const clean = _sanitizeEditHistoryEntry(e, { forceServerRole: true });
+      if (!clean) return;
+      if (maxAllowedVer > 0 && clean.editVersion > maxAllowedVer) return;
+      if (!mergedMap.has(clean.editVersion)) {
+        mergedMap.set(clean.editVersion, clean);
+      }
+    });
+    const combined = Array.from(mergedMap.values())
+      .sort((a, b) => a.editVersion - b.editVersion)
+      .slice(-20);
+    return combined.length > 0 ? { ...editedOrder, editHistory: combined } : editedOrder;
+  };
   // Client merge enforces VOID & settled-bill edit authorization cleanly
   const _mergeClientOrderEntry = (existing, incoming) => {
     if (!incoming) return existing || null;
@@ -1294,7 +1357,10 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
         unauthorizedOrderMutationAttempted = true;
         return null;
       }
-      return incoming;
+      if (incVer > 0 && !_isValidEditedOrderFinancials(incoming)) {
+        return null;
+      }
+      return incVer > 0 ? _mergeOrderEditHistory(null, incoming) : incoming;
     }
     const existingVoid = _isServerOrderVoid(existing);
     if (existingVoid && !incomingVoid) return existing;
@@ -1325,7 +1391,11 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
           unauthorizedOrderMutationAttempted = true;
           return existing;
         }
-        return incoming;
+        if (!_isValidEditedOrderFinancials(incoming)) {
+          return existing;
+        }
+        const safeIncoming = verifiedEditorRole ? { ...incoming, editedByRole: verifiedEditorRole } : incoming;
+        return _mergeOrderEditHistory(existing, safeIncoming);
       }
       return existing;
     }
@@ -1336,10 +1406,14 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       return safeWaPatch ? { ...existing, ...safeWaPatch } : existing;
     }
     const takeIncoming = _parseServerOrderTs(incoming) > _parseServerOrderTs(existing);
+    if (takeIncoming && incVer > 0 && !_isValidEditedOrderFinancials(incoming)) {
+      return existing;
+    }
     const winner = takeIncoming ? incoming : existing;
     const loser = takeIncoming ? existing : incoming;
     const waPatch = _extractSafeWhatsappMetadata(winner, loser, { allowOverwrite: false });
-    return waPatch ? { ...winner, ...waPatch } : winner;
+    const mergedOrder = waPatch ? { ...winner, ...waPatch } : winner;
+    return (incVer > 0 || exVer > 0) ? _mergeOrderEditHistory(loser, mergedOrder) : mergedOrder;
   };
 
   let sortedHistory = null;
@@ -1628,6 +1702,9 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       _recordCleanStock(itemId, qty, { isExplicitOverride: true });
     }
   }
+  const canRestoreStock = options.canRestoreStock !== undefined
+    ? Boolean(options.canRestoreStock)
+    : (payload.allowVoidAndEdit === true || (canEditStock && payload.allowVoidAndEdit !== false));
   const _applyStockDeltasAgainstDoc = (stockDocForBase, { ignoreAlreadyRecorded = false } = {}) => {
     if (!hasStockDeltas) return;
     const existingDocLevels = stockDocForBase?.fields?.levels ? firestoreValueToJson(stockDocForBase.fields.levels) : null;
@@ -1636,12 +1713,12 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       const safeId = String(itemId || '').trim();
       if (!safeId || FORBIDDEN_STOCK_KEYS.has(safeId)) continue;
       if (!ignoreAlreadyRecorded && canEditStock && explicitStockOverrideIds.has(safeId)) continue;
-      if (canEditStock && explicitStockOverrideIds.has(safeId)) continue;
       const deltaNum = (rawDelta && typeof rawDelta === 'object') ? Number(rawDelta.delta) : Number(rawDelta);
-      if (!Number.isFinite(deltaNum) || deltaNum === 0) continue;
-      // Callers with settle_bills-only permission may only submit bounded negative deductions from sales
-      if (!canEditStock && (deltaNum > 0 || deltaNum < -500)) continue;
-      const fallbackQty = (canEditStock && rawDelta && typeof rawDelta === 'object' && Number.isFinite(Number(rawDelta.fallbackQty))) ? Number(rawDelta.fallbackQty) : 0;
+      if (!Number.isFinite(deltaNum) || deltaNum === 0 || Math.abs(deltaNum) > 10000) continue;
+      // Only supervisors (Owner/Admin/Manager) may submit positive stock restorations; Cashiers may only submit bounded negative deductions from sales
+      if (!canRestoreStock && (deltaNum > 0 || deltaNum < -500)) continue;
+      const rawFallback = (canRestoreStock && rawDelta && typeof rawDelta === 'object') ? Number(rawDelta.fallbackQty) : 0;
+      const fallbackQty = (Number.isFinite(rawFallback) && rawFallback >= 0 && rawFallback <= 1000000) ? rawFallback : 0;
       const docBase = (existingDocLevels && Object.prototype.hasOwnProperty.call(existingDocLevels, safeId)) ? Number(existingDocLevels[safeId]) : null;
       const cacheBase = (carriedStockLevels[safeId] && Number.isFinite(Number(carriedStockLevels[safeId].qty))) ? Number(carriedStockLevels[safeId].qty) : null;
       const menuItemMatch = Array.isArray(existingRootMenuForStock) ? existingRootMenuForStock.find(m => m && String(m.id) === safeId) : null;

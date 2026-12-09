@@ -378,7 +378,8 @@ function _captureTenantStateSnapshot(state) {
     deductionHistory: _cloneInvValue(state.deductionHistory || []),
     wastageHistory: _cloneInvValue(state.wastageHistory || []),
     restockExpensesHistory: _cloneInvValue(state.restockExpensesHistory || []),
-    processedOrderIds: new Set(state.processedOrderIds || [])
+    processedOrderIds: new Set(state.processedOrderIds || []),
+    orderEditVersions: new Map(state.orderEditVersions || [])
   };
 }
 
@@ -400,6 +401,7 @@ function _restoreTenantStateSnapshot(state, snap) {
   state.wastageHistory = snap.wastageHistory;
   state.restockExpensesHistory = snap.restockExpensesHistory;
   state.processedOrderIds = snap.processedOrderIds;
+  state.orderEditVersions = snap.orderEditVersions || new Map();
 }
 
 function _withTenantLock(key, fn) {
@@ -442,7 +444,8 @@ function createEmptyTenantInventoryState(key) {
     transfersStore: new Map(),
     wastageHistory: [],
     restockExpensesHistory: [],
-    processedOrderIds: new Set()
+    processedOrderIds: new Set(),
+    orderEditVersions: new Map()
   };
 }
 
@@ -499,6 +502,9 @@ function _serializeTenantInventory(state, caps = {}) {
   const poEntries = Array.from(state.purchaseOrdersStore.values()).slice(-poCap);
   const trEntries = Array.from(state.transfersStore.values()).slice(-trCap);
   const orderIdsArr = Array.from(state.processedOrderIds).slice(-orderCap);
+  const editVerEntries = Array.from((state.orderEditVersions || new Map()).entries()).slice(-500);
+  const orderEditVersionsObj = Object.create(null);
+  editVerEntries.forEach(([k, v]) => { orderEditVersionsObj[k] = v; });
   return {
     version: 1,
     culinaryVersion: Number(state.culinaryVersion || 0),
@@ -513,7 +519,8 @@ function _serializeTenantInventory(state, caps = {}) {
     transfers: trEntries,
     wastageHistory: (state.wastageHistory || []).slice(0, histCap),
     restockExpensesHistory: (state.restockExpensesHistory || []).slice(0, histCap),
-    processedOrderIds: orderIdsArr
+    processedOrderIds: orderIdsArr,
+    orderEditVersions: orderEditVersionsObj
   };
 }
 
@@ -561,6 +568,14 @@ function _applyTenantInventorySnapshot(state, snapshot) {
   if (Array.isArray(snapshot.restockExpensesHistory)) state.restockExpensesHistory = snapshot.restockExpensesHistory;
   if (Array.isArray(snapshot.processedOrderIds)) {
     state.processedOrderIds = new Set(snapshot.processedOrderIds.map(String));
+  }
+  if (snapshot.orderEditVersions && typeof snapshot.orderEditVersions === 'object' && !Array.isArray(snapshot.orderEditVersions)) {
+    const verMap = new Map();
+    Object.entries(snapshot.orderEditVersions).forEach(([k, v]) => {
+      const n = Number(v);
+      if (k && Number.isInteger(n) && n >= 1) verMap.set(String(k).slice(0, 80), n);
+    });
+    state.orderEditVersions = verMap;
   }
 }
 
@@ -1916,6 +1931,231 @@ export function deductOrdersBatch(ordersInput, storeCode = 'DEFAULT') {
       deduplicated_count,
       has_recipes: state.recipesStore.size > 0,
       records
+    }
+  };
+}
+
+/**
+ * Idempotent net inventory adjustment when an Admin/Manager edits a settled bill.
+ * Positive deltaQty = added/increased item (deduct stock, clamped at 0).
+ * Negative deltaQty = reduced/removed item (restore stock).
+ * Zero-load guarantee: skips with 0 Firestore writes if shop has 0 recipes or no delta matches a recipe.
+ */
+export function adjustOrderInventoryDelta(deltaPayload, storeCode = 'DEFAULT') {
+  if (!deltaPayload || typeof deltaPayload !== 'object' || Array.isArray(deltaPayload)) {
+    return { status: 400, data: { success: false, error: 'Invalid delta adjustment payload' } };
+  }
+  const rawOrderId = deltaPayload.orderId ?? deltaPayload.id;
+  const orderId = (typeof rawOrderId === 'string' || typeof rawOrderId === 'number')
+    ? String(rawOrderId).trim().slice(0, 80)
+    : '';
+  const editVersion = Number(deltaPayload.editVersion);
+  const deltas = Array.isArray(deltaPayload.deltas) ? deltaPayload.deltas : null;
+
+  if (!orderId) {
+    return { status: 400, data: { success: false, error: 'orderId is required' } };
+  }
+  if (!Number.isInteger(editVersion) || editVersion < 1 || editVersion > 1000000) {
+    return { status: 400, data: { success: false, error: 'Valid positive integer editVersion is required' } };
+  }
+  if (!deltas) {
+    return { status: 400, data: { success: false, error: 'deltas array is required' } };
+  }
+  if (deltas.length > 200) {
+    return { status: 400, data: { success: false, error: 'Maximum 200 delta entries per bill edit' } };
+  }
+
+  const state = getTenantState(storeCode);
+  if (!state.orderEditVersions) state.orderEditVersions = new Map();
+  const lastSeenVersion = Number(state.orderEditVersions.get(orderId) || 0);
+  const idempKey = `EDIT:${orderId}:v${editVersion}`;
+  if (editVersion <= lastSeenVersion || state.processedOrderIds.has(idempKey)) {
+    return {
+      status: 200,
+      data: {
+        success: true,
+        deduplicated: true,
+        skipped: true,
+        has_recipes: state.recipesStore.size > 0,
+        message: 'Bill edit inventory delta already applied or superseded',
+        adjustments: []
+      }
+    };
+  }
+
+  const isDefaultDemoStore = normalizeTenantInventoryKey(storeCode) === 'DEFAULT';
+  const allRecipes = Array.from(state.recipesStore.values());
+  const hasRecipes = allRecipes.length > 0;
+
+  if (deltas.length === 0 || (!isDefaultDemoStore && !hasRecipes)) {
+    return {
+      status: 200,
+      data: {
+        success: true,
+        skipped: true,
+        has_recipes: hasRecipes,
+        message: hasRecipes ? 'No item deltas to apply' : 'No dish recipes configured — zero database write',
+        adjustments: []
+      }
+    };
+  }
+
+  // Step 1: Validate every delta entry & coalesce net deltaQty by resolved recipe.id (prevents 200x duplicate amplification & clamping drift)
+  const netDeltaByRecipeId = new Map();
+  const recipeById = new Map();
+  for (const entry of deltas) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return { status: 400, data: { success: false, error: 'Each delta entry must be an object' } };
+    }
+    const rawDelta = entry.deltaQty ?? entry.delta;
+    const deltaQty = typeof rawDelta === 'boolean' ? NaN : Number(rawDelta);
+    if (!Number.isFinite(deltaQty) || Math.abs(deltaQty) > 10000) {
+      return { status: 400, data: { success: false, error: 'deltaQty must be a finite number within [-10000, 10000]' } };
+    }
+    if (deltaQty === 0) continue;
+
+    const itemId = (typeof entry.id === 'string' || typeof entry.id === 'number')
+      ? String(entry.id).trim().slice(0, 80)
+      : '';
+    // Custom ad-hoc bill items never match culinary recipes by name
+    if (entry.isCustom === true || itemId.startsWith('CUSTOM-')) continue;
+    const dishName = typeof entry.name === 'string' ? entry.name.toLowerCase().trim().slice(0, 120) : '';
+
+    let recipe = null;
+    if (itemId) {
+      recipe = allRecipes.find(r => String(r.menu_item_id ?? '') === itemId || String(r.id ?? '') === itemId);
+    }
+    if (!recipe && dishName) {
+      recipe = allRecipes.find(r => String(r.dish_name || '').toLowerCase().trim() === dishName);
+    }
+    if (!recipe || !Array.isArray(recipe.components) || recipe.components.length === 0) continue;
+
+    const prevNet = netDeltaByRecipeId.get(recipe.id) || 0;
+    const nextNet = prevNet + deltaQty;
+    if (Math.abs(nextNet) > 10000) {
+      return { status: 400, data: { success: false, error: 'Coalesced recipe delta exceeds [-10000, 10000] bound' } };
+    }
+    netDeltaByRecipeId.set(recipe.id, nextNet);
+    recipeById.set(recipe.id, recipe);
+  }
+
+  // Step 2: Aggregate net component adjustments across all recipes BEFORE clamping at 0 (fixes partial-stock swap distortion)
+  const netRawChanges = new Map();
+  const netSubChanges = new Map();
+  for (const [recId, netQty] of netDeltaByRecipeId.entries()) {
+    if (!netQty) continue;
+    const recipe = recipeById.get(recId);
+    const yieldDivisor = Math.max(1, Number(recipe.yield_quantity || 1));
+    for (const comp of recipe.components) {
+      const compPerPortion = (Number(comp.exact_quantity ?? comp.quantity ?? 0) || 0) / yieldDivisor;
+      if (compPerPortion <= 0) continue;
+
+      if (comp.type === 'sub_recipe') {
+        let sub = state.subRecipesStore.get(comp.id);
+        if (!sub && comp.id === 'SUB-GRAVY-BASE') sub = state.subRecipesStore.get('SUB-BROWN-01');
+        if (!sub) continue;
+        const amt = compPerPortion * netQty;
+        const cur = netSubChanges.get(sub.id) || { sub, deltaAmt: 0, dish: recipe.dish_name, unit: comp.unit || sub.yield_unit };
+        cur.deltaAmt += amt;
+        netSubChanges.set(sub.id, cur);
+      } else if (comp.type === 'spirit' || comp.type === 'draught_beer') {
+        const rm = state.rawMaterialsStore.get(comp.id);
+        if (!rm) continue;
+        const frothFactor = comp.type === 'draught_beer'
+          ? (1 + ((typeof comp.froth_buffer_pct === 'number' ? comp.froth_buffer_pct : 6.0) / 100.0))
+          : 1;
+        const amt = compPerPortion * frothFactor * netQty;
+        const cur = netRawChanges.get(rm.id) || { rm, deltaAmt: 0, dish: recipe.dish_name, component_type: comp.type, unit: 'ml', isMl: true };
+        cur.deltaAmt += amt;
+        netRawChanges.set(rm.id, cur);
+      } else {
+        let rm = state.rawMaterialsStore.get(comp.id);
+        if (!rm && comp.id === 'RM-POULTRY') rm = state.rawMaterialsStore.get('RM-CHICKEN');
+        if (!rm && comp.id === 'RM-ONION-SPICES') rm = state.rawMaterialsStore.get('RM-ONION');
+        if (!rm) continue;
+        const amt = compPerPortion * netQty;
+        const cur = netRawChanges.get(rm.id) || { rm, deltaAmt: 0, dish: recipe.dish_name, component_type: 'raw', unit: comp.unit || rm.consumption_unit, isMl: false };
+        cur.deltaAmt += amt;
+        netRawChanges.set(rm.id, cur);
+      }
+    }
+  }
+
+  const adjustments = [];
+  for (const { sub, deltaAmt, dish, unit } of netSubChanges.values()) {
+    const rounded = Math.round(deltaAmt * 1000) / 1000;
+    if (rounded === 0) continue;
+    sub.current_stock = Math.max(0, Math.round((Number(sub.current_stock || 0) - rounded) * 1000) / 1000);
+    syncStockAliases(state, sub.id, sub.current_stock);
+    adjustments.push({
+      dish,
+      component_type: 'sub_recipe',
+      name: sub.name,
+      delta_applied: -rounded,
+      remaining_stock: sub.current_stock,
+      unit
+    });
+  }
+  for (const { rm, deltaAmt, dish, component_type, unit, isMl } of netRawChanges.values()) {
+    const rounded = isMl ? Math.round(deltaAmt) : (Math.round(deltaAmt * 1000) / 1000);
+    if (rounded === 0) continue;
+    rm.current_stock = isMl
+      ? Math.max(0, Math.round(Number(rm.current_stock || 0) - rounded))
+      : Math.max(0, Math.round((Number(rm.current_stock || 0) - rounded) * 1000) / 1000);
+    if (!isMl) syncStockAliases(state, rm.id, rm.current_stock);
+    adjustments.push({
+      dish,
+      component_type,
+      name: rm.name,
+      delta_applied: -rounded,
+      remaining_stock: rm.current_stock,
+      unit
+    });
+  }
+
+  if (!isDefaultDemoStore && adjustments.length === 0) {
+    return {
+      status: 200,
+      data: {
+        success: true,
+        skipped: true,
+        has_recipes: hasRecipes,
+        message: 'No mapped recipe items affected by bill edit — zero database write',
+        adjustments: []
+      }
+    };
+  }
+
+  state.orderEditVersions.set(orderId, editVersion);
+  while (state.orderEditVersions.size > 500) {
+    const oldestOrd = state.orderEditVersions.keys().next().value;
+    if (oldestOrd === undefined) break;
+    state.orderEditVersions.delete(oldestOrd);
+  }
+  state.processedOrderIds.add(idempKey);
+  while (state.processedOrderIds.size > MAX_PROCESSED_ORDER_IDS) {
+    const oldest = state.processedOrderIds.values().next().value;
+    if (oldest === undefined) break;
+    state.processedOrderIds.delete(oldest);
+  }
+
+  const record = {
+    order_id: orderId,
+    edit_version: editVersion,
+    type: 'bill_edit_delta',
+    timestamp: new Date().toISOString(),
+    adjustments
+  };
+  state.deductionHistory.unshift(record);
+
+  return {
+    status: 200,
+    data: {
+      success: true,
+      skipped: false,
+      has_recipes: hasRecipes,
+      adjustments,
+      record
     }
   };
 }

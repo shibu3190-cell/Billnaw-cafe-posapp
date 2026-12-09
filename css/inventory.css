@@ -1154,3 +1154,96 @@
     padding: 7px 16px;
     border-radius: 12px;
 }
+
+/* Edit Bill Modal — Add Item Picker, Custom Item & Live Totals */
+.edit-order-modal-box {
+    max-width: 560px;
+    max-height: 92vh;
+    overflow-y: auto;
+}
+.edit-bill-add-section {
+    margin-bottom: 12px;
+}
+.edit-bill-add-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+.edit-bill-picker-btn {
+    padding: 7px 11px;
+    font-size: 12px;
+    font-weight: 700;
+    border-radius: 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+}
+.edit-bill-custom-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 8px;
+    padding: 8px;
+    background: #FAF7F4;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+}
+.edit-bill-catalog-results {
+    margin-top: 8px;
+    max-height: 175px;
+    overflow-y: auto;
+    border: 1.5px solid var(--border);
+    border-radius: 12px;
+    background: #FFFFFF;
+    padding: 4px;
+}
+.edit-bill-catalog-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border: none;
+    border-bottom: 1px solid #F1F5F9;
+    background: transparent;
+    cursor: pointer;
+    border-radius: 8px;
+    box-sizing: border-box;
+}
+.edit-bill-catalog-row:last-child {
+    border-bottom: none;
+}
+.edit-bill-catalog-row:hover {
+    background: #FAF7F4;
+}
+.edit-bill-add-pill {
+    font-size: 10.5px;
+    font-weight: 800;
+    color: #143832;
+    background: #E6F4EA;
+    padding: 2px 8px;
+    border-radius: 999px;
+}
+.edit-bill-stock-pill {
+    font-size: 10px;
+    font-weight: 700;
+    color: #0F766E;
+    background: #CCFBF1;
+    padding: 1px 6px;
+    border-radius: 6px;
+}
+.edit-bill-stock-pill.is-out {
+    color: #DC2626;
+    background: #FEE2E2;
+}
+.edit-bill-totals-box {
+    background: #FAF7F4;
+    border: 1.5px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+}

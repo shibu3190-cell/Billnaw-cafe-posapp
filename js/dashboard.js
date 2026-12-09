@@ -1882,45 +1882,365 @@ function printDailyZReport() {
 window.printDailyZReport = printDailyZReport;
 
 let currentEditingOrderItems = [];
+let currentEditingOriginalItems = [];
+let currentEditingOriginalAmount = 0;
+let currentEditingOrderDiscount = null;
+let editOrderCatalogQuery = '';
+let editOrderCatalogExpanded = false;
+const EDIT_ORDER_CATALOG_PAGE_SIZE = 25;
+let editOrderCatalogVisibleLimit = EDIT_ORDER_CATALOG_PAGE_SIZE;
+let _editOrderSearchTimer = null;
+let _editCustomItemSeq = 0;
+
+function _isCustomEditItem(item) {
+    if (!item || typeof item !== 'object') return false;
+    if (item.isCustom === true) return true;
+    const idStr = item.id !== undefined && item.id !== null ? String(item.id).trim() : '';
+    return idStr.toUpperCase().startsWith('CUSTOM-');
+}
+
+function _escEditHtml(val) {
+    if (typeof escapeHtml === 'function') return escapeHtml(val);
+    return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+}
+
+function _escEditJs(val) {
+    return String(val ?? '')
+        .replace(/\\/g, '\\\\')
+        .replace(/&/g, '\\x26')
+        .replace(/'/g, '\\x27')
+        .replace(/"/g, '\\x22')
+        .replace(/</g, '\\x3C')
+        .replace(/>/g, '\\x3E')
+        .replace(/[\r\n\u2028\u2029]/g, '');
+}
+
+function _getEditOrderMenuCatalog() {
+    const raw = (typeof window !== 'undefined' && Array.isArray(window.menuItems) && window.menuItems.length > 0)
+        ? window.menuItems
+        : ((typeof menuItems !== 'undefined' && Array.isArray(menuItems)) ? menuItems : []);
+    return raw.filter(m => m && !m.isDeleted && m.is_active !== false);
+}
+
+function closeEditOrderModal() {
+    if (_editOrderSearchTimer) { clearTimeout(_editOrderSearchTimer); _editOrderSearchTimer = null; }
+    editOrderCatalogExpanded = false;
+    editOrderCatalogQuery = '';
+    editOrderCatalogVisibleLimit = EDIT_ORDER_CATALOG_PAGE_SIZE;
+    const modal = document.getElementById('editOrderModal');
+    if (modal) modal.style.display = 'none';
+}
+window.closeEditOrderModal = closeEditOrderModal;
+
+function openEditOrderCatalogPicker() {
+    editOrderCatalogExpanded = true;
+    renderEditOrderCatalogResults();
+}
+window.openEditOrderCatalogPicker = openEditOrderCatalogPicker;
+
+function toggleEditOrderCatalogPicker() {
+    editOrderCatalogExpanded = !editOrderCatalogExpanded;
+    if (editOrderCatalogExpanded) {
+        editOrderCatalogVisibleLimit = EDIT_ORDER_CATALOG_PAGE_SIZE;
+        renderEditOrderCatalogResults();
+    } else {
+        const box = document.getElementById('editOrderCatalogResults');
+        if (box) box.style.display = 'none';
+    }
+}
+window.toggleEditOrderCatalogPicker = toggleEditOrderCatalogPicker;
+
+function filterEditOrderCatalog(query) {
+    if (_editOrderSearchTimer) { clearTimeout(_editOrderSearchTimer); _editOrderSearchTimer = null; }
+    editOrderCatalogQuery = String(query || '').toLowerCase().trim();
+    editOrderCatalogVisibleLimit = EDIT_ORDER_CATALOG_PAGE_SIZE;
+    editOrderCatalogExpanded = true;
+    renderEditOrderCatalogResults();
+}
+window.filterEditOrderCatalog = filterEditOrderCatalog;
+
+function debouncedFilterEditOrderCatalog(query) {
+    if (_editOrderSearchTimer) clearTimeout(_editOrderSearchTimer);
+    _editOrderSearchTimer = setTimeout(() => {
+        _editOrderSearchTimer = null;
+        filterEditOrderCatalog(query);
+    }, 200);
+}
+window.debouncedFilterEditOrderCatalog = debouncedFilterEditOrderCatalog;
+
+function loadMoreEditOrderCatalog() {
+    editOrderCatalogVisibleLimit += EDIT_ORDER_CATALOG_PAGE_SIZE;
+    renderEditOrderCatalogResults();
+}
+window.loadMoreEditOrderCatalog = loadMoreEditOrderCatalog;
+
+function renderEditOrderCatalogResults() {
+    const box = document.getElementById('editOrderCatalogResults');
+    if (!box) return;
+    if (!editOrderCatalogExpanded) {
+        box.style.display = 'none';
+        return;
+    }
+    const catalog = _getEditOrderMenuCatalog();
+    const q = editOrderCatalogQuery;
+    const filtered = catalog.filter(item => {
+        if (!q) return true;
+        const name = String(item.name || '').toLowerCase();
+        const cat = String(item.category || '').toLowerCase();
+        return name.includes(q) || cat.includes(q);
+    });
+
+    box.style.display = 'block';
+    if (filtered.length === 0) {
+        box.innerHTML = `<div style="padding: 12px; text-align: center; font-size: 12px; color: var(--text-muted);">${catalog.length === 0 ? 'No menu items available. Use Custom to add an item.' : 'No menu items match your search.'}</div>`;
+        return;
+    }
+
+    const visible = filtered.slice(0, editOrderCatalogVisibleLimit);
+    const remaining = Math.max(0, filtered.length - visible.length);
+
+    let html = visible.map(item => {
+        const price = Number(item.price || 0);
+        const stockVal = Number(item.stockQty ?? item.stock ?? 0);
+        const stockTag = item.trackStock
+            ? `<span class="edit-bill-stock-pill ${stockVal <= 0 ? 'is-out' : ''}">Stock: ${stockVal}</span>`
+            : '';
+        return `
+            <button type="button" class="edit-bill-catalog-row" onclick="addMenuItemToEditOrder('${_escEditJs(item.id)}')">
+                <div style="min-width: 0; text-align: left;">
+                    <div style="font-size: 12.5px; font-weight: 700; color: var(--text-main); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${_escEditHtml(item.name || 'Item')}</div>
+                    <div style="font-size: 10.5px; color: var(--text-muted); display: flex; align-items: center; gap: 6px;">
+                        <span>${_escEditHtml(item.category || 'Menu')}</span>
+                        ${stockTag}
+                    </div>
+                </div>
+                <div style="display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0;">
+                    <span style="font-size: 12.5px; font-weight: 800; color: var(--primary);">₹ ${price.toFixed(2)}</span>
+                    <span class="edit-bill-add-pill">+ Add</span>
+                </div>
+            </button>
+        `;
+    }).join('');
+
+    if (remaining > 0) {
+        html += `<div style="padding: 6px; text-align: center;"><button type="button" class="btn btn-outline" onclick="loadMoreEditOrderCatalog()" style="font-size: 11px; padding: 4px 12px; border-radius: 10px;">Load More (${remaining} remaining)</button></div>`;
+    }
+    box.innerHTML = html;
+}
+
+function addMenuItemToEditOrder(menuItemId) {
+    const catalog = _getEditOrderMenuCatalog();
+    const target = catalog.find(m => String(m.id) === String(menuItemId));
+    if (!target) return;
+
+    const targetPrice = Number(target.price || 0);
+    // Two-step lookup: exact catalog ID first, then non-custom name+price match
+    let existingIdx = currentEditingOrderItems.findIndex(i =>
+        !_isCustomEditItem(i) &&
+        i.id !== undefined && i.id !== null && String(i.id).trim() !== '' && String(i.id) === String(target.id)
+    );
+    if (existingIdx === -1) {
+        const targetNameLower = String(target.name || '').toLowerCase().trim();
+        existingIdx = currentEditingOrderItems.findIndex(i =>
+            !_isCustomEditItem(i) &&
+            (i.id === undefined || i.id === null || String(i.id).trim() === '') &&
+            String(i.name || '').toLowerCase().trim() === targetNameLower &&
+            Number(i.price ?? i.rate ?? 0) === targetPrice
+        );
+    }
+
+    if (existingIdx !== -1) {
+        currentEditingOrderItems[existingIdx].qty = (Number(currentEditingOrderItems[existingIdx].qty || 0)) + 1;
+        if (currentEditingOrderItems[existingIdx].id === undefined) currentEditingOrderItems[existingIdx].id = target.id;
+    } else {
+        currentEditingOrderItems.push({
+            id: target.id,
+            name: String(target.name || 'Item').trim(),
+            category: target.category || 'General',
+            price: targetPrice,
+            qty: 1,
+            gstRate: target.gstRate !== undefined ? Number(target.gstRate) : undefined,
+            _addedInEdit: true
+        });
+    }
+
+    renderEditOrderItems();
+    if (typeof showToast === 'function') showToast(`Added "${target.name}" to bill`);
+}
+window.addMenuItemToEditOrder = addMenuItemToEditOrder;
+
+function toggleEditOrderCustomItemForm() {
+    const row = document.getElementById('editOrderCustomItemRow');
+    if (!row) return;
+    const isHidden = row.style.display === 'none' || !row.style.display;
+    row.style.display = isHidden ? 'flex' : 'none';
+    if (isHidden) {
+        const nameEl = document.getElementById('editCustomItemName');
+        if (nameEl) setTimeout(() => { try { nameEl.focus(); } catch (_) {} }, 30);
+    }
+}
+window.toggleEditOrderCustomItemForm = toggleEditOrderCustomItemForm;
+
+function addCustomItemToEditOrder() {
+    const nameEl = document.getElementById('editCustomItemName');
+    const priceEl = document.getElementById('editCustomItemPrice');
+    const qtyEl = document.getElementById('editCustomItemQty');
+    const name = String(nameEl?.value || '').trim().slice(0, 80);
+    const rawPriceStr = String(priceEl?.value ?? '').trim();
+    const price = rawPriceStr === '' ? NaN : Number(rawPriceStr);
+    const rawQtyStr = String(qtyEl?.value ?? '1').trim();
+    const qty = /^\d+$/.test(rawQtyStr) ? Number(rawQtyStr) : NaN;
+
+    if (!name) {
+        if (typeof showToast === 'function') showToast('Enter a custom item name.', 'warning');
+        return;
+    }
+    if (!Number.isFinite(price) || price < 0 || price > 1000000) {
+        if (typeof showToast === 'function') showToast('Enter a valid non-negative price.', 'warning');
+        return;
+    }
+    if (!Number.isInteger(qty) || qty < 1 || qty > 500) {
+        if (typeof showToast === 'function') showToast('Quantity must be a whole number between 1 and 500.', 'warning');
+        return;
+    }
+
+    currentEditingOrderItems.push({
+        id: 'CUSTOM-' + Date.now().toString(36) + '-' + (++_editCustomItemSeq),
+        name,
+        price: Math.round(price * 100) / 100,
+        qty,
+        isCustom: true,
+        _addedInEdit: true
+    });
+
+    if (nameEl) nameEl.value = '';
+    if (priceEl) priceEl.value = '';
+    if (qtyEl) qtyEl.value = '1';
+    const row = document.getElementById('editOrderCustomItemRow');
+    if (row) row.style.display = 'none';
+
+    renderEditOrderItems();
+    if (typeof showToast === 'function') showToast(`Added custom item "${name}"`);
+}
+window.addCustomItemToEditOrder = addCustomItemToEditOrder;
+
+function removeEditOrderItem(index) {
+    if (!currentEditingOrderItems[index]) return;
+    currentEditingOrderItems.splice(index, 1);
+    renderEditOrderItems();
+}
+window.removeEditOrderItem = removeEditOrderItem;
 
 function editOrderItemQty(index, delta) {
     if (!currentEditingOrderItems[index]) return;
-    currentEditingOrderItems[index].qty = Math.max(0, (currentEditingOrderItems[index].qty || 1) + delta);
+    const cur = Number(currentEditingOrderItems[index].qty ?? currentEditingOrderItems[index].quantity ?? 1);
+    currentEditingOrderItems[index].qty = Math.max(0, Math.min(500, cur + delta));
     renderEditOrderItems();
 }
 window.editOrderItemQty = editOrderItemQty;
+
+function renderEditOrderTotalsPreview() {
+    const previewEl = document.getElementById('editOrderTotalsPreview');
+    if (!previewEl) return;
+
+    const validItems = (Array.isArray(currentEditingOrderItems) ? currentEditingOrderItems : [])
+        .filter(i => Number(i.qty ?? i.quantity ?? 0) > 0)
+        .map(i => ({
+            ...i,
+            name: i.name || i.item_name || 'Item',
+            qty: Number(i.qty ?? i.quantity ?? 1),
+            price: Number(i.price ?? i.rate ?? i.unitPrice ?? 0)
+        }));
+
+    let subtotal = 0;
+    let discountAmt = 0;
+    let totalTax = 0;
+    let newTotal = 0;
+
+    if (validItems.length > 0) {
+        if (typeof calculateOrderTotals === 'function') {
+            const calc = calculateOrderTotals(validItems, currentEditingOrderDiscount);
+            subtotal = Number(calc.subtotal || 0);
+            discountAmt = Number(calc.discountAmount || 0);
+            totalTax = Number(calc.totalTax || 0);
+            newTotal = Number(calc.finalTotal || 0);
+        } else {
+            subtotal = validItems.reduce((sum, i) => sum + (i.price * i.qty), 0);
+            newTotal = Math.max(0, subtotal);
+        }
+    }
+
+    const diff = Math.round((newTotal - currentEditingOriginalAmount) * 100) / 100;
+    const diffLabel = diff === 0
+        ? 'No change'
+        : (diff > 0 ? `+₹ ${diff.toFixed(2)}` : `-₹ ${Math.abs(diff).toFixed(2)}`);
+    const diffColor = diff > 0 ? '#059669' : (diff < 0 ? '#DC2626' : 'var(--text-muted)');
+
+    previewEl.innerHTML = `
+        <div style="display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-muted); margin-bottom: 4px;">
+            <span>Subtotal: ₹ ${subtotal.toFixed(2)}${discountAmt > 0 ? ` • Disc: -₹ ${discountAmt.toFixed(2)}` : ''}${totalTax > 0 ? ` • GST: ₹ ${totalTax.toFixed(2)}` : ''}</span>
+            <span>Old: ₹ ${currentEditingOriginalAmount.toFixed(2)}</span>
+        </div>
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+            <span style="font-size: 13px; font-weight: 800; color: var(--text-main);">Updated Total (${validItems.reduce((s, i) => s + i.qty, 0)} qty)</span>
+            <div style="display: inline-flex; align-items: center; gap: 8px;">
+                <span style="font-size: 11.5px; font-weight: 700; color: ${diffColor};">${diffLabel}</span>
+                <span style="font-size: 15.5px; font-weight: 800; color: var(--primary);">₹ ${newTotal.toFixed(2)}</span>
+            </div>
+        </div>
+    `;
+}
 
 function renderEditOrderItems() {
     const container = document.getElementById('editOrderItemsContainer');
     if (!container) return;
     if (!Array.isArray(currentEditingOrderItems) || currentEditingOrderItems.length === 0) {
         currentEditingOrderItems = [];
-        container.innerHTML = '<div style="font-size: 12px; color: var(--text-muted); padding: 8px;">No items in this order.</div>';
+        container.innerHTML = '<div style="font-size: 12px; color: #DC2626; padding: 10px; background: #FEF2F2; border: 1px dashed #FCA5A5; border-radius: 10px;">No items on bill. Add at least 1 item above, or use Void Bill to cancel.</div>';
+        renderEditOrderTotalsPreview();
         return;
     }
-    let html = '<div style="font-size: 12px; font-weight: 700; color: var(--text-muted); margin-bottom: 6px;">Ordered Items & Quantities</div>';
-    html += '<div style="display: flex; flex-direction: column; gap: 8px; max-height: 180px; overflow-y: auto; padding: 4px;">';
+    let html = `<div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700; color: var(--text-muted); margin-bottom: 6px;"><span>Ordered Items &amp; Quantities</span><span>${currentEditingOrderItems.filter(i => Number(i.qty || 0) > 0).length} active</span></div>`;
+    html += '<div style="display: flex; flex-direction: column; gap: 7px; max-height: 200px; overflow-y: auto; padding: 2px;">';
     currentEditingOrderItems.forEach((item, idx) => {
-        const name = (typeof escapeHtml === 'function') ? escapeHtml(item.name || item.item_name || 'Item') : (item.name || 'Item');
+        const name = _escEditHtml(item.name || item.item_name || 'Item');
         const price = Number(item.price || item.rate || 0);
-        const qty = Number(item.qty || item.quantity || 0);
+        const qty = Number(item.qty ?? item.quantity ?? 0);
         const itemTotal = price * qty;
+        const isZero = qty <= 0;
+        const tagHtml = isZero
+            ? '<span style="font-size: 9.5px; font-weight: 800; color: #DC2626; background: #FEE2E2; padding: 1px 6px; border-radius: 6px;">Removed</span>'
+            : (item._addedInEdit
+                ? '<span style="font-size: 9.5px; font-weight: 800; color: #059669; background: #DCFCE7; padding: 1px 6px; border-radius: 6px;">New</span>'
+                : '');
         html += `
-            <div style="display: flex; align-items: center; justify-content: space-between; background: var(--bg); padding: 8px 12px; border-radius: 10px; border: 1px solid var(--border);">
-                <div>
-                    <div style="font-size: 13px; font-weight: 700; color: var(--text-main);">${name}</div>
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; background: var(--bg); padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border); ${isZero ? 'opacity: 0.55;' : ''}">
+                <div style="min-width: 0; flex: 1;">
+                    <div style="font-size: 13px; font-weight: 700; color: var(--text-main); display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                        <span>${name}</span>
+                        ${tagHtml}
+                    </div>
                     <div style="font-size: 11px; color: var(--text-muted);">₹ ${price.toFixed(2)} each • ₹ ${itemTotal.toFixed(2)}</div>
                 </div>
-                <div style="display: flex; align-items: center; gap: 6px;">
-                    <button type="button" class="btn btn-outline" style="width: 26px; height: 26px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; font-weight: 800;" onclick="editOrderItemQty(${idx}, -1)">−</button>
-                    <span style="font-size: 13px; font-weight: 800; min-width: 20px; text-align: center;">${qty}</span>
-                    <button type="button" class="btn btn-outline" style="width: 26px; height: 26px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; font-weight: 800;" onclick="editOrderItemQty(${idx}, 1)">+</button>
+                <div style="display: flex; align-items: center; gap: 5px; flex-shrink: 0;">
+                    <button type="button" class="btn btn-outline" style="width: 26px; height: 26px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; font-weight: 800;" onclick="editOrderItemQty(${idx}, -1)" aria-label="Decrease quantity">−</button>
+                    <span style="font-size: 13px; font-weight: 800; min-width: 22px; text-align: center;">${qty}</span>
+                    <button type="button" class="btn btn-outline" style="width: 26px; height: 26px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; font-weight: 800;" onclick="editOrderItemQty(${idx}, 1)" aria-label="Increase quantity">+</button>
+                    <button type="button" class="btn btn-outline" style="width: 26px; height: 26px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; color: #DC2626; border-color: #FECACA;" onclick="removeEditOrderItem(${idx})" title="Remove item" aria-label="Remove item">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                    </button>
                 </div>
             </div>
         `;
     });
     html += '</div>';
     container.innerHTML = html;
+    renderEditOrderTotalsPreview();
 }
 
 function _hasSupervisorAccess() {
@@ -1942,14 +2262,27 @@ function openEditOrderModal(id) {
     }
     const order = orderHistory.find(o => String(o.id) === String(id));
     if (!order || _isOrderVoidRecord(order)) return;
-    document.getElementById('editOrderId').value = id; 
+    document.getElementById('editOrderId').value = id;
     document.getElementById('editBillNoDisplay').innerText = order.billNo || 'N/A';
-    document.getElementById('editOrderType').value = order.orderType || (order.table === 'Takeaway' ? 'Takeaway' : 'Dine-In'); 
-    selectPayment(order.paymentMode || 'Cash', 'edit'); 
-    document.getElementById('editCustomerName').value = order.customer || ''; 
-    document.getElementById('editBillerName').value = order.biller || ''; 
-    
+    document.getElementById('editOrderType').value = order.orderType || (order.table === 'Takeaway' ? 'Takeaway' : 'Dine-In');
+    selectPayment(order.paymentMode || 'Cash', 'edit');
+    document.getElementById('editCustomerName').value = order.customer || '';
+    document.getElementById('editBillerName').value = order.biller || '';
+
+    const searchEl = document.getElementById('editOrderAddSearch');
+    if (searchEl) searchEl.value = '';
+    const customRow = document.getElementById('editOrderCustomItemRow');
+    if (customRow) customRow.style.display = 'none';
+    const reasonEl = document.getElementById('editOrderReason');
+    if (reasonEl) reasonEl.value = '';
+    const catBox = document.getElementById('editOrderCatalogResults');
+    if (catBox) catBox.style.display = 'none';
+    editOrderCatalogExpanded = false;
+    editOrderCatalogQuery = '';
+    editOrderCatalogVisibleLimit = EDIT_ORDER_CATALOG_PAGE_SIZE;
+
     // Defensive extraction of structured items
+    const catalog = _getEditOrderMenuCatalog();
     let resolved = [];
     if (Array.isArray(order.rawItems) && order.rawItems.length > 0 && typeof order.rawItems[0] === 'object') {
         resolved = JSON.parse(JSON.stringify(order.rawItems));
@@ -1957,7 +2290,6 @@ function openEditOrderModal(id) {
         resolved = JSON.parse(JSON.stringify(order.items));
     } else if (typeof order.items === 'string' && order.items.trim()) {
         const chunks = order.items.split(',').map(s => s.trim()).filter(Boolean);
-        const catalog = (typeof menuItems !== 'undefined' && Array.isArray(menuItems)) ? menuItems : [];
         resolved = chunks.map(c => {
             const m1 = c.match(/^(.*?)\s*\(x(\d+)\)$/i);
             const m2 = c.match(/^(\d+)\s*x\s+(.*)$/i);
@@ -1965,6 +2297,7 @@ function openEditOrderModal(id) {
             const qty = m1 ? (parseInt(m1[2], 10) || 1) : (m2 ? (parseInt(m2[1], 10) || 1) : 1);
             const matched = catalog.find(m => m && m.name && m.name.toLowerCase() === name.toLowerCase());
             return {
+                id: matched ? matched.id : undefined,
                 name,
                 qty,
                 price: matched ? Number(matched.price || 0) : Number(((Number(order.amount || 0)) / Math.max(1, chunks.length * qty)).toFixed(2))
@@ -1972,60 +2305,203 @@ function openEditOrderModal(id) {
         });
     }
     if (!Array.isArray(resolved)) resolved = [];
+    // Resolve missing catalog IDs on legacy items BEFORE cloning original baseline so adding more produces a single clean delta
+    resolved.forEach(it => {
+        if (!it || _isCustomEditItem(it)) return;
+        if (it.id === undefined || it.id === null || String(it.id).trim() === '') {
+            const itName = String(it.name || it.item_name || '').toLowerCase().trim();
+            if (itName) {
+                const matched = catalog.find(m => m && m.name && m.name.toLowerCase().trim() === itName);
+                if (matched && matched.id !== undefined && matched.id !== null) {
+                    it.id = matched.id;
+                }
+            }
+        }
+    });
+    currentEditingOriginalItems = JSON.parse(JSON.stringify(resolved));
+    currentEditingOriginalAmount = Number(order.amount || 0);
+    currentEditingOrderDiscount = order.discount || (Number(order.discountAmount || 0) > 0 ? { type: 'fixed', value: Number(order.discountAmount) } : null);
     currentEditingOrderItems = resolved;
     renderEditOrderItems();
     document.getElementById('editOrderModal').style.display = 'flex';
 }
 window.openEditOrderModal = openEditOrderModal;
 
-function saveEditedOrder() {
+function _computeEditBillItemDeltas(originalItems, nextItems) {
+    const mapOld = new Map();
+    const mapNew = new Map();
+    const metaByKey = new Map();
+    const keyFor = (item) => {
+        if (item.id !== undefined && item.id !== null && String(item.id).trim() !== '') {
+            return 'ID:' + String(item.id).trim();
+        }
+        return 'NAME:' + String(item.name || item.item_name || '').toLowerCase().trim();
+    };
+    (Array.isArray(originalItems) ? originalItems : []).forEach(it => {
+        const q = Number(it.qty ?? it.quantity ?? 0);
+        if (q <= 0) return;
+        const k = keyFor(it);
+        mapOld.set(k, (mapOld.get(k) || 0) + q);
+        if (!metaByKey.has(k)) metaByKey.set(k, { id: it.id, name: it.name || it.item_name || 'Item', isCustom: _isCustomEditItem(it) });
+    });
+    (Array.isArray(nextItems) ? nextItems : []).forEach(it => {
+        const q = Number(it.qty ?? it.quantity ?? 0);
+        if (q <= 0) return;
+        const k = keyFor(it);
+        mapNew.set(k, (mapNew.get(k) || 0) + q);
+        if (!metaByKey.has(k)) metaByKey.set(k, { id: it.id, name: it.name || it.item_name || 'Item', isCustom: _isCustomEditItem(it) });
+    });
+
+    const allKeys = new Set([...mapOld.keys(), ...mapNew.keys()]);
+    const deltas = [];
+    const summaryParts = [];
+    allKeys.forEach(k => {
+        const oldQ = mapOld.get(k) || 0;
+        const newQ = mapNew.get(k) || 0;
+        const deltaQty = newQ - oldQ;
+        if (deltaQty !== 0) {
+            const meta = metaByKey.get(k) || { id: '', name: 'Item', isCustom: false };
+            deltas.push({ id: meta.id, name: meta.name, deltaQty, ...(meta.isCustom ? { isCustom: true } : {}) });
+            summaryParts.push(`${deltaQty > 0 ? '+' : ''}${deltaQty} ${meta.name}`);
+        }
+    });
+    return { deltas, summary: summaryParts.join(', ').slice(0, 260) };
+}
+
+function saveEditedOrder(shouldPrint = false) {
     if (!_hasSupervisorAccess()) {
         if (typeof showToast === 'function') showToast("Permission denied: Manager or Admin role required to edit bills.", "error");
         return;
     }
     const idRaw = document.getElementById('editOrderId').value;
     const order = orderHistory.find(o => String(o.id) === String(idRaw));
-    if (order && !_isOrderVoidRecord(order)) {
-        order.orderType = document.getElementById('editOrderType').value; 
-        order.paymentMode = document.getElementById('editSelectedPaymentMode').value;
-        order.customer = document.getElementById('editCustomerName').value.trim(); 
-        order.biller = document.getElementById('editBillerName').value.trim();
-        if(order.orderType === 'Takeaway') order.table = 'Takeaway'; 
-        if (Array.isArray(currentEditingOrderItems) && currentEditingOrderItems.length > 0) {
-            const validItems = currentEditingOrderItems.filter(i => (Number(i.qty || i.quantity || 0)) > 0);
-            const normalizedItems = validItems.map(i => ({
-                ...i,
-                name: i.name || i.item_name || i.menuItemName || 'Item',
-                qty: Number(i.qty || i.quantity || 1),
-                price: Number(i.price ?? i.rate ?? i.unitPrice ?? 0)
-            }));
-            order.rawItems = JSON.parse(JSON.stringify(normalizedItems));
-            order.items = normalizedItems.map(i => `${i.name} (x${i.qty})`).join(', ');
-            if (typeof calculateOrderTotals === 'function') {
-                const effectiveDiscount = order.discount || (Number(order.discountAmount || 0) > 0 ? { type: 'fixed', value: Number(order.discountAmount) } : null);
-                const recalculated = calculateOrderTotals(normalizedItems, effectiveDiscount);
-                order.grossSubtotal = recalculated.grossSubtotal;
-                order.discountAmount = recalculated.discountAmount;
-                order.subtotal = recalculated.subtotal;
-                order.tax = recalculated.totalTax;
-                order.gstMode = recalculated.gstMode;
-                order.amount = recalculated.finalTotal;
-            } else {
-                order.amount = Math.max(0, normalizedItems.reduce((sum, i) => sum + (i.price * i.qty), 0));
-            }
+    if (!order || _isOrderVoidRecord(order)) return;
+
+    const validItems = (Array.isArray(currentEditingOrderItems) ? currentEditingOrderItems : [])
+        .filter(i => Number(i.qty ?? i.quantity ?? 0) > 0);
+    if (validItems.length === 0) {
+        if (typeof showToast === 'function') showToast("A bill must have at least 1 item. Use Void Bill to cancel this bill.", "error");
+        return;
+    }
+
+    const previousAmount = Number(order.amount || 0);
+    order.orderType = document.getElementById('editOrderType').value;
+    order.paymentMode = document.getElementById('editSelectedPaymentMode').value;
+    order.customer = document.getElementById('editCustomerName').value.trim();
+    order.biller = document.getElementById('editBillerName').value.trim();
+    if (order.orderType === 'Takeaway') order.table = 'Takeaway';
+
+    const normalizedItems = validItems.map(i => {
+        const copy = { ...i };
+        delete copy._addedInEdit;
+        return {
+            ...copy,
+            name: String(copy.name || copy.item_name || copy.menuItemName || 'Item').trim(),
+            qty: Number(copy.qty ?? copy.quantity ?? 1),
+            price: Number(copy.price ?? copy.rate ?? copy.unitPrice ?? 0)
+        };
+    });
+
+    const { deltas, summary } = _computeEditBillItemDeltas(currentEditingOriginalItems, normalizedItems);
+
+    order.rawItems = JSON.parse(JSON.stringify(normalizedItems));
+    order.items = normalizedItems.map(i => `${i.name} (x${i.qty})`).join(', ');
+    if (typeof calculateOrderTotals === 'function') {
+        const effectiveDiscount = order.discount || (Number(order.discountAmount || 0) > 0 ? { type: 'fixed', value: Number(order.discountAmount) } : null);
+        const recalculated = calculateOrderTotals(normalizedItems, effectiveDiscount);
+        order.grossSubtotal = recalculated.grossSubtotal;
+        order.discountAmount = recalculated.discountAmount;
+        order.subtotal = recalculated.subtotal;
+        order.tax = recalculated.totalTax;
+        order.gstMode = recalculated.gstMode;
+        order.amount = recalculated.finalTotal;
+    } else {
+        order.amount = Math.max(0, normalizedItems.reduce((sum, i) => sum + (i.price * i.qty), 0));
+    }
+
+    // Apply net Menu trackStock delta locally & prepare atomic stockDeltas map (skip custom items; aggregate net delta per menuItem.id before clamping)
+    const stockDeltas = {};
+    let stockModified = false;
+    const catalog = _getEditOrderMenuCatalog();
+    const netMenuItemDelta = new Map();
+    const menuItemById = new Map();
+    deltas.forEach(d => {
+        if (_isCustomEditItem(d)) return;
+        let menuItem = null;
+        if (d.id !== undefined && d.id !== null && String(d.id).trim() !== '') {
+            menuItem = catalog.find(m => String(m.id) === String(d.id));
         }
-        const editorStaff = (typeof window !== 'undefined' && window.currentStaff) ? window.currentStaff : (typeof currentStaff !== 'undefined' ? currentStaff : null);
-        order.editVersion = (Number(order.editVersion) || 0) + 1;
-        order.editedBy = (editorStaff && editorStaff.name) || 'Admin';
-        order.editedByStaffId = (editorStaff && editorStaff.id !== undefined) ? String(editorStaff.id) : '';
-        order.editedByRole = (editorStaff && editorStaff.role) || 'Admin';
-        order.updatedAt = Date.now();
-        order.editedAt = Date.now();
-        if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
-        persistHistoryFirebase(order); 
-        renderDashboardAnalytics(); 
-        showToast("Bill updated."); 
-        document.getElementById('editOrderModal').style.display = 'none';
+        if (!menuItem && d.name) {
+            const targetName = String(d.name).toLowerCase().trim();
+            menuItem = catalog.find(m => m.name && m.name.toLowerCase().trim() === targetName);
+        }
+        if (menuItem && menuItem.trackStock === true) {
+            const idKey = String(menuItem.id);
+            netMenuItemDelta.set(idKey, (netMenuItemDelta.get(idKey) || 0) + Number(d.deltaQty || 0));
+            menuItemById.set(idKey, menuItem);
+        }
+    });
+    netMenuItemDelta.forEach((totalDeltaQty, idKey) => {
+        const roundedDelta = Math.round(totalDeltaQty * 1000) / 1000;
+        if (roundedDelta === 0) return;
+        const menuItem = menuItemById.get(idKey);
+        const curStock = Number(menuItem.stockQty ?? menuItem.stock ?? 0);
+        const nextStock = Math.max(0, Math.round((curStock - roundedDelta) * 1000) / 1000);
+        menuItem.stockQty = nextStock;
+        menuItem.stock = nextStock;
+        stockDeltas[idKey] = { delta: -roundedDelta, fallbackQty: nextStock };
+        stockModified = true;
+    });
+
+    const editorStaff = (typeof window !== 'undefined' && window.currentStaff) ? window.currentStaff : (typeof currentStaff !== 'undefined' ? currentStaff : null);
+    const editReason = String(document.getElementById('editOrderReason')?.value || '').trim().slice(0, 140);
+    const nowTs = Date.now();
+    order.editVersion = (Number(order.editVersion) || 0) + 1;
+    order.editedBy = (editorStaff && editorStaff.name) || 'Admin';
+    order.editedByStaffId = (editorStaff && editorStaff.id !== undefined) ? String(editorStaff.id) : '';
+    order.editedByRole = (editorStaff && editorStaff.role) || 'Admin';
+    order.updatedAt = nowTs;
+    order.editedAt = nowTs;
+    if (!Array.isArray(order.editHistory)) order.editHistory = [];
+    order.editHistory.push({
+        editVersion: order.editVersion,
+        editedAt: nowTs,
+        editedBy: order.editedBy,
+        editedByRole: order.editedByRole,
+        previousAmount,
+        newAmount: Number(order.amount || 0),
+        reason: editReason,
+        summary: summary || 'Bill metadata updated'
+    });
+    if (order.editHistory.length > 20) order.editHistory = order.editHistory.slice(-20);
+
+    if (typeof syncDailyReportSummaryCache === 'function') syncDailyReportSummaryCache();
+    persistHistoryFirebase(order, stockModified ? { stockDeltas } : {});
+
+    // Zero-load Culinary net stock delta (skips with 0 calls if shop is opted-out or has 0 recipes)
+    if (deltas.length > 0 && typeof window !== 'undefined' && window.culinaryInventory && typeof window.culinaryInventory.adjustOrderDelta === 'function') {
+        window.culinaryInventory.adjustOrderDelta({
+            orderId: order.id,
+            editVersion: order.editVersion,
+            deltas
+        });
+    }
+
+    if (stockModified) {
+        if (typeof idb !== 'undefined' && typeof idb.set === 'function' && typeof menuItems !== 'undefined') {
+            try { idb.set('cafe_menu', menuItems); } catch (_) {}
+        }
+        if (typeof renderMenuUI === 'function') { try { renderMenuUI(); } catch (_) {} }
+        if (typeof renderMenuCatalogUI === 'function') { try { renderMenuCatalogUI(); } catch (_) {} }
+        if (typeof renderInventoryTelemetryUI === 'function') { try { renderInventoryTelemetryUI(); } catch (_) {} }
+    }
+
+    renderDashboardAnalytics();
+    if (typeof showToast === 'function') showToast(`Bill #${order.billNo || ''} updated (₹ ${Number(order.amount || 0).toFixed(2)}).`);
+    closeEditOrderModal();
+
+    if (shouldPrint === true && typeof reprintReceipt === 'function') {
+        setTimeout(() => { try { reprintReceipt(order.id); } catch (_) {} }, 120);
     }
 }
 window.saveEditedOrder = saveEditedOrder;
