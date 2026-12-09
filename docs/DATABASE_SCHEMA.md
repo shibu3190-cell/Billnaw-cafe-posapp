@@ -1,6 +1,6 @@
 # BILLNAW CAFE POS — DATABASE SCHEMA SPECIFICATION
 
-> Target Engine: Google Cloud Firestore (`asia-southeast1`, Named DB `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda`) | Isolation: Multi-Tenant Scoped by Store Code (`storeCode` / `cafe_id`) | Version: 2.3.0 (`v4.5.4` / `ASSET_VER = '3016'`)
+> Target Engine: Google Cloud Firestore (`asia-southeast1`, Named DB `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda`) | Isolation: Multi-Tenant Scoped by Store Code (`storeCode` / `cafe_id`) | Version: 2.4.0 (`v4.5.5` / `ASSET_VER = '3017'`)
 
 > **Live Production vs. Target Spec Note:** Section 1 below reflects the active production Firestore hierarchy (`shops/{code}`, `cafes/{code}`, `clients/{code}` + `clients/_auth/users/{email}`), while Section 2 preserves the normalized TypeScript reference interfaces for each entity domain.
 
@@ -26,7 +26,9 @@ Production tenant data supports `shops/{storeCode}` (primary), `cafes/{cafe_id}`
   ├── quota/menu_scans        # Daily Gemini OCR scan usage counters & reset timestamps
   ├── print_queue/{jobId}     # Remote KOT-only print relay queue (jobType == 'KOT'; billing keys forbidden at rules + consumer)
   └── culinary/state          # Durable Culinary Inventory (materials, subRecipes, recipes, POs, wastage,
-                              # transfers; CAS updateTime persisted in P1; lazy-loaded for Admin/Manager only)
+                              # transfers, culinaryVersion, orderEditVersions; CAS updateTime persisted;
+                              # opt-in zero-load mode -> 0 calls/writes for existing 0-recipe shops;
+                              # version-stamped ETag/304 lazy sync for Admin/Manager only, 0 Waiter reads)
 
 /clients/_auth/users/{email}  # Reverse index mapping ownerEmail -> storeCode for fast Fix #4 legacy recovery
 ```
@@ -70,6 +72,10 @@ interface CafeTenantDocument {
     start_invoice_no: number;   // 1001
     invoice_prefix: string;     // "BN"
   };
+  // Opt-In Zero-Load Culinary Sync Metadata (v4.5.5+)
+  culinaryEnabled?: boolean;    // Auto-detected; false skips all /api/inventory/* calls for existing shops
+  culinaryHasRecipes?: boolean; // Enables POS recipe deduction & edit-bill delta only when >=1 recipe exists
+  culinaryVersion?: number;     // Monotonic server stamp for ETag/304 & cross-tab BroadcastChannel sync
   created_at: string;           // ISO 8601
   updated_at: string;
 }
@@ -170,6 +176,17 @@ interface InvoiceDocument {
   
   // Audit Trail & Status Lifecycle
   status: "PAID" | "VOID";
+  editVersion?: number;         // Monotonic settled-bill revision counter (incremented on Manager/Admin edits)
+  editHistory?: Array<{         // Server-validated append-only audit trail (capped at 20 entries)
+    editVersion: number;
+    editedAt: number;
+    editedBy: string;
+    editedByRole: string;       // Bound from verified server staff/owner JWT role
+    previousAmount: number;
+    newAmount: number;
+    reason?: string;
+    summary: string;
+  }>;
   void_audit?: {
     void_reason: string;        // Mandatory
     voided_by_staff_id: string; // Must have can_void_invoice permission

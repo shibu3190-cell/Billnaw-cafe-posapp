@@ -1,6 +1,6 @@
 # Billnaw Cafe POS & Culinary Operations Manual
 
-This document provides a technical and operational overview of **Billnaw Cafe POS**, featuring a 6-hub navigation system (POS, Tables, Menu, Reports, Customers/Khata, Culinary Inventory & Settings), offline-first PWA support (`v4.5.4` / `ASSET_VER = '3016'`), real-time Cloud Firestore synchronization, dual-target Express + Netlify Functions backend, 5-role multi-staff RBAC, AI menu scanning, and multi-device staff workflows.
+This document provides a technical and operational overview of **Billnaw Cafe POS**, featuring a 6-hub navigation system (POS, Tables, Menu, Reports, Customers/Khata, Culinary Inventory & Settings), offline-first PWA support (`v4.5.5` / `ASSET_VER = '3017'` staged on `feat/culinary-inventory-ux-zero-load`; `main` live at `v4.5.4`), real-time Cloud Firestore synchronization, dual-target Express + Netlify Functions backend, 5-role multi-staff RBAC, AI menu scanning, and multi-device staff workflows.
 
 > For deep technical blueprints and current costing/architecture decisions, see [architecture.md](architecture.md), [workflow.md](workflow.md), [memory.md](memory.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -76,7 +76,7 @@ All store data syncs automatically across terminals and devices using Google Clo
 | `/shops/{shopId}/reports/{date}` | Pre-aggregated daily Z-report summaries (`YYYY-MM-DD`) and role-redacted Cashier Today Shift Summaries. |
 | `/shops/{shopId}/inventory_stock/levels` | High-frequency POS stock levels updated via Firestore `updateTime` CAS retries without triggering menu re-downloads. |
 | `/shops/{shopId}/menu_meta/version` | Lightweight version token triggering multi-device menu refresh only on actual catalog changes. |
-| `/shops/{shopId}/culinary/state` | Durable Culinary Inventory (raw materials, sub-recipes, dish recipes, POs, wastage, transfers) persisted in Firestore with CAS (`updateTime`) + offline `pos-deduct` queue (Admin/Manager only; `0` Waiter reads). |
+| `/shops/{shopId}/culinary/state` | Durable opt-in Culinary Inventory (raw materials, Morning Prep sub-recipes, dish recipes, POs, wastage, transfers, `culinaryVersion`, `orderEditVersions`) persisted in Firestore with CAS (`updateTime`), version-stamped `ETag`/`304` bundled snapshot, 50-order batched offline reconnect flush, and monotonic edit-bill net stock delta (`0` calls/writes for existing 0-recipe shops; `0` Waiter reads). |
 | `/shops/{shopId}/staff/{staffId}` | Authorized staff profiles (max 10/shop across 5 canonical roles: `Admin`, `Manager`, `Cashier`, `Floor Server`, `Kitchen Chef`), temporary 4-digit onboarding OTPs, salted SHA-256 PIN hashes (`billnaw_pin_v2`). |
 | `/shops/{shopId}/devices/{deviceId}` | Registered terminal audit records (`AUTHORIZED` / `REVOKED`) and last-seen heartbeats for 1-click Admin revocation. |
 | `/shops/{shopId}/staffSessions/{id}` & `/sessions/{id}` | Real-time 24h shift locks, active cloud presence (`ONLINE`, `OFFLINE`, `REVOKED`), and remote terminal lock flags. |
@@ -167,14 +167,14 @@ The global `GEMINI_API_KEY` powers AI Menu OCR scanning and image synthesis.
 
 ## 6. Summary of Backend API Endpoints (Express `server.js` — Target Cloud Run + Cloudflare Pages Proxy / Legacy Netlify Functions)
 
-- `GET /version.json` (static CDN, `0` serverless calls), `GET /api/version`, & `GET /api/health` — Single-source `package.json` version manifest (`v4.5.4` / `3016`), build timestamp, and server health.
+- `GET /version.json` (static CDN, `0` serverless calls), `GET /api/version`, & `GET /api/health` — Single-source `package.json` version manifest (`v4.5.5` / `3017`), build timestamp, and server health.
 - `POST /api/auth/send-otp`, `POST /api/auth/verify-otp`, `POST /api/auth/login`, `POST /api/auth/signup` — Shop Email/OTP + Password authentication with legacy custom-prefix store discovery (`PRO-*`, `SHOP_*`) and `clients/_auth/users/{email}` persistence.
 - `POST /api/auth/staff-token` & `POST /api/auth/staff-first-login-pin` — Fail-closed `JWT_SECRET` / `REQUIRE_SIGNED_STAFF_TOKEN` Firestore staff PIN/OTP verification minting 24h signed HS256 `staff_session` JWTs, plus 5-min least-privilege `elevateVoid` (`allowVoidOnly`) and `elevateMenu` supervisor override tokens.
 - `GET /api/auth/firebase-token` — Mints 1-hour RS256 Firebase Custom Tokens for authenticated multi-device `onSnapshot` listeners.
-- `GET/POST /api/sync/store-data`, `GET /api/sync/invoices`, `GET /api/sync/reports` — Tenant-isolated LWW sync with `?since=` `notModified` cache short-circuit, per-table dot masks, CAS `stockDeltas`, role-filtered reports/invoices, and `403` `reason` codes (`TENANT_MISMATCH` / `PERMISSION_DENIED`).
+- `GET/POST /api/sync/store-data`, `GET /api/sync/invoices`, `GET /api/sync/reports` — Tenant-isolated LWW sync with `?since=` `notModified` cache short-circuit, per-table dot masks, supervisor-guarded CAS `stockDeltas` (`canRestoreStock`), server-validated append-only `editHistory`, role-filtered reports/invoices, and `403` `reason` codes (`TENANT_MISMATCH` / `PERMISSION_DENIED`).
 - `GET /api/subscription/status` & `POST /api/subscription/manage` — Inspect/transition shop subscription (`ACTIVE`, `PAUSED`, `RESUMED`, `REVOKED`).
 - `GET /api/ai/quota` & `POST /api/admin/client-quota` — Monthly 15-scan AI OCR quota & custom BYOK Gemini API key management.
 - `POST /api/ai/scan-menu` (and `/api/extract-menu`) — Fast vision cascade AI extraction for menu images and PDFs.
 - `POST /api/generate-image` — AI dish image generator with curated gourmet fallback.
-- `GET/POST /api/inventory/*` — Culinary materials, sub-recipes, recipes, costing, batching, POs, wastage, and Cashier/Admin `/api/inventory/pos-deduct`.
+- `GET /api/inventory/snapshot`, `POST/PUT/DELETE /api/inventory/raw-materials|sub-recipes|recipes`, `POST /api/inventory/pos-deduct`, `/pos-deduct-batch`, & `/pos-adjust-delta` — Opt-in zero-load Culinary Inventory bundled snapshot (`ETag`/`304`), full CRUD with `409` dependency guards, 50-order batched offline reconnect deduction, and monotonic settled-bill edit net stock deltas.
 - `POST /api/print/network` (cloud-gated behind `ENABLE_LAN_PRINTER_PROXY=true`), `POST /api/sync-sheets`, & `POST /api/shop/export` — Thermal TCP 9100 relay, Google Sheets bridge, and full JSON store backup.

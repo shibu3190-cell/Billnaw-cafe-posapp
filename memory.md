@@ -7,7 +7,7 @@
 ## 1. 📌 Project Identity & Overview
 
 - **Project Name**: Billnaw Cafe POS & Culinary Management Suite
-- **Repository**: `https://github.com/shibu3190-cell/Billnaw-cafe-posapp.git` (Production `main` LIVE at `v4.5.4` / `ASSET_VER = '3016'`, commit `19878d4` — P1 + P2 + Cashier Cloud KOT fix merged & Firebase `firestore.rules` + `storage.rules` deployed live)
+- **Repository**: `https://github.com/shibu3190-cell/Billnaw-cafe-posapp.git` (Production `main` LIVE at `v4.5.4` / `ASSET_VER = '3016'`, commit `19878d4`; `v4.5.5` / `ASSET_VER = '3017'` staged on `feat/culinary-inventory-ux-zero-load`)
 - **Working Directory**: `c:\Users\abhij\OneDrive\Desktop\Billnaw-cafe-posapp-main`
 - **Default Local Port**: `http://localhost:5000` (Network host: `0.0.0.0:5000`)
 - **Primary Mission**: Deliver a lightning-fast, low-RAM-friendly, multi-device synced Cafe & Restaurant POS with integrated CRM, dual debt Khata ledger, culinary batching inventory telemetry, and AI-powered WhatsApp marketing.
@@ -63,7 +63,7 @@ Any modification to this codebase must strictly preserve the following four syst
 
 ### Invariant 4: 100% Automated Test Suite Pass Rate & Firestore Rules Binary Parity
 - `firestore.rules` == `database/firestore.rules` and `storage.rules` == `database/storage.rules` must remain **100% byte-for-byte identical** (`cmd /c fc /b firestore.rules database\firestore.rules` & `cmd /c fc /b storage.rules database\storage.rules`).
-- Running `npm test` (CSS bundle + all **60** automated regression suites under `scratch/`) must pass with **0 errors**.
+- Running `npm test` (CSS bundle + all **62** automated regression suites under `scratch/`) must pass with **0 errors**.
 - Running `npm run test:refactor` (`test_phase3_core_backbone.cjs`, `test_phase4_features.cjs`, `test_phase5_packaging.cjs`) must pass with **0 errors**.
 
 ---
@@ -191,11 +191,11 @@ The `#customers` view unifies customer management into 3 clean segmented tabs:
 
 Run these commands from PowerShell in `c:\Users\abhij\OneDrive\Desktop\Billnaw-cafe-posapp-main`:
 
-### 1. Canonical Full Test Suite (CSS Bundle + 60 Suites)
+### 1. Canonical Full Test Suite (CSS Bundle + 62 Suites)
 ```powershell
 npm test
 ```
-*Expected Result*: Exits with code 0; CSS bundle + all 60 regression suites pass with 0 failures.
+*Expected Result*: Exits with code 0; CSS bundle + all 62 regression suites pass with 0 failures.
 
 ### 2. Consolidated Hub E2E Suite (100 Tests)
 ```powershell
@@ -508,6 +508,26 @@ Previously, the reports section offered a confusing toggle between cards and tab
   - **`server/sync-service.js`**: Replaced blind `fieldsToPatch.kots = payload.kots` overwrite with server-side LWW `kots` merge by `kot_id`/`id`/`kotId` (terminal `SERVED`/`CANCELLED` priority + recency LWW, capped at 50).
   - **`src/features/kot/kot.service.js` & `index.html`**: Fixed `getActiveKOTs()` sequential `kotDisplayNo` numbering across successive calls and removed `?v=` from `./src/core/platform-bridge.js` in `index.html` for a single shared ESM singleton.
   - **Verification**: `scratch/test_cashier_kot_print_relay_fix.cjs` (**9/9 PASS**), `scratch/test_adversarial_m3_iter2_stress.cjs` (**21/21 PASS**), full **60-script `npm test` PASS**, `npm run test:refactor` (**62/62 PASS**), live production probe (`https://billnawcafepos.netlify.app/version.json` → `4.5.4`, `/api/health` → `ok`), and dual `code-reviewer` + `security-reviewer` **`APPROVE`**.
+
+---
+
+## 23. 🍛 `v4.5.5` (`ASSET_VER = '3017'`, Branch `feat/culinary-inventory-ux-zero-load`) — Culinary Inventory UX Overhaul, Opt-In Zero-Load, Low-RAM & Edit Bill Add-Item (`2026-12-09`)
+
+- **Strict Branch Isolation**: All `v4.5.5` work is committed and pushed exclusively on `feat/culinary-inventory-ux-zero-load` (branched off clean `main` at `03da3af`); `main` and live production shops remain 100% untouched until merge approval.
+- **Part 1 — Culinary Inventory UX Overhaul & Full CRUD (`d09914c`)**:
+  - Replaced 8 parallel boot/tab `GET` calls with a single bundled `GET /api/inventory/snapshot` (`server/inventory-service.js`, `server.js`, `netlify/functions/api.js`), enforcing strict recipe-only deduction (`0` Firestore writes for 0-recipe shops).
+  - Added full CRUD: `PUT`/`DELETE /api/inventory/raw-materials/:id` (`409` dependency guard + `?force=true`), `POST`/`PUT`/`DELETE /api/inventory/sub-recipes` (`produceNow=true` Morning Prep), and `DELETE /api/inventory/recipes/:id`.
+  - Upgraded Inventory UI: Dish Picker (`#invDishPickerModal`) → Portion Yield modal (`#invRecipeDetailModal`), Morning Prep `+` modal (`#invSubRecipeModal`), Raw Stock Edit/Delete + Direct Menu `trackStock` section, and context-aware 4 KPI cards.
+- **Part 2 — Opt-In Zero-Load, Version-Stamped Lazy Sync, Low-RAM & Batched Offline Flush (`73b4a5e`)**:
+  - Auto-detected `culinaryEnabled` opt-in (`shopProfile.culinaryEnabled` / `culinaryHasRecipes` / `culinaryVersion`): existing shops with 0 recipes incur **0 API calls & 0 Firestore reads/writes**.
+  - Version-stamped lazy sync (`culinaryVersion` + tenant-scoped `ETag` / HTTP `304` + `Cache-Control: no-store` + `BroadcastChannel`, `0` new Firestore listeners).
+  - Low-RAM (`<=2GB` / Slow 3G) optimization: 25-item progressive Load More, 200ms debounced search, and Lite No-Image Dish Picker.
+  - Rush-hour reconnect protection: `POST /api/inventory/pos-deduct-batch` flushes up to 50 offline-queued orders in **1 API call & 1 Firestore write**.
+- **Part 3 — Edit Settled Bill: Add Menu / Custom Items, Net Stock Delta & Audit Trail**:
+  - Upgraded `#editOrderModal` (`index.html`, `js/dashboard.js`, `css/inventory.css`): Searchable Menu Picker (200ms debounce, 25-item Load More) + `+ Custom Item` (strict non-blank price, whole-number qty, unique `CUSTOM-*` IDs) + 1-tap remove + live Subtotal/Discount/GST/Grand Total & delta preview + Edit Reason + **Save Changes** / **Save & Print** (`reprintReceipt`); blocks 0-item bill saves.
+  - Automatic Net Stock Delta: updates tracked Menu items atomically via `persistHistoryFirebase(order, { stockDeltas })` (guarded by `canRestoreStock: allowVoidAndEdit` blocking Cashier stock inflation) and mapped Dish Recipes via `POST /api/inventory/pos-adjust-delta` (`manage_inventory` RBAC, per-order monotonic `orderEditVersions`, coalesced component deltas before clamping at `0`, custom-item ignore, store-scoped offline queue `billnaw_pending_pos_adjust_delta_queue`).
+  - Hardened `server/sync-service.js` to enforce non-empty edited items, server-verified `editedByRole`, and append-only `editHistory` across create, incremented, and same-version edit paths.
+  - **Verification**: `scratch/test_culinary_inventory_ux_and_zero_load.cjs` (**11/11 PASS**), `scratch/test_edit_bill_add_item_and_delta.cjs` (**9/9 PASS**), `scratch/test_p1_introspection_remediations.cjs` (**18/18 PASS**), full **62-script `npm test`**, `npm run test:refactor`, `26` `.modal-close-btn` invariant, and parallel `/team-builder` (`code-reviewer` + `security-reviewer`) audits remediated.
 
 
 
