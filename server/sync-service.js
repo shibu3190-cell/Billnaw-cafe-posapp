@@ -1360,7 +1360,11 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       if (incVer > 0 && !_isValidEditedOrderFinancials(incoming)) {
         return null;
       }
-      return incVer > 0 ? _mergeOrderEditHistory(null, incoming) : incoming;
+      if (incVer > 0) {
+        const safeIncoming = verifiedEditorRole ? { ...incoming, editedByRole: verifiedEditorRole } : incoming;
+        return _mergeOrderEditHistory(null, safeIncoming);
+      }
+      return incoming;
     }
     const existingVoid = _isServerOrderVoid(existing);
     if (existingVoid && !incomingVoid) return existing;
@@ -1409,8 +1413,11 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     if (takeIncoming && incVer > 0 && !_isValidEditedOrderFinancials(incoming)) {
       return existing;
     }
-    const winner = takeIncoming ? incoming : existing;
-    const loser = takeIncoming ? existing : incoming;
+    const normalizedIncoming = (takeIncoming && incVer > 0 && verifiedEditorRole)
+      ? { ...incoming, editedByRole: verifiedEditorRole }
+      : incoming;
+    const winner = takeIncoming ? normalizedIncoming : existing;
+    const loser = takeIncoming ? existing : normalizedIncoming;
     const waPatch = _extractSafeWhatsappMetadata(winner, loser, { allowOverwrite: false });
     const mergedOrder = waPatch ? { ...winner, ...waPatch } : winner;
     return (incVer > 0 || exVer > 0) ? _mergeOrderEditHistory(loser, mergedOrder) : mergedOrder;
@@ -1717,18 +1724,24 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       if (!Number.isFinite(deltaNum) || deltaNum === 0 || Math.abs(deltaNum) > 10000) continue;
       // Only supervisors (Owner/Admin/Manager) may submit positive stock restorations; Cashiers may only submit bounded negative deductions from sales
       if (!canRestoreStock && (deltaNum > 0 || deltaNum < -500)) continue;
-      const rawFallback = (canRestoreStock && rawDelta && typeof rawDelta === 'object') ? Number(rawDelta.fallbackQty) : 0;
-      const fallbackQty = (Number.isFinite(rawFallback) && rawFallback >= 0 && rawFallback <= 1000000) ? rawFallback : 0;
+      const hasExplicitFallback = Boolean(rawDelta && typeof rawDelta === 'object' && rawDelta.fallbackQty !== undefined && rawDelta.fallbackQty !== null && rawDelta.fallbackQty !== '');
+      const rawFallback = hasExplicitFallback ? Number(rawDelta.fallbackQty) : NaN;
+      const fallbackLimit = canRestoreStock ? 1000000 : 10000;
+      const validFallbackQty = (Number.isFinite(rawFallback) && rawFallback >= 0 && rawFallback <= fallbackLimit) ? rawFallback : null;
       const docBase = (existingDocLevels && Object.prototype.hasOwnProperty.call(existingDocLevels, safeId)) ? Number(existingDocLevels[safeId]) : null;
       const cacheBase = (carriedStockLevels[safeId] && Number.isFinite(Number(carriedStockLevels[safeId].qty))) ? Number(carriedStockLevels[safeId].qty) : null;
       const menuItemMatch = Array.isArray(existingRootMenuForStock) ? existingRootMenuForStock.find(m => m && String(m.id) === safeId) : null;
       const menuBase = menuItemMatch ? Number(menuItemMatch.stockQty ?? menuItemMatch.stock) : null;
-      const baseQty = (docBase !== null && Number.isFinite(docBase))
+      const knownBase = (docBase !== null && Number.isFinite(docBase))
         ? docBase
         : ((cacheBase !== null && Number.isFinite(cacheBase))
             ? cacheBase
-            : ((menuBase !== null && Number.isFinite(menuBase)) ? menuBase : fallbackQty));
-      const nextQty = Math.max(0, Math.round((baseQty + deltaNum) * 1000) / 1000);
+            : ((menuBase !== null && Number.isFinite(menuBase)) ? menuBase : null));
+      // When no cloud/cache/root base exists yet, `fallbackQty` from client is ALREADY post-delta (`oldStock + deltaNum`).
+      // Never apply `deltaNum` a second time onto `fallbackQty`.
+      const nextQty = (knownBase !== null)
+        ? Math.max(0, Math.round((knownBase + deltaNum) * 1000) / 1000)
+        : (validFallbackQty !== null ? Math.round(validFallbackQty * 1000) / 1000 : Math.max(0, Math.round(deltaNum * 1000) / 1000));
       _recordCleanStock(safeId, nextQty);
     }
   };

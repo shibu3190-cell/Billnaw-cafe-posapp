@@ -2419,6 +2419,20 @@ function saveEditedOrder(shouldPrint = false) {
         order.amount = Math.max(0, normalizedItems.reduce((sum, i) => sum + (i.price * i.qty), 0));
     }
 
+    // Keep Cash tender & change consistent if bill total or paymentMode changed
+    const nextOrderAmt = Number(order.amount || 0);
+    if (order.paymentMode === 'Cash' && Number(order.amountTendered || 0) > 0) {
+        if (Number(order.amountTendered) >= nextOrderAmt) {
+            order.changeReturned = Math.round((Number(order.amountTendered) - nextOrderAmt) * 100) / 100;
+        } else {
+            order.amountTendered = nextOrderAmt;
+            order.changeReturned = 0;
+        }
+    } else if (order.paymentMode !== 'Cash') {
+        order.amountTendered = nextOrderAmt;
+        order.changeReturned = 0;
+    }
+
     // Apply net Menu trackStock delta locally & prepare atomic stockDeltas map (skip custom items; aggregate net delta per menuItem.id before clamping)
     const stockDeltas = {};
     let stockModified = false;

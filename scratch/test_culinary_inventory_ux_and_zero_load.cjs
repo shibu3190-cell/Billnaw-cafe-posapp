@@ -743,6 +743,17 @@ async function main() {
       await new Promise(r => setTimeout(r, 20));
       assert.strictEqual(calls.length, 1);
       assert.ok(calls[0].includes('sinceVersion=2000'), `Expected conditional sinceVersion=2000 query, got: ${calls[0]}`);
+
+      // 5) Multi-device recipe activation: Cashier device previously had cached has_recipes='false';
+      // when Device 1 syncs shopProfile.culinaryHasRecipes=true via handleRemoteFirestoreUpdate -> deductOrder must fire!
+      ls.setItem('billnaw_culinary_has_recipes_SHOP_OPT_01', 'false');
+      sb.shopProfile.culinaryHasRecipes = false;
+      sb.culinaryInventory.onRemoteProfileMeta({ culinaryEnabled: true, culinaryHasRecipes: true, culinaryVersion: 3500 });
+      sb.shopProfile.culinaryHasRecipes = true;
+      calls.length = 0;
+      await sb.culinaryInventory.deductOrder({ id: 'ORD-MULTI-1', items: [{ id: 'M1', name: 'Filter Coffee', qty: 1 }] });
+      assert.strictEqual(calls.length, 1, 'Multi-device remote culinaryHasRecipes=true must re-enable POS recipe deduction immediately');
+      assert.ok(calls[0].includes('/api/inventory/pos-deduct'));
     });
 
     await runTest('FE-03: Low-RAM (2GB) progressive 25-item Dish Picker + Lite No-Image mode + Batched Offline Queue Flush', async () => {

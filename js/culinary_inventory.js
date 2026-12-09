@@ -534,6 +534,30 @@
         if (prof && prof.culinaryEnabled === false) return true;
         return _readCachedCulinaryEnabled() === 'false';
     }
+    function _isCulinaryHasRecipesFalse() {
+        if (recipes.length > 0) return false;
+        const prof = (typeof window !== 'undefined' && window.shopProfile && typeof window.shopProfile === 'object') ? window.shopProfile : null;
+        if (prof && prof.culinaryHasRecipes === true) return false;
+        if (prof && prof.culinaryHasRecipes === false) return true;
+        return _readCachedHasRecipes() === 'false';
+    }
+    function onRemoteProfileMeta(prof) {
+        if (!prof || typeof prof !== 'object') return;
+        if (typeof prof.culinaryEnabled === 'boolean') _writeCachedCulinaryEnabled(prof.culinaryEnabled);
+        if (typeof prof.culinaryHasRecipes === 'boolean') _writeCachedHasRecipes(prof.culinaryHasRecipes);
+        const remoteVer = Number(prof.culinaryVersion || 0);
+        if (Number.isFinite(remoteVer) && remoteVer > 0) {
+            const localVer = _readLocalCulinaryVersion();
+            if (remoteVer > localVer) _writeLocalCulinaryVersion(remoteVer);
+            if (remoteVer > _loadedCulinaryVersion && typeof window !== 'undefined') {
+                window._culinaryInventoryLoadedOnce = false;
+                const isInvVis = typeof document !== 'undefined' && document.getElementById('inventory')?.classList?.contains('active');
+                if (isInvVis && canManageInventoryRemote()) {
+                    loadAllInventoryData({ force: false, lazy: true });
+                }
+            }
+        }
+    }
     function _isConstrainedDevice() {
         try {
             if (typeof navigator === 'undefined') return false;
@@ -4010,7 +4034,7 @@
             const items = Array.isArray(order.rawItems) ? order.rawItems : (Array.isArray(order.items) ? order.items : []);
 
             // Zero-load client short-circuit: opted-out existing shops OR 0-recipe shops do zero work & zero API calls!
-            if (_isCulinaryOptedOut() || (_readCachedHasRecipes() === 'false' && recipes.length === 0)) {
+            if (_isCulinaryOptedOut() || _isCulinaryHasRecipesFalse()) {
                 return;
             }
 
@@ -4110,7 +4134,7 @@
         if (!orderId || !Number.isInteger(Number(editVersion)) || !Array.isArray(deltas) || deltas.length === 0) return null;
         try {
             // Zero-load client short-circuit: opted-out or 0-recipe shops make ZERO network calls!
-            if (_isCulinaryOptedOut() || (_readCachedHasRecipes() === 'false' && recipes.length === 0)) {
+            if (_isCulinaryOptedOut() || _isCulinaryHasRecipesFalse()) {
                 return { success: true, skipped: true };
             }
             const cleanDeltas = deltas
@@ -4386,6 +4410,7 @@
             const existingIdx = rawMaterials.findIndex(m => m.id === id);
             if (existingIdx !== -1) rawMaterials[existingIdx] = { ...rawMaterials[existingIdx], ...materialPayload };
             else rawMaterials.unshift(materialPayload);
+            _writeCachedCulinaryEnabled(true);
             persistLocalSnapshot();
         }
 
@@ -4765,6 +4790,8 @@
                             status: 'Ready in Walk-in Chiller'
                         });
                     }
+                    // Persist new Morning Prep immediately before reloading snapshot so offline/deferred hydration never wipes it
+                    persistLocalSnapshot();
                     // Reload snapshot to sync exact deducted raw material stock values
                     await loadAllInventoryData({ force: true });
                 }
@@ -4782,6 +4809,7 @@
             const idx = subRecipes.findIndex(s => s.id === fallbackSub.id);
             if (idx !== -1) subRecipes[idx] = fallbackSub;
             else subRecipes.unshift(fallbackSub);
+            _writeCachedCulinaryEnabled(true);
             persistLocalSnapshot();
         }
 
@@ -5621,6 +5649,7 @@
         sharePoWhatsApp,
         renderDishRecipes,
         flushPendingPosDeductQueue,
+        onRemoteProfileMeta,
         resetLocalState
     };
 

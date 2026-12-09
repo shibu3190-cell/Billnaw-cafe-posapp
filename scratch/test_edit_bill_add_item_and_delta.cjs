@@ -471,6 +471,16 @@ async function main() {
       const ordAfter = state.history.find(o => o.id === 'ORD-R1');
       assert.strictEqual(ordAfter.amount, 300, 'Corrupt same-version 0-item edit must be rejected');
       assert.strictEqual(ordAfter.editHistory.length, 2, 'editHistory must remain append-only on same-version edit');
+
+      // First stockDeltas write when item has NO prior doc/cache/menu base in Firestore:
+      // post-delta fallbackQty (8) must NOT be double-deducted to 6!
+      const freshStoreCode = `SHOP_FIRST_STOCK_${Date.now().toString(36).toUpperCase()}`;
+      const firstStockRes = await syncService.syncStoreToFirestoreREST(freshStoreCode, {
+        allowVoidAndEdit: false,
+        canRestoreStock: false,
+        stockDeltas: { 'UNSYNCED-ITEM': { delta: -2, fallbackQty: 8 } }
+      });
+      assert.strictEqual(firstStockRes.stockLevels['UNSYNCED-ITEM'], 8, 'Post-delta fallbackQty=8 must not double-deduct to 6 on first checkout');
     });
 
     await runTest('FE-EDIT-02: Blank custom price/non-int qty rejected, custom item never touches tracked stock, legacy IDs normalized & renderMenuUI called', async () => {
@@ -517,6 +527,8 @@ async function main() {
           orderType: 'Dine-In',
           paymentMode: 'Cash',
           amount: 300,
+          amountTendered: 500,
+          changeReturned: 200,
           // Legacy item missing catalog `id`
           rawItems: [{ name: 'Cold Coffee', price: 150, qty: 2 }],
           items: 'Cold Coffee (x2)'
@@ -564,6 +576,19 @@ async function main() {
         M1: { delta: -1, fallbackQty: 9 }
       });
       assert.strictEqual(renderMenuUICalls, 1, 'renderMenuUI() must be called when Menu stock changes');
+      // Cash tender consistency: 150*3 + 99*2 = 648 > old amountTendered(500) -> clamped to 648 & changeReturned=0
+      assert.strictEqual(sb.orderHistory[0].amount, 648);
+      assert.strictEqual(sb.orderHistory[0].amountTendered, 648);
+      assert.strictEqual(sb.orderHistory[0].changeReturned, 0);
+
+      // Now shrink bill below tendered Cash (set amountTendered=800 first, remove item) -> changeReturned recalculates!
+      sb.orderHistory[0].amountTendered = 800;
+      sb.openEditOrderModal('ORD-LEG-1');
+      sb.removeEditOrderItem(1); // remove Custom item (99*2=198), leaving 450
+      sb.saveEditedOrder(false);
+      assert.strictEqual(sb.orderHistory[0].amount, 450);
+      assert.strictEqual(sb.orderHistory[0].amountTendered, 800);
+      assert.strictEqual(sb.orderHistory[0].changeReturned, 350);
     });
 
     await runTest('FE-EDIT-03: Offline adjustOrderDelta queues per store & flushPendingPosDeductQueue dispatches in editVersion order', async () => {

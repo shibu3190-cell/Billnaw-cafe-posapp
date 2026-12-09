@@ -3222,6 +3222,10 @@ function handleRemoteFirestoreUpdate(data) {
         if (!shopProfile.startInvoiceNo) shopProfile.startInvoiceNo = 1001;
         window.shopProfile = shopProfile;
         _changed.profile = true;
+        if ((incomingProfile.culinaryEnabled !== undefined || incomingProfile.culinaryHasRecipes !== undefined || incomingProfile.culinaryVersion !== undefined) &&
+            typeof window !== 'undefined' && window.culinaryInventory && typeof window.culinaryInventory.onRemoteProfileMeta === 'function') {
+            try { window.culinaryInventory.onRemoteProfileMeta(shopProfile); } catch (_) {}
+        }
         try {
             const profileJson = JSON.stringify(shopProfile);
             if (_setLocalStorageIfChanged('billnaw_store_profile', profileJson)) {
