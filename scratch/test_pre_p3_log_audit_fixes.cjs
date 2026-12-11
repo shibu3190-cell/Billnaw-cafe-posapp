@@ -711,6 +711,537 @@ async function runTests() {
     console.log('  PASS: Debounced follow-up, rapid checkout coalescing (no loss/double-deduct), and store-switch epoch isolation verified.');
   }
 
+  // ---------------------------------------------------------------------------
+  // TEST 9: Async _readOfflineSyncQueueMapWithIdbFallback() TOCTOU recovery:
+  //         Concurrent persistCheckoutPacket() during await must NEVER be wiped
+  //         and stockDeltas must NEVER be double-deducted.
+  // ---------------------------------------------------------------------------
+  console.log('\n[TEST 9] _executeSingleSync async-await TOCTOU queue preservation & exact stockDeltas...');
+  {
+    const coreSrc = fs.readFileSync(path.join(ROOT, 'js', 'core.js'), 'utf8');
+    const storageMap = new Map([
+      ['billnaw_store_code', 'SHOP_TOCTOU_A'],
+      ['billnaw_auth_token', 'tok_toctou_a'],
+      ['billnaw_auth_mode', 'authenticated'],
+      ['billnaw_is_master', 'true'],
+      ['billnaw_device_status', 'AUTHORIZED'],
+      ['billnaw_active_staff', JSON.stringify({ id: 1, name: 'Admin', role: 'Admin' })],
+      ['billnaw_store_staff', JSON.stringify([{ id: 1, name: 'Admin', role: 'Admin' }])]
+    ]);
+    const localStorageMock = {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k)
+    };
+    let idbQueueBackup = null;
+    let holdIdbGet = false;
+    let idbGetResolvers = [];
+    const idbMock = {
+      get: async (k) => {
+        const capturedAtCall = (k === 'billnaw_offline_sync_queue_backup' && idbQueueBackup)
+          ? JSON.parse(JSON.stringify(idbQueueBackup))
+          : null;
+        if (k === 'billnaw_offline_sync_queue_backup' && holdIdbGet) {
+          return await new Promise((resolve) => idbGetResolvers.push(() => resolve(capturedAtCall)));
+        }
+        return capturedAtCall;
+      },
+      set: async (k, v) => {
+        if (k === 'billnaw_offline_sync_queue_backup') idbQueueBackup = JSON.parse(JSON.stringify(v));
+        return true;
+      }
+    };
+    const sentPayloads = [];
+    let failFetchOnce = false;
+    const mockFetch = async (url, opts) => {
+      if (String(url).includes('/api/sync/store-data') && opts && opts.method === 'POST') {
+        if (failFetchOnce) {
+          failFetchOnce = false;
+          throw new Error('Simulated offline network failure');
+        }
+        sentPayloads.push(JSON.parse(opts.body));
+        return { ok: true, status: 200, json: async () => ({ success: true, storeCode: 'SHOP_TOCTOU_A' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+
+    const sandbox = {
+      console, setTimeout, clearTimeout, setInterval, clearInterval,
+      Promise, Date, Math, JSON, Object, Array, Number, String, Boolean, Set, Map, Error,
+      TextEncoder, AbortController, Headers, URL, URLSearchParams,
+      CustomEvent: class CustomEvent { constructor(n, d) { this.type = n; this.detail = d?.detail; } },
+      localStorage: localStorageMock,
+      sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      idb: idbMock,
+      navigator: { onLine: true, userAgent: 'TestBrowser' },
+      document: {
+        getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+        addEventListener: () => {}, visibilityState: 'visible',
+        createElement: () => ({ style: {}, classList: { add() {}, remove() {} }, appendChild() {} })
+      },
+      fetch: mockFetch
+    };
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+    sandbox.window.addEventListener = () => {};
+    sandbox.window.dispatchEvent = () => {};
+    sandbox.window.currentStaff = { id: 1, name: 'Admin', role: 'Admin' };
+    sandbox.shopProfile = { storeCode: 'SHOP_TOCTOU_A', id: 'SHOP_TOCTOU_A', ownerEmail: 'owner@test.com' };
+    sandbox.__idbMockHook = idbMock;
+    vm.createContext(sandbox);
+    vm.runInContext(coreSrc, sandbox, { filename: 'js/core.js' });
+    // Hook the top-level `const idb` instance created inside js/core.js
+    vm.runInContext('idb.get = __idbMockHook.get; idb.set = __idbMockHook.set;', sandbox);
+
+    // (9a) Pre-existing localStorage bucket while persistCheckoutPacket() fires during the immediate microtask await at line 6200
+    storageMap.set('billnaw_offline_sync_queue', JSON.stringify({
+      SHOP_TOCTOU_A: {
+        storeCode: 'SHOP_TOCTOU_A',
+        tables: { '1': { id: '1', status: 'saved', items: [{ id: 101, qty: 1 }], updatedAt: 5000 } }
+      }
+    }));
+    const pOpenCheckoutFlush = sandbox.window.dispatchBackendStoreSync({
+      profile: { name: 'Cafe TOCTOU' },
+      tables: { '1': { id: '1', status: 'saved', items: [{ id: 101, qty: 1 }], updatedAt: 5000 } }
+    }, true);
+    // Fire IMMEDIATELY (0ms) so this executes while pOpenCheckoutFlush is paused inside `await _readOfflineSyncQueueMapWithIdbFallback()`
+    const pCheckout = sandbox.window.persistCheckoutPacket({
+      tableId: '1',
+      tableData: { id: '1', status: 'cleared', occupied: false, items: [], clearedAt: 5001, updatedAt: 5001, lastOrderId: 'ORD_TOCTOU_9A' },
+      newOrder: { id: 'ORD_TOCTOU_9A', billNo: 901, amount: 120, status: 'PAID' },
+      stockDeltas: { '101': { delta: -1, fallbackQty: 19 } }
+    });
+    await Promise.all([pOpenCheckoutFlush, pCheckout]);
+    await new Promise(r => setTimeout(r, 40));
+
+    const allOrders9a = sentPayloads.flatMap(b => Array.isArray(b.history) ? b.history : []);
+    assert.ok(allOrders9a.some(o => o.id === 'ORD_TOCTOU_9A'), 'Checkout order ORD_TOCTOU_9A must survive mid-await flush');
+    const netDelta9a = sentPayloads.reduce((sum, b) => sum + Number(b?.stockDeltas?.['101']?.delta ?? b?.stockDeltas?.['101'] ?? 0), 0);
+    assert.strictEqual(netDelta9a, -1, `Expected exact stockDeltas -1 (no wipe, no double-deduct), got ${netDelta9a}`);
+
+    // (9b) Empty localStorage/memory + IDB fallback bucket + concurrent persistCheckoutPacket() during async idb.get await
+    sentPayloads.length = 0;
+    sandbox.window.resetBackendSyncQueues();
+    idbQueueBackup = {
+      SHOP_TOCTOU_A: {
+        storeCode: 'SHOP_TOCTOU_A',
+        stockDeltas: { '102': { delta: -1, fallbackQty: 9 } },
+        tables: { '2': { id: '2', status: 'saved', updatedAt: 6000 } }
+      }
+    };
+    holdIdbGet = true;
+    const pFlush9b = sandbox.window.dispatchBackendStoreSync({ profile: { name: 'Cafe TOCTOU' } }, true);
+    await new Promise(r => setTimeout(r, 15));
+    assert.strictEqual(idbGetResolvers.length, 1, 'idb.get must actively pause _executeSingleSync mid-await');
+    const pChk9b = sandbox.window.persistCheckoutPacket({
+      tableId: '3',
+      tableData: { id: '3', status: 'cleared', occupied: false, items: [], clearedAt: 6001, updatedAt: 6001, lastOrderId: 'ORD_TOCTOU_9B' },
+      newOrder: { id: 'ORD_TOCTOU_9B', billNo: 902, amount: 200, status: 'PAID' },
+      stockDeltas: { '102': { delta: -2, fallbackQty: 7 } }
+    });
+    await new Promise(r => setTimeout(r, 10));
+    holdIdbGet = false;
+    while (idbGetResolvers.length > 0) idbGetResolvers.shift()();
+    await Promise.all([pFlush9b, pChk9b]);
+    await new Promise(r => setTimeout(r, 40));
+
+    const allOrders9b = sentPayloads.flatMap(b => Array.isArray(b.history) ? b.history : []);
+    assert.ok(allOrders9b.some(o => o.id === 'ORD_TOCTOU_9B'), 'Checkout order ORD_TOCTOU_9B must be preserved alongside IDB fallback');
+    const netDelta9b = sentPayloads.reduce((sum, b) => sum + Number(b?.stockDeltas?.['102']?.delta ?? b?.stockDeltas?.['102'] ?? 0), 0);
+    assert.strictEqual(netDelta9b, -3, `Expected exact combined stockDeltas -3 (-1 IDB + -2 checkout), got ${netDelta9b}`);
+    assert.ok(sentPayloads.some(b => b.tables?.['2'] && b.tables?.['3']), 'Both IDB table 2 and checkout table 3 must flush');
+
+    // (9c) Network error catch handler uses _resolvePostAwaitQueueMap cleanly & preserves exact queue on retry
+    sentPayloads.length = 0;
+    sandbox.window.resetBackendSyncQueues();
+    idbQueueBackup = null;
+    failFetchOnce = true;
+    const resFail9c = await sandbox.window.persistCheckoutPacket({
+      tableId: '4',
+      tableData: { id: '4', status: 'cleared', occupied: false, items: [], clearedAt: 7001, updatedAt: 7001, lastOrderId: 'ORD_TOCTOU_9C' },
+      newOrder: { id: 'ORD_TOCTOU_9C', billNo: 903, amount: 95, status: 'PAID' },
+      stockDeltas: { '103': { delta: -1, fallbackQty: 14 } }
+    });
+    assert.strictEqual(resFail9c, false, 'Simulated network failure should return false');
+    assert.strictEqual(sentPayloads.length, 0);
+    const queuedAfterErr9c = JSON.parse(storageMap.get('billnaw_offline_sync_queue') || '{}');
+    assert.strictEqual(queuedAfterErr9c?.SHOP_TOCTOU_A?.stockDeltas?.['103']?.delta, -1, 'Offline queue must retain exact -1 delta after catch recovery');
+    const replayOk9c = await sandbox.window.flushOfflineSyncQueue(true);
+    assert.strictEqual(replayOk9c, true, 'Offline retry flush must succeed');
+    assert.strictEqual(sentPayloads.length, 1);
+    assert.strictEqual(sentPayloads[0]?.stockDeltas?.['103']?.delta, -1, 'Replay after catch recovery must not double-deduct');
+    assert.ok((sentPayloads[0]?.history || []).some(h => h.id === 'ORD_TOCTOU_9C'), 'ORD_TOCTOU_9C must flush cleanly on retry');
+    console.log('  PASS: Async _readOfflineSyncQueueMapWithIdbFallback() TOCTOU race & catch recovery prevented cleanly with zero loss and zero double-deduction.');
+  }
+
+  // ---------------------------------------------------------------------------
+  // TEST 10: Security S1-S4 & Code Review HIGH fixes:
+  //          - S1: Cross-tenant epoch/store guard during idb.get & catch/403 awaits
+  //          - S2: Cross-store storeCode non-contamination in _resolvePostAwaitQueueMap
+  //          - S3: Prototype-pollution key sanitization + QuotaExceededError in-memory TOCTOU
+  //          - S4: replaceMenu/stockModifiedIds stripping, 2x stockDeltas defer prevention,
+  //                403 khata retention, non-clobber of concurrent checkout clears,
+  //                and followUpBackendSyncByStore false-positive propagation on absorbed failure.
+  // ---------------------------------------------------------------------------
+  console.log('\n[TEST 10] Security S1-S4 & Code Review HIGH queue/RBAC invariants...');
+  {
+    const coreSrc = fs.readFileSync(path.join(ROOT, 'js', 'core.js'), 'utf8');
+    const menuSrc = fs.readFileSync(path.join(ROOT, 'js', 'menu.js'), 'utf8');
+
+    const makeJwt = (payloadObj) => {
+      const h = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+      const p = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
+      return `${h}.${p}.sig`;
+    };
+
+    const storageMap = new Map();
+    let throwLsQuota = false;
+    let idbQueueBackup = null;
+    let holdIdbGet = null;
+    let fetchBehavior = async (url, opts) => ({ ok: true, status: 200, headers: new Headers(), json: async () => ({ success: true }) });
+
+    const lsStub = {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => {
+        if (k === 'billnaw_offline_sync_queue' && throwLsQuota) {
+          const err = new Error('QuotaExceededError');
+          err.name = 'QuotaExceededError';
+          throw err;
+        }
+        storageMap.set(k, String(v));
+      },
+      removeItem: (k) => storageMap.delete(k)
+    };
+    const ssStub = new Map();
+    const ssStubApi = {
+      getItem: (k) => (ssStub.has(k) ? ssStub.get(k) : null),
+      setItem: (k, v) => ssStub.set(k, String(v)),
+      removeItem: (k) => ssStub.delete(k)
+    };
+    const idbMock = {
+      get: async (k) => {
+        const snapAtCall = (k === 'billnaw_offline_sync_queue_backup' && idbQueueBackup)
+          ? JSON.parse(JSON.stringify(idbQueueBackup))
+          : null;
+        if (k === 'billnaw_offline_sync_queue_backup' && typeof holdIdbGet === 'function') {
+          return await holdIdbGet(snapAtCall);
+        }
+        return snapAtCall;
+      },
+      set: async (k, v) => {
+        if (k === 'billnaw_offline_sync_queue_backup') {
+          idbQueueBackup = (v && typeof v === 'object' && Object.keys(v).length > 0) ? JSON.parse(JSON.stringify(v)) : null;
+        }
+        return true;
+      }
+    };
+
+    const sandbox = {
+      console, setTimeout, clearTimeout, setInterval, clearInterval,
+      Promise, Date, Math, JSON, Object, Array, Number, String, Boolean, Set, Map, Error,
+      TextEncoder, AbortController, Headers, URL, URLSearchParams, atob, btoa,
+      CustomEvent: class CustomEvent { constructor(n, d) { this.type = n; this.detail = d?.detail; } },
+      localStorage: lsStub,
+      sessionStorage: ssStubApi,
+      idb: idbMock,
+      navigator: { onLine: true, userAgent: 'TestBrowser' },
+      document: {
+        getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+        addEventListener: () => {}, hidden: false, visibilityState: 'visible',
+        createElement: () => ({ style: {}, classList: { add() {}, remove() {} }, appendChild() {} })
+      },
+      fetch: async (url, opts) => {
+        if (String(url).includes('/api/sync/store-data') && opts && opts.method === 'POST') {
+          return await fetchBehavior(url, opts);
+        }
+        return { ok: true, status: 200, headers: new Headers(), json: async () => ({}) };
+      }
+    };
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+    sandbox.location = { origin: 'http://localhost:3000', protocol: 'http:' };
+    sandbox.addEventListener = () => {};
+    sandbox.dispatchEvent = () => true;
+    sandbox._inFlightBackendSyncCount = 0;
+    sandbox._isDefaultBootStaffFallback = false;
+    sandbox._menuAdminPinAuthorizedUntil = 0;
+    sandbox.sanitizeStaffRecordForCloud = (s) => s;
+    sandbox.setCloudSyncStatus = () => {};
+    sandbox.showToast = () => {};
+    sandbox.hasPermission = (staff) => {
+      const r = String(staff?.role || '').toLowerCase();
+      return r === 'admin' || r === 'owner' || r === 'manager' || r === 'cashier';
+    };
+    sandbox.escapeHtml = (s) => String(s ?? '');
+    sandbox.__idbMockHook = idbMock;
+
+    const canMenuStart = menuSrc.indexOf('function canCurrentStaffManageMenu(');
+    const canMenuEnd = menuSrc.indexOf('function _requireMenuPermission(', canMenuStart);
+    assert.ok(canMenuStart > 0 && canMenuEnd > canMenuStart, 'canCurrentStaffManageMenu slice must exist in js/menu.js');
+    vm.createContext(sandbox);
+    vm.runInContext(coreSrc, sandbox, { filename: 'js/core.js' });
+    vm.runInContext(
+      menuSrc.slice(canMenuStart, canMenuEnd) +
+      '\nidb.get = __idbMockHook.get; idb.set = __idbMockHook.set;' +
+      '\nwindow._testReadQ = readOfflineSyncQueueMap;\nwindow._testIdbReadQ = _readOfflineSyncQueueMapWithIdbFallback;\nwindow._testWriteQ = writeOfflineSyncQueueMap;',
+      sandbox
+    );
+    // Keep custom permission/auth stubs after coreSrc loads
+    sandbox.getActiveStoreIdentifier = () => sandbox.shopProfile?.storeCode || storageMap.get('billnaw_store_code') || null;
+    sandbox.canAccessStoreData = () => true;
+    sandbox.isStoreAuthenticated = () => true;
+    sandbox.sanitizeStaffRecordForCloud = (s) => s;
+    sandbox.setCloudSyncStatus = () => {};
+    sandbox.showToast = () => {};
+
+    const setTenant = (code, staffObj, signedRole = null) => {
+      storageMap.set('billnaw_store_code', code);
+      storageMap.set('billnaw_auth_token', makeJwt({ storeCode: code, role: 'Admin' }));
+      storageMap.set('billnaw_auth_mode', 'authenticated');
+      storageMap.set('billnaw_is_master', 'true');
+      storageMap.set('billnaw_device_status', 'AUTHORIZED');
+      sandbox.window.shopProfile = { storeCode: code, id: code, name: code };
+      sandbox.shopProfile = sandbox.window.shopProfile;
+      sandbox.window.currentStaff = staffObj;
+      sandbox.currentStaff = staffObj;
+      if (staffObj) storageMap.set('billnaw_active_staff', JSON.stringify(staffObj));
+      else storageMap.delete('billnaw_active_staff');
+      if (signedRole) {
+        const st = makeJwt({ storeCode: code, role: signedRole });
+        storageMap.set('billnaw_staff_token', st);
+        ssStub.set('billnaw_staff_token', st);
+      } else {
+        storageMap.delete('billnaw_staff_token');
+        ssStub.delete('billnaw_staff_token');
+      }
+    };
+
+    // (10a) S1: _readOfflineSyncQueueMapWithIdbFallback & catch must NEVER resurrect Store A queue after reset/store switch
+    setTenant('SHOP_S_A', { id: 1, name: 'AdminA', role: 'Admin' });
+    let releaseIdb10a = null;
+    const stalePayload10a = { SHOP_S_A: { storeCode: 'SHOP_S_A', tables: { '1': { status: 'occupied', items: [{ id: 1, qty: 1 }], updatedAt: 100 } }, staff: [{ id: 9, name: 'SecretA' }] } };
+    idbQueueBackup = stalePayload10a;
+    // Let pre-fetch resolve immediately, then simulate empty local/mem in fetch error so catch awaits idb.get
+    let idbCallCount10a = 0;
+    holdIdbGet = () => {
+      idbCallCount10a++;
+      if (idbCallCount10a === 1) return Promise.resolve(JSON.parse(JSON.stringify(stalePayload10a)));
+      return new Promise(r => { releaseIdb10a = r; });
+    };
+    fetchBehavior = async () => {
+      storageMap.delete('billnaw_offline_sync_queue');
+      sandbox.window.resetOfflineQueueMemoryCaches();
+      throw new Error('Network down');
+    };
+    const pCatch10a = sandbox.window.dispatchBackendStoreSync({ tables: { '2': { status: 'occupied', items: [{ id: 2, qty: 1 }], updatedAt: 200 } } }, true);
+    for (let i = 0; i < 6 && !releaseIdb10a; i++) {
+      await new Promise(r => setImmediate(r));
+    }
+    assert.ok(releaseIdb10a, 'Catch phase must invoke _readOfflineSyncQueueMapWithIdbFallback');
+    // Simulate logout/switch tenant B mid-await in catch
+    idbQueueBackup = null;
+    storageMap.delete('billnaw_offline_sync_queue');
+    sandbox.window.resetOfflineQueueMemoryCaches();
+    sandbox.window.resetBackendSyncQueues();
+    setTenant('SHOP_S_B', { id: 2, name: 'AdminB', role: 'Admin' });
+    releaseIdb10a(JSON.parse(JSON.stringify(stalePayload10a)));
+    const res10a = await pCatch10a;
+    assert.strictEqual(res10a, false);
+    assert.strictEqual(storageMap.get('billnaw_offline_sync_queue'), undefined, 'S1: Switched tenant must not receive wiped Store A queue in localStorage');
+    assert.strictEqual(Object.keys(sandbox.window._testReadQ()).length, 0, 'S1: _inMemoryOfflineQueueMap must stay empty after cross-tenant reset');
+    holdIdbGet = null;
+
+    // (10b) S2 + (10c) S3 QuotaExceededError + Prototype pollution keys
+    sandbox.window.resetOfflineQueueMemoryCaches();
+    sandbox.window.resetBackendSyncQueues();
+    setTenant('SHOP_S_A', { id: 1, name: 'AdminA', role: 'Admin' });
+    // Poisoned JSON with __proto__ and Store B lacking .storeCode
+    const poisonedRaw = '{"__proto__":{"polluted":true},"constructor":{"bad":true},"toString":{"bad":true},"SHOP_S_B":{"tables":{"8":{"status":"occupied","items":[{"id":8}],"updatedAt":100}}},"SHOP_S_A":{"tables":{"2":{"status":"occupied","items":[{"id":2,"qty":1}],"updatedAt":1000}},"stockDeltas":{"101":{"delta":-1,"fallbackQty":19}}}}';
+    storageMap.set('billnaw_offline_sync_queue', poisonedRaw);
+    const cleanRead10c = sandbox.window._testReadQ();
+    assert.strictEqual(({}).polluted, undefined, 'S3: Object.prototype must remain unpolluted');
+    assert.strictEqual(Object.hasOwn(cleanRead10c, '__proto__'), false, 'S3: __proto__ key must be stripped');
+    assert.strictEqual(Object.hasOwn(cleanRead10c, 'constructor'), false, 'S3: constructor key must be stripped');
+    assert.strictEqual(Object.hasOwn(cleanRead10c, 'toString'), false, 'S3: toString key must be stripped');
+    assert.ok(cleanRead10c.SHOP_S_B, 'Legitimate Shop B bucket must remain');
+
+    // Now test QuotaExceededError fallback + S2 Shop B non-contamination during pre-fetch await
+    storageMap.delete('billnaw_offline_sync_queue');
+    sandbox.window.resetOfflineQueueMemoryCaches();
+    throwLsQuota = true;
+    const sent10bc = [];
+    let releaseIdb10b = null;
+    idbQueueBackup = {
+      SHOP_S_B: { tables: { '8': { status: 'occupied', items: [{ id: 8 }], updatedAt: 100 } } },
+      SHOP_S_A: { storeCode: 'SHOP_S_A', tables: { '2': { status: 'occupied', items: [{ id: 2, qty: 1 }], updatedAt: 1000 } }, stockDeltas: { '101': { delta: -1, fallbackQty: 19 } } }
+    };
+    holdIdbGet = (snapAtCall) => new Promise(r => { releaseIdb10b = () => r(snapAtCall); });
+    fetchBehavior = async (url, opts) => {
+      sent10bc.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({ success: true }) };
+    };
+    const pSync10b = sandbox.window.dispatchBackendStoreSync({}, true, { fromQueue: true });
+    await Promise.resolve();
+    // During await under QuotaExceededError (localStorage stays ''), concurrent checkout arrives for SHOP_S_A!
+    const pChk10b = sandbox.window.persistCheckoutPacket({
+      tableId: '3',
+      tableData: { id: '3', status: 'cleared', occupied: false, items: [], clearedAt: 5000, updatedAt: 5000, lastOrderId: 'ORD_QUOTA_10B' },
+      newOrder: { id: 'ORD_QUOTA_10B', billNo: 1010, amount: 80, status: 'PAID' },
+      stockDeltas: { '101': { delta: -2, fallbackQty: 17 } }
+    });
+    // Also place SHOP_S_B in _inMemoryOfflineQueueMap backup without .storeCode
+    const memMapNow = sandbox.window._testReadQ();
+    memMapNow.SHOP_S_B = { tables: { '8': { status: 'occupied', items: [{ id: 8 }, { id: 9 }], updatedAt: 200 } } };
+    sandbox.window._testWriteQ(memMapNow);
+    releaseIdb10b();
+    await pSync10b;
+    await pChk10b;
+    holdIdbGet = null;
+    throwLsQuota = false;
+
+    const net10bDelta = sent10bc.reduce((acc, b) => acc + Number(b?.stockDeltas?.['101']?.delta || 0), 0);
+    assert.strictEqual(net10bDelta, -3, `S3 Quota TOCTOU must flush exact -3 (-1 + -2) without losing in-memory checkout, got ${net10bDelta}`);
+    assert.ok(sent10bc.some(b => (b.history || []).some(h => h.id === 'ORD_QUOTA_10B')), 'ORD_QUOTA_10B must not be wiped on quota fallback');
+    const postRead10b = sandbox.window._testReadQ();
+    assert.ok(postRead10b.SHOP_S_B, 'S2: Store B bucket without .storeCode must NOT be deleted by Store A sync');
+    assert.notStrictEqual(postRead10b.SHOP_S_B.storeCode, 'SHOP_S_A', 'S2: Store B bucket must NEVER receive SHOP_S_A storeCode');
+
+    // (10d) S4: Role escalation / replaceMenu & stockModifiedIds / Kitchen Chef 2x stockDeltas / non-clobber / followUp false propagation
+    sandbox.window.resetOfflineQueueMemoryCaches();
+    sandbox.window.resetBackendSyncQueues();
+    storageMap.clear();
+    idbQueueBackup = null;
+    sent10bc.length = 0;
+
+    // 10d-1: Tampered window.currentStaff.role='Manager' with signed Floor Server token must strip replaceMenu/stockModifiedIds and return false from canCurrentStaffManageMenu()
+    setTenant('SHOP_S_A', { id: 5, name: 'Waiter', role: 'Manager' }, 'Floor Server');
+    assert.strictEqual(sandbox.window.canCurrentStaffManageMenu(), false, 'S4: canCurrentStaffManageMenu must clamp spoofed currentStaff against signed Floor Server token');
+    const floorOk = await sandbox.window.dispatchBackendStoreSync({
+      tables: { '4': { status: 'occupied', items: [{ id: 1, qty: 1 }], updatedAt: 6000 } },
+      replaceMenu: true,
+      stockModifiedIds: ['1']
+    }, true);
+    assert.strictEqual(floorOk, true);
+    assert.strictEqual(sent10bc[sent10bc.length - 1]?.replaceMenu, undefined, 'S4: replaceMenu must be stripped when Floor Server syncs');
+    assert.strictEqual(sent10bc[sent10bc.length - 1]?.stockModifiedIds, undefined, 'S4: stockModifiedIds must be stripped when Floor Server syncs');
+
+    // 10d-2: Kitchen Chef defer with stockDeltas must NOT double to -2 on disk
+    sandbox.window.resetOfflineQueueMemoryCaches();
+    sandbox.window.resetBackendSyncQueues();
+    storageMap.delete('billnaw_offline_sync_queue');
+    idbQueueBackup = null;
+    setTenant('SHOP_S_A', { id: 6, name: 'Chef', role: 'Kitchen Chef' }, 'Kitchen Chef');
+    const chefDeferOk = await sandbox.window.dispatchBackendStoreSync({ stockDeltas: { '505': { delta: -1, fallbackQty: 10 } } }, true);
+    assert.strictEqual(chefDeferOk, false);
+    const chefQ = sandbox.window._testReadQ();
+    assert.strictEqual(chefQ?.SHOP_S_A?.stockDeltas?.['505']?.delta, -1, 'S4: Kitchen Chef deferred stockDeltas must stay -1 (no 2x double-sum)');
+
+    // 10d-3: Kitchen Chef sync failure must NOT clobber concurrent Cashier checkout clear via preservedRestrictedFields
+    sandbox.window.resetOfflineQueueMemoryCaches();
+    sandbox.window.resetBackendSyncQueues();
+    storageMap.delete('billnaw_offline_sync_queue');
+    idbQueueBackup = null;
+    setTenant('SHOP_S_A', { id: 6, name: 'Chef', role: 'Kitchen Chef' }, 'Kitchen Chef');
+    // Seed queue with stale Table 7 occupied + KOT K7
+    sandbox.window._testWriteQ({
+      SHOP_S_A: {
+        storeCode: 'SHOP_S_A',
+        kots: [{ id: 'K7', tableId: '7' }],
+        tables: { '7': { id: '7', status: 'occupied', items: [{ id: 1, qty: 1 }], tableSessionId: 'SESS_7', updatedAt: 7000 } },
+        stockDeltas: { '505': { delta: -1, fallbackQty: 9 } }
+      }
+    });
+    let releaseChefFetch = null;
+    fetchBehavior = async () => {
+      if (!releaseChefFetch) {
+        return new Promise(r => { releaseChefFetch = r; });
+      }
+      return { ok: false, status: 401, headers: new Headers(), json: async () => ({ error: 'expired' }) };
+    };
+    const pChefSync = sandbox.window.dispatchBackendStoreSync({}, true, { fromQueue: true });
+    for (let i = 0; i < 6 && !releaseChefFetch; i++) {
+      await new Promise(r => setImmediate(r));
+    }
+    assert.ok(releaseChefFetch, 'Chef fetch must start before concurrent checkout');
+    // While Chef's KOT fetch is in-flight, Cashier/Checkout writes cleared Table 7 + -1 stockDelta
+    const pChefFail = sandbox.window.persistCheckoutPacket({
+      tableId: '7',
+      tableData: { id: '7', status: 'cleared', occupied: false, items: [], clearedAt: 7500, updatedAt: 7500, clearedSessionId: 'SESS_7', lastOrderId: 'ORD_7' },
+      newOrder: { id: 'ORD_7', billNo: 107, amount: 120, status: 'PAID' },
+      stockDeltas: { '505': { delta: -1, fallbackQty: 8 } }
+    });
+    // Subsequent follow-up fetch also returns 401
+    fetchBehavior = async () => ({ ok: false, status: 401, headers: new Headers(), json: async () => ({ error: 'expired' }) });
+    // Chef's fetch rejects with 401
+    releaseChefFetch({ ok: false, status: 401, headers: new Headers(), json: async () => ({ error: 'expired' }) });
+    await pChefSync;
+    await pChefFail;
+    const postClobberCheck = sandbox.window._testReadQ();
+    assert.strictEqual(postClobberCheck?.SHOP_S_A?.tables?.['7']?.status, 'cleared', 'S4: preservedRestrictedFields must NOT overwrite concurrent cleared Table 7');
+    assert.strictEqual(postClobberCheck?.SHOP_S_A?.stockDeltas?.['505']?.delta, -2, 'S4: stockDeltas must preserve concurrent -2 instead of clobbering back to -1');
+
+    // 10d-4: 403 mixed payload preserves khata + 403 res.json() await epoch/tenant guard
+    sandbox.window.resetOfflineQueueMemoryCaches();
+    sandbox.window.resetBackendSyncQueues();
+    storageMap.delete('billnaw_offline_sync_queue');
+    idbQueueBackup = null;
+    setTenant('SHOP_S_A', { id: 1, name: 'AdminA', role: 'Admin' });
+    fetchBehavior = async () => ({
+      ok: false,
+      status: 403,
+      headers: new Headers(),
+      json: async () => ({ reason: 'PERMISSION_DENIED', error: 'Denied' })
+    });
+    const res403 = await sandbox.window.dispatchBackendStoreSync({ menu: [{ id: 1 }], khata: [{ id: 'KH1', amount: 50 }] }, true);
+    assert.strictEqual(res403, false);
+    const qAfter403 = sandbox.window._testReadQ();
+    assert.ok(Array.isArray(qAfter403?.SHOP_S_A?.khata) && qAfter403.SHOP_S_A.khata[0]?.id === 'KH1', 'S4: 403 mixed recovery must retain khata');
+
+    // 10d-4b: 403 res.json() awaits while tenant switches -> must NOT overwrite switched tenant storage
+    let release403Json = null;
+    fetchBehavior = async () => ({
+      ok: false,
+      status: 403,
+      headers: new Headers(),
+      json: () => new Promise(r => { release403Json = r; })
+    });
+    const p403Race = sandbox.window.dispatchBackendStoreSync({ tables: { '12': { status: 'occupied', items: [{ id: 1 }], updatedAt: 12000 } } }, true);
+    for (let i = 0; i < 6 && !release403Json; i++) {
+      await new Promise(r => setImmediate(r));
+    }
+    assert.ok(release403Json, '403 path must await res.json()');
+    storageMap.delete('billnaw_offline_sync_queue');
+    idbQueueBackup = null;
+    sandbox.window.resetOfflineQueueMemoryCaches();
+    sandbox.window.resetBackendSyncQueues();
+    setTenant('SHOP_S_B', { id: 2, name: 'AdminB', role: 'Admin' });
+    release403Json({ reason: 'PERMISSION_DENIED', error: 'Denied' });
+    const res403Race = await p403Race;
+    assert.strictEqual(res403Race, false);
+    assert.strictEqual(storageMap.get('billnaw_offline_sync_queue'), undefined, 'S4: 403 post-res.json() await must not write Store A queue into Store B');
+    assert.strictEqual(Object.keys(sandbox.window._testReadQ()).length, 0);
+
+    // 10d-5: Absorbed arrivedDuringAwait VOID must return false if in-flight sync fails
+    sandbox.window.resetOfflineQueueMemoryCaches();
+    sandbox.window.resetBackendSyncQueues();
+    storageMap.delete('billnaw_offline_sync_queue');
+    idbQueueBackup = null;
+    holdIdbGet = () => new Promise(r => { releaseIdb10a = r; });
+    fetchBehavior = async () => ({ ok: false, status: 500, headers: new Headers(), json: async () => ({ error: 'Server down' }) });
+    const pFirst = sandbox.window.dispatchBackendStoreSync({ tables: { '9': { status: 'occupied', items: [{ id: 1, qty: 1 }], updatedAt: 9000 } } }, true);
+    await Promise.resolve();
+    const pSecondVoid = sandbox.window.dispatchBackendStoreSync({ history: [{ id: 'ORD_VOID_10D', status: 'VOID', amount: 100 }] }, true);
+    releaseIdb10a(null);
+    holdIdbGet = null;
+    const [ok1, ok2] = await Promise.all([pFirst, pSecondVoid]);
+    assert.strictEqual(ok1, false, 'In-flight 500 sync must return false');
+    assert.strictEqual(ok2, false, 'CODE-HIGH: Absorbed VOID caller waiting on followUpBackendSyncByStore must get false (never false-positive true)');
+
+    console.log('  PASS: Security S1-S4 & Code Review HIGH edge cases verified cleanly.');
+  }
+
   console.log('\nALL PRE-P3 AUDIT REMEDIATION TESTS PASSED!');
   process.exit(0);
 }

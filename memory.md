@@ -546,3 +546,15 @@ Previously, the reports section offered a confusing toggle between cards and tab
 
 
 
+
+## Part 7: Async Offline Queue TOCTOU, Cross-Tenant/RBAC Hardening & Multi-Device E2E Verification (`feat/culinary-inventory-ux-zero-load`)
+- **Capture & Root-Cause Diagnosis (`/agent-introspection-debugging`):**
+  1. **Offline Queue Async/Await TOCTOU Race (`js/core.js`):** During `await _readOfflineSyncQueueMapWithIdbFallback()` and `catch (err)` in `_executeSingleSync()`, `localStorage` and IndexedDB fallback could drift relative to concurrent synchronous `persistCheckoutPacket()` / `_inMemoryOfflineQueueMap` writes (including under `QuotaExceededError`), risking overwritten checkouts, double-summed `stockDeltas`, or false-positive `true` from `followUpBackendSyncByStore` when an absorbed `arrivedDuringAwait` payload failed.
+  2. **Cross-Tenant & Prototype-Safety Hardening (`js/core.js`, `js/menu.js`):** Added module-scoped `_isSafeSyncKey(k)`, `_sanitizeSyncQueueMap(rawMap)`, `_offlineQueueWriteSeq`, `_isSyncContextValid(mySyncEpoch)` (before/after `idb.get()`, `fetch()`, `res.json()`, and `catch`), non-clobbering `{ ...preservedRestrictedFields, ...concurrentBucket }` merge order, `replaceMenu`/`stockModifiedIds` menu-permission stripping, `khata` preservation on `403`, single-count `stockDeltas` on Kitchen Chef defer, and signed-role clamping inside `canCurrentStaffManageMenu()`.
+  3. **E2E Relay WebSocket Handshake (`scratch/e2e_cdp_harness.cjs`):** Fixed RFC 6455 `Sec-WebSocket-Accept` GUID (`258EAFA5-E914-47DA-95CA-C5AB0DC85B11`) so real-time Firestore `onSnapshot` listeners operate cleanly in headless Chrome harness runs.
+- **Verification (Post-Final-Edit):**
+  - `npm test` (65 commands: CSS bundle + 64 scripts including `TEST 9` & `TEST 10` in `test_pre_p3_log_audit_fixes.cjs`, `test_p1_rush_hour_scale.cjs`, `test_amberoak_checkout_kot_lww_fixes.cjs`): passed (`EXIT 0`).
+  - `npm run test:refactor` (3 suites: Phase 3/4/5): passed (`EXIT 0`).
+  - Full-stack Chrome CDP (`test_branch_full_e2e_browser.cjs`, `test_slow_device_browser_cdp.cjs`): passed (`EXIT 0`).
+  - `verify_rules_parity.cjs` + `test_strict_staff_token_rollout.cjs` + `test_print_formatting_and_reports_sync.cjs` + `test_pin_otp_verification.cjs` + syntax checks (`js/*.js`, `server/*.js`, `server.js`, `netlify/functions/api.js`): passed (`EXIT 0`).
+  - Dual review gate (`code-reviewer` + `security-reviewer`): both returned `VERDICT: APPROVE`.

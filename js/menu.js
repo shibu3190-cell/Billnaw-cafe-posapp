@@ -32,12 +32,15 @@ function canCurrentStaffManageMenu() {
     if (!active || !active.role) {
         return (typeof hasPermission !== 'function' && !active);
     }
-    const r = String(active.role).trim().toLowerCase();
+    const rawRole = String(active.role).trim().toLowerCase();
+    const r = (typeof _resolveEffectiveSyncRole === 'function')
+        ? (_resolveEffectiveSyncRole(rawRole) || rawRole)
+        : rawRole;
     if (r === 'admin' || r === 'owner' || r === 'manager' || r === 'cashier') {
         return true;
     }
     if (typeof hasPermission === 'function') {
-        return hasPermission(active, 'can_manage_menu');
+        return hasPermission({ ...active, role: r }, 'can_manage_menu');
     }
     return false;
 }
