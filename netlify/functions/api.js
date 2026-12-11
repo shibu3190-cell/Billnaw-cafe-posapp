@@ -1365,6 +1365,25 @@ export async function handler(event, context) {
       if (!opsRbac.allowed) {
         return rbacDeniedResponse(opsRbac);
       }
+      if (tables && typeof tables === 'object' && !Array.isArray(tables)) {
+        const settlementKeys = Object.keys(tables).filter(k => {
+          const t = tables[k];
+          if (!t || typeof t !== 'object') return false;
+          const st = String(t.status || '').trim().toLowerCase();
+          return st === 'billed' || st === 'cleared';
+        });
+        if (settlementKeys.length > 0) {
+          const settleTableRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'settle_bills' });
+          if (!settleTableRbac.allowed) {
+            // If payload contains ONLY unauthorized settlement clears, reject with 403;
+            // if mixed with valid Floor Server active KOT tables (e.g. legacy multi-table upload), strip unauthorized clears.
+            if (settlementKeys.length === Object.keys(tables).length) {
+              return rbacDeniedResponse(settleTableRbac);
+            }
+            for (const sk of settlementKeys) delete tables[sk];
+          }
+        }
+      }
     }
     if (expenses !== undefined || dailyReport !== undefined) {
       const reportWriteRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: event, requiredPermission: 'view_reports' });

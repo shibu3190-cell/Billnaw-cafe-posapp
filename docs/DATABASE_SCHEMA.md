@@ -15,7 +15,7 @@ Production tenant data supports `shops/{storeCode}` (primary), `cafes/{cafe_id}`
   ├── (root doc)              # Store config, ownerEmail, normalizedOwnerEmail, settings, menu, customers,
   │                           # expenses, categories, loyalty, kots (capped at 50, server-side LWW merged);
   │                           # dual-write legacy tables/history to be phased out after v4.5.4+
-  ├── tables/{tableId}        # Individual table states (status, cart, kotSentCount, addonBannerAck, updatedAt)
+  ├── tables/{tableId}        # Individual table states (status, cart, tableSessionId, clearedSessionId, clearedAt, kotPrintedMap, addonAddedAt, updatedAt)
   ├── invoices/{invId}        # Immutable settled billing ledger & item totals
   ├── reports/{date}          # Daily operational aggregates & Z-report summaries
   ├── inventory_stock/levels  # POS stock item levels (atomic per-item merge updates)

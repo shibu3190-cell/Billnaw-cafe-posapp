@@ -63,7 +63,7 @@ Any modification to this codebase must strictly preserve the following four syst
 
 ### Invariant 4: 100% Automated Test Suite Pass Rate & Firestore Rules Binary Parity
 - `firestore.rules` == `database/firestore.rules` and `storage.rules` == `database/storage.rules` must remain **100% byte-for-byte identical** (`cmd /c fc /b firestore.rules database\firestore.rules` & `cmd /c fc /b storage.rules database\storage.rules`).
-- Running `npm test` (CSS bundle + all **62** automated regression suites under `scratch/`) must pass with **0 errors**.
+- Running `npm test` (CSS bundle + all **64** automated regression suites under `scratch/`) must pass with **0 errors**.
 - Running `npm run test:refactor` (`test_phase3_core_backbone.cjs`, `test_phase4_features.cjs`, `test_phase5_packaging.cjs`) must pass with **0 errors**.
 
 ---
@@ -191,11 +191,11 @@ The `#customers` view unifies customer management into 3 clean segmented tabs:
 
 Run these commands from PowerShell in `c:\Users\abhij\OneDrive\Desktop\Billnaw-cafe-posapp-main`:
 
-### 1. Canonical Full Test Suite (CSS Bundle + 62 Suites)
+### 1. Canonical Full Test Suite (CSS Bundle + 64 Suites)
 ```powershell
 npm test
 ```
-*Expected Result*: Exits with code 0; CSS bundle + all 62 regression suites pass with 0 failures.
+*Expected Result*: Exits with code 0; CSS bundle + all 64 regression suites pass with 0 failures.
 
 ### 2. Consolidated Hub E2E Suite (100 Tests)
 ```powershell
@@ -532,6 +532,13 @@ Previously, the reports section offered a confusing toggle between cards and tab
   - **`server/sync-service.js` (`_applyStockDeltasAgainstDoc`)**: Fixed post-delta `fallbackQty` double-deduction (`8 + (-2) = 6`) on first checkout of un-synced `trackStock` items when `knownBase === null` (`docBase/cacheBase/menuBase` absent); bounded `!canRestoreStock` fallback limit to `10000` while still blocking Cashier positive restorations.
   - **`js/culinary_inventory.js` (`saveSubRecipeModal`, `_isCulinaryHasRecipesFalse`, `onRemoteProfileMeta`) & `js/core.js`**: Saved `persistLocalSnapshot()` BEFORE `loadAllInventoryData({ force: true })` when `produceNow: true` so new Morning Prep bases are never wiped on fallback; wired remote `shopProfile.culinaryHasRecipes`/`culinaryEnabled`/`culinaryVersion` updates in `handleRemoteFirestoreUpdate()` so peer devices immediately activate recipe deductions created elsewhere.
   - **`js/dashboard.js` (`saveEditedOrder`)**: Recomputed Cash `changeReturned` / clamped `amountTendered` when settled Cash bills are edited up/down or switched to non-Cash before **Save & Print**.
+- **Part 5 — Pre-P3 Backend Log Audit Hardening (`8880308`)**:
+  - Added per-store single-flight coalescing for `POST /api/sync/store-data` (`js/core.js`), 3-attempt OCC CAS retry on HTTP `409`/`412` in `server/inventory-service.js`, subcollection no-op write guards (`staff/*`, `menu_meta/version`, `inventory_stock/levels`), `profile.menuVersion` & root `history.status` convergence, and reload staff presence recovery (`js/staff.js`, `js/cloud-sync.js`). Verified with `scratch/test_pre_p3_log_audit_fixes.cjs` (**8/8 PASS**).
+- **Part 6 — `SHOP-AMBEROAK-9AE7` Checkout Resurrection & Post-KOT Auto-Clear Fixes (`2026-12-11`)**:
+  - **Session-Aware Table LWW (`server/sync-service.js`, `js/core.js`, `js/pos.js`)**: `addToCart()` stamps a fresh `tableSessionId`/`orderId` and clears stale `lastOrderId`/`clearedSessionId`; `confirmCheckout()` cancels any pending debounce timer instead of flushing occupied items before clearing, captures `clearedSessionId`, and bumps `settledAtTs` strictly above `tInfo.updatedAt`. `mergeTableEntry()` and client sync receivers (`handleRemoteFirestoreUpdate`, `subscribeTablesCloudListener`, `posMeshChannel`) unconditionally block same-session post-checkout resurrection regardless of clock skew, block delayed prior-diner clears from wiping brand-new KOT sessions, allow brand-new distinct KOT sessions up to 10 min behind a forward-skewed prior `clearedAt` (nudging `updatedAt` monotonically past `clearedAt`), and reject ancient >10m stale sessions (e.g., 14h yesterday orders).
+  - **Multi-Container Netlify Blobs & Cold-Container Safety (`server/sync-service.js`)**: `saveStoreStateToPersistentCache()` now reads latest Blobs state before writing and merges `tables` per key via `mergeTableEntry()`, while non-table writes (`{ kots }`) omit stale cached `tables` so Container B never poisons Container A's checkout clear. Cold-container failed root GET now reads targeted `/tables/{tId}` subdocs (`<=5` keys), runs `mergeTableEntry()` (normalizing `status: 'cleared'`), and retries transient subdoc PATCH failures once.
+  - **Client Queue, Rollover, KOT Role Guard & Quota Fallback (`js/core.js`, `js/pos.js`)**: `_mergePendingPayloads()` & `persistCheckoutPacket()` reconcile `pendingBackendSyncByStore` using `_mergePendingTableEntry()`, fixing same-ms checkout overwrite; `_subtractCommittedFromQueue()` parses ISO timestamps and preserves equal-ms/distinct-session clears; `checkAndRolloverStaleTables()` uses `Math.max(savedTime, updatedAt)` with a 4h prior-date idle floor to preserve midnight-crossing KOTs; `getNextUnifiedKotNumber()` restricts `persistProfile()` to Admin/`change_settings` roles; `updateTableStatus('empty')` clears items/session metadata; and `_cloudQuotaFallbackActive` bypasses stale Firestore SDK listeners during HTTP `429` quota fallback.
+  - **Verification**: `scratch/test_amberoak_checkout_kot_lww_fixes.cjs` (**12/12 PASS**) + full **64-script `npm test`**.
 
 
 

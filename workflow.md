@@ -54,7 +54,7 @@ flowchart TD
   - **Device 9–10 (Kitchen KDS Tablet / Chef Phone)**: Live KOT prep status (`PENDING` -> `PREPARING` -> `READY` -> `SERVED`).
 - **Real-Time Sync Timings**:
   - **Table edits (`addToCart` / `modifyQty`)**: Debounced `350ms` client push -> Firestore `/tables/{tId}` (`onSnapshot` delivers to peers in ~200–800ms) + REST backup.
-  - **KOT & Checkout settlement**: Immediate flush (`flushDebouncedTablePersist()`) before KOT print or checkout; settled order writes immediately to `/invoices/{invId}` and root `history`.
+  - **KOT & Checkout settlement**: Immediate flush (`flushDebouncedTablePersist()`) before KOT print; `confirmCheckout()` cancels any pending pre-checkout debounce timer and sends one atomic `persistCheckoutPacket()` (reconciling `pendingBackendSyncByStore` + offline queue with `clearedSessionId` + monotonic `settledAtTs`) so pre-checkout occupied snapshots can never race against table clears; settled order writes immediately to `/invoices/{invId}` and root `history`.
   - **Background REST fallback poll**: `SYNC_ACTIVE_INTERVAL = 8s` when listeners aren't active and `SYNC_REALTIME_FALLBACK_INTERVAL = 60s` when Firestore live listeners are active and offline queue is empty; unchanged `?since=` polls return `~110B` `notModified: true` (**0 Firestore reads**), and polling **pauses completely when `document.hidden === true`** (15s resume debounce) — protecting battery, cellular data, and Firestore quota.
 
 ---
@@ -89,7 +89,7 @@ flowchart TD
 | **Deduct Add-On Back to Printed Qty** | Admin, Manager, Cashier, Floor Server | Reverts immediately to normal `.kot` | Clears `addonAddedAt/By/Item`, decrements add-on KOTs newest-first without inflating sibling items | Deleting a printed item down to 0 prunes it from `kotPrintedMap` across client & server so re-adding it later properly triggers `ITEM ADDED` + Delta-KOT. |
 | **Print Add-On KOT** | Admin, Manager, Cashier, Floor Server | Reverts immediately to normal `.kot` | Prints ONLY delta (`qty - qtyKotPrinted`), updates `kotPrintedMap`, clears `addonAddedAt` | Prevents duplicate kitchen preparation of already-printed dishes. |
 | **Mark `Ready for Billing`** | Floor Server (or Staff) | **Orange Pulsing `BILL READY`** | Fires **Audio Bell + Toast** on Cashier/Admin/Manager (`triggerBillingReadyAlert`) | Un-KOTed counter items marked `BILL READY` stay `BILL READY` (never falsely overridden by `ITEM ADDED`). |
-| **Transfer / Clear Table / Day Rollover** | Cashier, Manager, Admin | Vacated table resets to `empty` (`VACANT`) | Stamps `clearedAt`, clears `items`, `kotPrintedMap`, `addonAdded*`, `readyForBilling*`, cancels matching `billnaw_active_kots` (case-insensitive) & syncs via `persistKots()` into server-side LWW `kots` merge | `clearedAt` LWW guard prevents lagging devices from resurrecting cleared/settled tables; server-side LWW `kots` merge prevents clobbering concurrent new KOTs from other tables. |
+| **Transfer / Clear Table / Day Rollover** | Cashier, Manager, Admin | Vacated table resets to `empty` (`VACANT`) | Stamps `clearedAt` + `clearedSessionId`, clears `items`, `tableSessionId`, `kotPrintedMap`, `addonAdded*`, `readyForBilling*`, cancels matching `billnaw_active_kots` (case-insensitive) & syncs via `persistKots()` into server-side LWW `kots` merge | Session-aware LWW (`clearedSessionId` + `clearedAt`) prevents lagging devices from resurrecting cleared/settled tables even under clock skew and blocks delayed prior-diner clears from wiping new KOTs; `checkAndRolloverStaleTables()` checks latest activity (`Math.max(savedTime, updatedAt)`) with a 4h prior-date idle floor so active midnight-crossing KOT tables never auto-clear. |
 
 ### 3.4 Checkout, Settlement, Printing, WhatsApp & Reports CRUD
 
@@ -112,7 +112,7 @@ flowchart TD
 | **Old 2 GB RAM Android Phone + 220+ Menu Items** | Menu, Edit Bill Picker & Culinary Inventory render smoothly without freezing or OOM crash | Windowed POS catalog (max 36 initial mobile cards), 25-item progressive Load More + 200ms debounced search + Lite No-Image Dish Picker on low-RAM/Slow-3G, in-place `+`/`-` DOM patching, `backdrop-filter: none`, static zero-repaint golden `ITEM ADDED` glow (`<=640px`). |
 | **iPhone / iOS Safari Floor Server (No Web Bluetooth)** | Waiter takes order & taps Print KOT | Automatically detects missing BLE printer -> prompts **Cloud KOT Relay** -> queues KOT-only job to Counter Cashier's station (`processCloudKotJob()` validates `ServiceResult`, honors `singlePrinterMode`/`isPrinterReady`, prints via BLE/USB/Serial or `SYSTEM_DIALOG` HTML via `populateKotPrintDom` + `executeHtmlPrint('print-kot')`, and rolls back cleanly if cancelled). |
 | **Sudden Cafe Wi-Fi Drop Mid-Checkout** | Cashier taps Pay & Print while offline | Bill settles locally immediately with monotonic bill #, toast confirms `"saved locally (Offline — will auto-sync)"`, table clears, and `online` listener flushes queue with backoff bypass on reconnect. |
-| **Firestore Free/Blaze Quota Spike (`HTTP 429`)** | Cloud patch returns 429 during peak Friday night | Server caches 100% LWW state in Netlify Blobs / local persistent cache, keeps returning live data to all 10 devices, and automatically flushes dirty fields on first `200` recovery. |
+| **Firestore Free/Blaze Quota Spike (`HTTP 429`)** | Cloud patch returns 429 during peak Friday night | Server caches 100% LWW state in Netlify Blobs / local persistent cache, keeps returning live data to all 10 devices, client flags `_cloudQuotaFallbackActive` to bypass stale Firestore SDK listeners and poll REST cache directly, and server flushes dirty fields on first `200` recovery. |
 | **2 Staff Edit Same Table Simultaneously** | Server A adds Fries at `t=2000`; Server B has older `t=1500` snapshot | Server `mergeTableEntry()` applies LWW on `updatedAt`, unions `kotPrintedMap` max values, preserves earliest `priceSnapshotAt`, and prevents stale overwrites. |
 | **Cashier Opens Checkout While Waiter Adds Item** | Remote `ITEM ADDED` arrives while `#checkoutModal` is open | `syncTableUI()` updates `#checkoutTotal`, `#checkoutTotalItems`, `#checkoutAddonNoticeBanner`, and Cash change preview live in real time. |
 | **New App Version Deployed During Dinner Rush** | Service Worker installs updated assets (`v4.5.4` / `3016`, static `/version.json` + Network-First `index.html`) | `js/sw-register.js` detects open modals, PIN/auth overlays, focused inputs, or in-flight sync and **defers reload** until idle, running silent boot cache/schema migration so devices **never** need manual "Clear Data" while keeping shop login & `<24h` shift intact. |
@@ -140,6 +140,8 @@ Run these checks before committing to `main` or deploying to existing customer c
    ```
 2. **Core Feature, Cost Optimization & Security Regression Suites**:
    ```powershell
+   node scratch/test_amberoak_checkout_kot_lww_fixes.cjs
+   node scratch/test_pre_p3_log_audit_fixes.cjs
    node scratch/test_edit_bill_add_item_and_delta.cjs
    node scratch/test_culinary_inventory_ux_and_zero_load.cjs
    node scratch/test_p2_hardening_rbac_and_updates.cjs

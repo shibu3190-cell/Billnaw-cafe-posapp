@@ -2286,6 +2286,23 @@ app.post('/api/sync/store-data', async (req, res) => {
       if (!opsRbac.allowed) {
         return sendRbacDenied(res, opsRbac);
       }
+      if (tables && typeof tables === 'object' && !Array.isArray(tables)) {
+        const settlementKeys = Object.keys(tables).filter(k => {
+          const t = tables[k];
+          if (!t || typeof t !== 'object') return false;
+          const st = String(t.status || '').trim().toLowerCase();
+          return st === 'billed' || st === 'cleared';
+        });
+        if (settlementKeys.length > 0) {
+          const settleTableRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'settle_bills' });
+          if (!settleTableRbac.allowed) {
+            if (settlementKeys.length === Object.keys(tables).length) {
+              return sendRbacDenied(res, settleTableRbac);
+            }
+            for (const sk of settlementKeys) delete tables[sk];
+          }
+        }
+      }
     }
     if (expenses !== undefined || dailyReport !== undefined) {
       const reportWriteRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'view_reports' });

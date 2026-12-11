@@ -9,6 +9,7 @@ import { CONFIG } from './config.js';
 const isServerlessEnv = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
 const STORE_CACHE_FILE = path.join(isServerlessEnv ? '/tmp' : path.resolve(process.cwd(), 'data'), 'stores_state_cache.json');
 const serverStoreMemoryCache = new Map();
+const _storeCacheWriteLocks = new Map();
 export const MAX_ROOT_HISTORY_COUNT = 50;
 export const MAX_ROOT_CUSTOMERS_COUNT = 250;
 export const MAX_ROOT_CUSTOMER_HISTORY = 10;
@@ -248,60 +249,145 @@ export async function saveStoreStateToPersistentCache(code, state) {
     return;
   }
   const cleanCode = code.trim();
-  const existing = serverStoreMemoryCache.get(cleanCode) || {};
-  // Preserve existing fields (especially staff, profile, logo, upiId, menu) when partial data is written
-  const mergedState = { ...existing };
-  if (state && typeof state === 'object') {
-    for (const [k, v] of Object.entries(state)) {
-      if (v !== undefined) {
-        if (k === 'profile' && v && typeof v === 'object' && existing.profile && typeof existing.profile === 'object') {
-          const resolvedLogo = v.clearLogo === true ? '' : (v.logo || existing.profile.logo);
-          const resolvedUpi = v.clearUpiId === true ? '' : (v.upiId || existing.profile.upiId);
-          mergedState.profile = {
-            ...existing.profile,
-            ...v,
-            logo: resolvedLogo,
-            upiId: resolvedUpi,
-            clearLogo: v.clearLogo === true ? true : (v.logo ? false : existing.profile.clearLogo),
-            clearUpiId: v.clearUpiId === true ? true : (v.upiId ? false : existing.profile.clearUpiId),
-            showQr: v.showQr !== undefined ? v.showQr : existing.profile.showQr,
-            name: v.name || existing.profile.name
-          };
-        } else {
-          mergedState[k] = v;
+  // Serialize read-modify-write per storeCode so concurrent intra-container requests
+  // (e.g. checkout clear + { kots } sync) cannot race across await adapter.get/set!
+  const prevLock = _storeCacheWriteLocks.get(cleanCode) || Promise.resolve();
+  let releaseLock;
+  const nextLock = new Promise(r => { releaseLock = r; });
+  const chained = prevLock.then(() => nextLock);
+  _storeCacheWriteLocks.set(cleanCode, chained);
+  await prevLock;
+  try {
+    let existing = serverStoreMemoryCache.get(cleanCode) || {};
+    const adapter = getStoreCacheAdapter();
+    // Multi-container race guard: read latest external cache (Netlify Blobs) before writing
+    // so a concurrent non-table write (e.g. { kots }) on Container B NEVER clobbers Container A's checkout/KOT!
+    try {
+      if (adapter && typeof adapter.get === 'function') {
+        const extExisting = await adapter.get(cleanCode);
+        if (extExisting && typeof extExisting === 'object') {
+          const extTime = Date.parse(extExisting.updatedAt || 0) || 0;
+          const memTime = Date.parse(existing.updatedAt || 0) || 0;
+          if (!existing.updatedAt || extTime >= memTime) {
+            const combined = { ...existing, ...extExisting };
+            if (existing.tables && typeof existing.tables === 'object' && extExisting.tables && typeof extExisting.tables === 'object') {
+              const mergedBaseTables = {};
+              for (const [tId, memTbl] of Object.entries(existing.tables)) {
+                if (isSafeTableId(tId) && memTbl !== undefined && memTbl !== null) mergedBaseTables[tId] = memTbl;
+              }
+              for (const [tId, extTbl] of Object.entries(extExisting.tables)) {
+                if (isSafeTableId(tId) && extTbl !== undefined && extTbl !== null) {
+                  mergedBaseTables[tId] = mergeTableEntry(mergedBaseTables[tId], extTbl);
+                }
+              }
+              combined.tables = mergedBaseTables;
+            }
+            existing = combined;
+          } else if (extExisting.tables && typeof extExisting.tables === 'object') {
+            const mergedBaseTables = {};
+            if (existing.tables && typeof existing.tables === 'object') {
+              for (const [tId, memTbl] of Object.entries(existing.tables)) {
+                if (isSafeTableId(tId) && memTbl !== undefined && memTbl !== null) mergedBaseTables[tId] = memTbl;
+              }
+            }
+            for (const [tId, extTbl] of Object.entries(extExisting.tables)) {
+              if (isSafeTableId(tId) && extTbl !== undefined && extTbl !== null) {
+                mergedBaseTables[tId] = mergeTableEntry(mergedBaseTables[tId], extTbl);
+              }
+            }
+            existing = { ...existing, tables: mergedBaseTables };
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[SYNC CACHE] External pre-write read warning:', e.message);
+    }
+
+    // Preserve existing fields (especially staff, profile, logo, upiId, menu, tables) when partial data is written
+    const mergedState = { ...existing };
+    const isReplaceTables = Boolean(state && state._replaceTables === true);
+    if (state && typeof state === 'object') {
+      for (const [k, v] of Object.entries(state)) {
+        if (k === '_replaceTables' || !isSafeObjectKey(k)) continue;
+        if (v !== undefined) {
+          if (k === 'profile' && v && typeof v === 'object' && existing.profile && typeof existing.profile === 'object') {
+            const resolvedLogo = v.clearLogo === true ? '' : (v.logo || existing.profile.logo);
+            const resolvedUpi = v.clearUpiId === true ? '' : (v.upiId || existing.profile.upiId);
+            mergedState.profile = {
+              ...existing.profile,
+              ...v,
+              logo: resolvedLogo,
+              upiId: resolvedUpi,
+              clearLogo: v.clearLogo === true ? true : (v.logo ? false : existing.profile.clearLogo),
+              clearUpiId: v.clearUpiId === true ? true : (v.upiId ? false : existing.profile.clearUpiId),
+              showQr: v.showQr !== undefined ? v.showQr : existing.profile.showQr,
+              name: v.name || existing.profile.name
+            };
+          } else if (k === 'tables' && v && typeof v === 'object' && !Array.isArray(v)) {
+            if (isReplaceTables) {
+              const safeReplaced = {};
+              for (const [tId, tVal] of Object.entries(v)) {
+                if (isSafeTableId(tId) && tVal !== undefined && tVal !== null) safeReplaced[tId] = tVal;
+              }
+              mergedState.tables = safeReplaced;
+            } else {
+              const baseTables = {};
+              if (existing.tables && typeof existing.tables === 'object' && !Array.isArray(existing.tables)) {
+                for (const [tId, exVal] of Object.entries(existing.tables)) {
+                  if (isSafeTableId(tId) && exVal !== undefined && exVal !== null) baseTables[tId] = exVal;
+                }
+              }
+              for (const [tId, tVal] of Object.entries(v)) {
+                if (isSafeTableId(tId) && tVal !== undefined && tVal !== null) {
+                  baseTables[tId] = mergeTableEntry(baseTables[tId], tVal);
+                }
+              }
+              mergedState.tables = baseTables;
+            }
+          } else if (k === 'updatedAt') {
+            const prevTs = Date.parse(existing.updatedAt || 0) || 0;
+            const nextTs = Date.parse(v || 0) || 0;
+            mergedState.updatedAt = (prevTs > nextTs) ? existing.updatedAt : v;
+          } else {
+            mergedState[k] = v;
+          }
         }
       }
     }
-  }
-  // Guarantee top-level logo & upiId aliases if present in profile for resilient cross-device reads
-  if (mergedState.profile) {
-    if (mergedState.profile.clearLogo === true) mergedState.logo = '';
-    else if (mergedState.profile.logo) mergedState.logo = mergedState.profile.logo;
-    if (mergedState.profile.clearUpiId === true) mergedState.upiId = '';
-    else if (mergedState.profile.upiId) mergedState.upiId = mergedState.profile.upiId;
-    if (mergedState.profile.showQr !== undefined) mergedState.showQr = mergedState.profile.showQr;
-  }
-  if (state && state.staff === undefined && existing.staff !== undefined) {
-    mergedState.staff = existing.staff;
-  }
-  const cleanState = sanitizeStaffForTenant(cleanCode, {
-    ...mergedState,
-    _hasFullSnapshot: Boolean(mergedState._hasFullSnapshot || existing._hasFullSnapshot),
-    _cachedAt: Date.now()
-  });
-  serverStoreMemoryCache.set(cleanCode, cleanState);
-  // Never skip persistence during active Firestore 429 quota fallback (durability critical!)
-  if (isSyntheticTestStoreCode(cleanCode) && !cleanState._quotaFallbackActive) {
-    return;
-  }
-  saveServerStoreCacheToDisk();
-  try {
-    const adapter = getStoreCacheAdapter();
-    if (adapter && typeof adapter.set === 'function') {
-      await adapter.set(cleanCode, cleanState);
+    // Guarantee top-level logo & upiId aliases if present in profile for resilient cross-device reads
+    if (mergedState.profile) {
+      if (mergedState.profile.clearLogo === true) mergedState.logo = '';
+      else if (mergedState.profile.logo) mergedState.logo = mergedState.profile.logo;
+      if (mergedState.profile.clearUpiId === true) mergedState.upiId = '';
+      else if (mergedState.profile.upiId) mergedState.upiId = mergedState.profile.upiId;
+      if (mergedState.profile.showQr !== undefined) mergedState.showQr = mergedState.profile.showQr;
     }
-  } catch (e) {
-    console.warn('[SYNC CACHE] External cache write error:', e.message);
+    if (state && state.staff === undefined && existing.staff !== undefined) {
+      mergedState.staff = existing.staff;
+    }
+    const cleanState = sanitizeStaffForTenant(cleanCode, {
+      ...mergedState,
+      _hasFullSnapshot: Boolean(mergedState._hasFullSnapshot || existing._hasFullSnapshot),
+      _cachedAt: Date.now()
+    });
+    serverStoreMemoryCache.set(cleanCode, cleanState);
+    // Never skip persistence during active Firestore 429 quota fallback (durability critical!)
+    if (isSyntheticTestStoreCode(cleanCode) && !cleanState._quotaFallbackActive) {
+      return;
+    }
+    saveServerStoreCacheToDisk();
+    try {
+      if (adapter && typeof adapter.set === 'function') {
+        await adapter.set(cleanCode, cleanState);
+      }
+    } catch (e) {
+      console.warn('[SYNC CACHE] External cache write error:', e.message);
+    }
+  } finally {
+    releaseLock();
+    if (_storeCacheWriteLocks.get(cleanCode) === chained) {
+      _storeCacheWriteLocks.delete(cleanCode);
+    }
   }
 }
 
@@ -521,7 +607,7 @@ export function jsonToFirestoreValue(val) {
   if (typeof val === 'object') {
     const fields = {};
     for (const [k, v] of Object.entries(val)) {
-      if (v !== undefined) {
+      if (v !== undefined && isSafeObjectKey(k)) {
         fields[k] = jsonToFirestoreValue(v);
       }
     }
@@ -534,22 +620,48 @@ export function jsonToFirestoreFields(obj) {
   const fields = {};
   if (!obj || typeof obj !== 'object') return fields;
   for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) {
+    if (v !== undefined && isSafeObjectKey(k)) {
       fields[k] = jsonToFirestoreValue(v);
     }
   }
   return fields;
 }
 
+const MAX_FUTURE_TABLE_TS_SKEW_MS = 24 * 60 * 60 * 1000;
+
 function parseComparableTimestamp(val) {
-  if (typeof val === 'number' && Number.isFinite(val)) return val;
-  if (typeof val === 'string' && val.trim() !== '') {
+  let num = null;
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+    num = val;
+  } else if (typeof val === 'string' && val.trim() !== '') {
     const asNum = Number(val);
-    if (Number.isFinite(asNum) && asNum > 0) return asNum;
-    const parsed = Date.parse(val);
-    if (!Number.isNaN(parsed)) return parsed;
+    if (Number.isFinite(asNum) && asNum > 0) {
+      num = asNum;
+    } else {
+      const parsed = Date.parse(val);
+      if (!Number.isNaN(parsed) && parsed > 0) num = parsed;
+    }
   }
-  return null;
+  if (num === null) return null;
+  const maxAllowed = Date.now() + MAX_FUTURE_TABLE_TS_SKEW_MS;
+  return num > maxAllowed ? maxAllowed : num;
+}
+
+function _extractMaxTableTimestamp(tData) {
+  if (!tData || typeof tData !== 'object') return null;
+  const candidates = [
+    parseComparableTimestamp(tData.updatedAt),
+    parseComparableTimestamp(tData.updated_at),
+    parseComparableTimestamp(tData.clearedAt),
+    parseComparableTimestamp(tData.savedTime)
+  ].filter(v => v !== null);
+  return candidates.length > 0 ? Math.max(...candidates) : null;
+}
+
+function _normalizeSessionId(val) {
+  if (typeof val !== 'string' && typeof val !== 'number') return null;
+  const s = String(val).trim();
+  return /^[A-Za-z0-9_.:-]{1,128}$/.test(s) ? s : null;
 }
 
 function isExplicitTableReset(tData) {
@@ -581,22 +693,57 @@ function isSafeObjectKey(key) {
 }
 
 const TABLE_CLOCK_SKEW_MS = 60000;
+const NEW_SESSION_FORWARD_SKEW_MS = 10 * 60 * 1000;
 
 function _buildNormalizedClearedTable(existingTable, incomingTable) {
+  const safeExisting = (existingTable && typeof existingTable === 'object' && !Array.isArray(existingTable))
+    ? existingTable
+    : {};
+  const incomingStatusLower = String(incomingTable.status || '').trim().toLowerCase();
+  const hasExplicitClearSignal = Boolean(
+    incomingTable.lastOrderId ||
+    incomingTable.clearedSessionId ||
+    incomingTable.clearedAt != null ||
+    incomingStatusLower === 'cleared' ||
+    incomingStatusLower === 'billed' ||
+    (Array.isArray(safeExisting.items) && safeExisting.items.length > 0)
+  );
+  const parsedIncCleared = parseComparableTimestamp(incomingTable.clearedAt);
+  const parsedIncUpdated = parseComparableTimestamp(incomingTable.updatedAt ?? incomingTable.updated_at);
+  const parsedExCleared = parseComparableTimestamp(safeExisting.clearedAt);
+  const resolvedClearedAt = parsedIncCleared ?? parsedIncUpdated ?? parsedExCleared ?? (hasExplicitClearSignal ? Date.now() : null);
+  const resolvedUpdatedAt = Math.max(
+    resolvedClearedAt ?? 0,
+    parsedIncUpdated ?? 0,
+    parseComparableTimestamp(safeExisting.updatedAt) ?? 0
+  ) || null;
+  const resolvedClearedSessionId =
+    _normalizeSessionId(incomingTable.clearedSessionId) ??
+    _normalizeSessionId(safeExisting.tableSessionId) ??
+    _normalizeSessionId(safeExisting.orderId) ??
+    _normalizeSessionId(safeExisting.clearedSessionId) ??
+    null;
+
   return {
     ...incomingTable,
-    id: incomingTable.id ?? existingTable.id,
-    name: incomingTable.name ?? existingTable.name,
+    id: incomingTable.id ?? safeExisting.id,
+    name: incomingTable.name ?? safeExisting.name,
     status: 'empty',
     occupied: false,
     items: [],
     kotPrintedMap: {},
+    savedTime: null,
+    tableSessionId: null,
+    orderId: null,
+    clearedSessionId: resolvedClearedSessionId,
+    clearedAt: resolvedClearedAt,
+    updatedAt: resolvedUpdatedAt ?? incomingTable.updatedAt ?? null,
     addonAddedAt: null,
     addonAddedBy: '',
     lastAddonItemName: '',
     readyForBillingTime: null,
     readyForBillingBy: null,
-    lastOrderId: incomingTable.lastOrderId ?? existingTable.lastOrderId ?? null
+    lastOrderId: incomingTable.lastOrderId ?? safeExisting.lastOrderId ?? null
   };
 }
 
@@ -606,18 +753,25 @@ export function mergeTableEntry(existingTable, incomingTable) {
   }
 
   if (!existingTable || typeof existingTable !== 'object' || Array.isArray(existingTable)) {
+    const incomingStatusLower = String(incomingTable.status || '').trim().toLowerCase();
+    if (isExplicitTableReset(incomingTable) && (incomingStatusLower === 'cleared' || incomingStatusLower === 'billed')) {
+      return _buildNormalizedClearedTable(null, incomingTable);
+    }
     return { ...incomingTable };
   }
 
-  const incomingTs = parseComparableTimestamp(incomingTable.updatedAt ?? incomingTable.clearedAt ?? incomingTable.savedTime);
-  const existingTs = parseComparableTimestamp(existingTable.updatedAt ?? existingTable.clearedAt ?? existingTable.savedTime);
+  const incomingTs = _extractMaxTableTimestamp(incomingTable);
+  const existingTs = _extractMaxTableTimestamp(existingTable);
   const existingClearedTs = parseComparableTimestamp(existingTable.clearedAt);
   const existingItems = Array.isArray(existingTable.items) ? existingTable.items : [];
 
   if (isExplicitTableReset(incomingTable)) {
     const incomingStatusLower = String(incomingTable.status || '').trim().toLowerCase();
+    const existingSess = _normalizeSessionId(existingTable.tableSessionId) ?? _normalizeSessionId(existingTable.orderId);
+    const incomingClearedSess = _normalizeSessionId(incomingTable.clearedSessionId);
     const hasCheckoutClearSignal = Boolean(
       incomingTable.lastOrderId ||
+      incomingClearedSess ||
       incomingStatusLower === 'cleared' ||
       incomingStatusLower === 'billed'
     );
@@ -627,11 +781,19 @@ export function mergeTableEntry(existingTable, incomingTable) {
       incomingStatusLower !== 'billed' &&
       incomingStatusLower !== 'cleared'
     );
-    if (existingItems.length > 0 && existingTs !== null) {
-      if (isUntimestampedBootSlot || (incomingTs === null && !hasCheckoutClearSignal)) {
+    if (existingItems.length > 0) {
+      // Session-aware clear check: never allow a delayed prior-diner clear to wipe a different active KOT session,
+      // and ALWAYS honor a matching-session checkout clear even under >60s device clock skew!
+      if (existingSess && incomingClearedSess) {
+        if (existingSess !== incomingClearedSess) {
+          return { ...existingTable };
+        }
+        return _buildNormalizedClearedTable(existingTable, incomingTable);
+      }
+      if (isUntimestampedBootSlot || (incomingTs === null && !incomingClearedSess)) {
         return { ...existingTable };
       }
-      if (incomingTs !== null && existingTs > incomingTs) {
+      if (existingTs !== null && incomingTs !== null && existingTs > incomingTs) {
         const withinCheckoutSkew = hasCheckoutClearSignal && (existingTs - incomingTs) <= TABLE_CLOCK_SKEW_MS;
         if (!withinCheckoutSkew) {
           return { ...existingTable };
@@ -639,32 +801,82 @@ export function mergeTableEntry(existingTable, incomingTable) {
       }
     }
     if (existingItems.length === 0) {
-      if (isUntimestampedBootSlot || (existingTs !== null && (incomingTs === null || (!hasCheckoutClearSignal && incomingTs <= existingTs)))) {
+      if (isUntimestampedBootSlot) {
+        return { ...existingTable };
+      }
+      if (existingClearedTs !== null && (incomingTs === null || incomingTs < existingClearedTs)) {
+        return { ...existingTable };
+      }
+      if (existingTs !== null && (incomingTs === null || (!hasCheckoutClearSignal && incomingTs <= existingTs))) {
         return { ...existingTable };
       }
     }
     return _buildNormalizedClearedTable(existingTable, incomingTable);
   }
 
-  // Guard: If existing table was explicitly cleared/settled at existingClearedTs, reject stale incoming items
-  // including pre-checkout snapshots for the same orderId arriving within minor device clock skew.
-  if (isExplicitTableReset(existingTable) && existingClearedTs !== null) {
-    const isStalePreClear = (incomingTs === null || incomingTs <= existingClearedTs);
-    const isSkewedSameOrderPreClear = Boolean(
-      incomingTs !== null &&
-      (incomingTs - existingClearedTs) <= TABLE_CLOCK_SKEW_MS &&
-      incomingTable.orderId &&
-      existingTable.lastOrderId &&
-      String(incomingTable.orderId) === String(existingTable.lastOrderId)
-    );
-    if (isStalePreClear || isSkewedSameOrderPreClear) {
+  // Guard: If existing table was explicitly cleared/settled, enforce session-aware resurrection defense
+  // while permitting brand-new distinct KOT sessions even if the prior checkout device clock was slightly ahead.
+  let monotonicFloorUpdatedAt = null;
+  if (isExplicitTableReset(existingTable)) {
+    const incomingSess = _normalizeSessionId(incomingTable.tableSessionId) ?? _normalizeSessionId(incomingTable.orderId);
+    const existingClearedSess = _normalizeSessionId(existingTable.clearedSessionId);
+    const existingLastOrderId = _normalizeSessionId(existingTable.lastOrderId);
+
+    // 1. Same settled session is UNCONDITIONALLY blocked regardless of clock skew (+90s, +5m, etc.)
+    if (
+      incomingSess &&
+      ((existingClearedSess && incomingSess === existingClearedSess) ||
+        (existingLastOrderId && incomingSess === existingLastOrderId))
+    ) {
       return { ...existingTable };
+    }
+
+    if (existingClearedTs !== null) {
+      const isDistinctNewSession = Boolean(
+        incomingSess &&
+        (existingClearedSess || existingLastOrderId) &&
+        incomingSess !== existingClearedSess &&
+        incomingSess !== existingLastOrderId
+      );
+      if (isDistinctNewSession) {
+        if (incomingTs === null) {
+          return { ...existingTable };
+        }
+        if (incomingTs <= existingClearedTs) {
+          if ((existingClearedTs - incomingTs) <= NEW_SESSION_FORWARD_SKEW_MS) {
+            // Prior checkout clock was slightly ahead of the new KOT device: accept new diner session
+            // and nudge updatedAt monotonically past existingClearedTs so all listeners converge!
+            monotonicFloorUpdatedAt = existingClearedTs + 1;
+          } else {
+            // Ancient stale distinct session (e.g., 14h-old yesterday order): reject!
+            return { ...existingTable };
+          }
+        }
+      } else {
+        // Legacy sessionless clients: preserve strict clearedAt LWW fence
+        const isStalePreClear = (incomingTs === null || incomingTs <= existingClearedTs);
+        if (isStalePreClear) {
+          return { ...existingTable };
+        }
+      }
     }
   }
 
   if (Array.isArray(incomingTable.items) && incomingTable.items.length > 0) {
-    // Last-Edit-Wins (LWW) with concurrent-item preservation within 60s skew window
-    const useExistingAsBase = Boolean(existingItems.length > 0 && existingTs !== null && incomingTs !== null && existingTs > incomingTs);
+    // Last-Edit-Wins (LWW) with same-session monotonic tableSeq priority & concurrent-item preservation within 60s skew window
+    const existingActiveSess = _normalizeSessionId(existingTable.tableSessionId) ?? _normalizeSessionId(existingTable.orderId);
+    const incomingActiveSess = _normalizeSessionId(incomingTable.tableSessionId) ?? _normalizeSessionId(incomingTable.orderId);
+    const isSameActiveSession = Boolean(existingActiveSess && incomingActiveSess && existingActiveSess === incomingActiveSess);
+    const existingSeq = Number(existingTable.tableSeq || 0) || 0;
+    const incomingSeq = Number(incomingTable.tableSeq || 0) || 0;
+    const incomingWinsBySeq = Boolean(isSameActiveSession && incomingSeq > existingSeq);
+    const useExistingAsBase = Boolean(
+      existingItems.length > 0 &&
+      !incomingWinsBySeq &&
+      existingTs !== null &&
+      incomingTs !== null &&
+      existingTs > incomingTs
+    );
     const baseTable = useExistingAsBase ? existingTable : incomingTable;
     const otherTable = useExistingAsBase ? incomingTable : existingTable;
     const baseItems = useExistingAsBase ? existingItems : incomingTable.items;
@@ -689,7 +901,7 @@ export function mergeTableEntry(existingTable, incomingTable) {
       const nInc = Number(val || 0);
       combinedLookupMap[k] = Math.max(Number.isFinite(nPrev) ? nPrev : 0, Number.isFinite(nInc) ? nInc : 0);
     }
-    const prunedMap = {};
+    const prunedMapNullProto = Object.create(null);
 
     const combinedItemsSource = [...baseItems];
     const timeDiffMs = (existingTs !== null && incomingTs !== null) ? Math.abs(existingTs - incomingTs) : 0;
@@ -746,13 +958,14 @@ export function mergeTableEntry(existingTable, incomingTable) {
 
       if (maxPrinted > 0) {
         const clamped = Math.min(qty, maxPrinted);
-        if (itemIdStr && isSafeObjectKey(itemIdStr)) prunedMap[itemIdStr] = Math.max(prunedMap[itemIdStr] || 0, clamped);
-        if (item.name && isSafeObjectKey(item.name)) prunedMap[item.name] = Math.max(prunedMap[item.name] || 0, clamped);
+        if (itemIdStr && isSafeObjectKey(itemIdStr)) prunedMapNullProto[itemIdStr] = Math.max(prunedMapNullProto[itemIdStr] || 0, clamped);
+        if (item.name && isSafeObjectKey(item.name)) prunedMapNullProto[item.name] = Math.max(prunedMapNullProto[item.name] || 0, clamped);
         return safePrice !== undefined ? { ...item, qty, price: safePrice, qtyKotPrinted: clamped } : { ...item, qty, qtyKotPrinted: clamped };
       }
       return safePrice !== undefined ? { ...item, qty, price: safePrice } : { ...item, qty };
     });
 
+    const prunedMap = Object.assign({}, prunedMapNullProto);
     const anyKotPrinted = mergedItems.some(it => it && typeof it === 'object' && Number(it.qtyKotPrinted || 0) > 0);
     const hasUnprintedQty = mergedItems.some(it => {
       if (!it || typeof it !== 'object') return false;
@@ -767,13 +980,35 @@ export function mergeTableEntry(existingTable, incomingTable) {
       finalStatus = 'kot';
     }
 
+    const normalizedActiveSess = _normalizeSessionId(baseTable.tableSessionId) ?? _normalizeSessionId(otherTable.tableSessionId) ?? null;
+    const normalizedOrderId = _normalizeSessionId(baseTable.orderId) ?? _normalizeSessionId(otherTable.orderId) ?? normalizedActiveSess;
     const mergedResult = {
       ...otherTable,
       ...baseTable,
       status: finalStatus,
+      occupied: true,
       items: mergedItems,
-      kotPrintedMap: prunedMap
+      kotPrintedMap: prunedMap,
+      clearedAt: null,
+      clearedSessionId: null
     };
+    if (normalizedActiveSess !== null || baseTable.tableSessionId !== undefined) {
+      mergedResult.tableSessionId = normalizedActiveSess;
+    }
+    if (normalizedOrderId !== null || baseTable.orderId !== undefined) {
+      mergedResult.orderId = normalizedOrderId;
+    }
+    if (isSameActiveSession && (existingSeq > 0 || incomingSeq > 0)) {
+      mergedResult.tableSeq = Math.max(existingSeq, incomingSeq);
+    }
+    if (incomingWinsBySeq && existingTs !== null) {
+      const currentMergedTs = parseComparableTimestamp(mergedResult.updatedAt) ?? 0;
+      mergedResult.updatedAt = Math.max(currentMergedTs, existingTs + 1);
+    }
+    if (monotonicFloorUpdatedAt !== null) {
+      const currentMergedTs = parseComparableTimestamp(mergedResult.updatedAt) ?? 0;
+      mergedResult.updatedAt = Math.max(currentMergedTs, monotonicFloorUpdatedAt);
+    }
     if (String(finalStatus || '').trim().toLowerCase() !== 'ready_for_billing') {
       mergedResult.readyForBillingTime = null;
       mergedResult.readyForBillingBy = null;
@@ -1216,10 +1451,39 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
 
     if (!payload.replaceTables && !hasAuthoritativeExistingTables && allKeysDotSafe) {
       // Cold-container safety: GET rootUrl failed & no warm cache exists.
-      // Use Firestore per-table dot-path field masks (tables.<tId>) so we NEVER wipe other occupied tables!
+      // Fetch targeted /tables/{tId} subdocs (when <= 5 keys) so LWW & session guards still run,
+      // and ALWAYS normalize via mergeTableEntry before patching per-table dot-paths.
+      const subdocExistingMap = {};
+      if (incomingTableKeys.length <= 5) {
+        const subdocResults = await Promise.allSettled(
+          incomingTableKeys.map(async (tId) => {
+            const subUrl = `${base}/${collection}/${encodeURIComponent(code)}/tables/${encodeURIComponent(tId)}`;
+            const subRes = await fetchWithTimeout(subUrl, { method: 'GET' }, 4000);
+            if (subRes && subRes.ok) {
+              const subJson = await subRes.json();
+              if (subJson && subJson.fields && typeof subJson.fields === 'object') {
+                return { tId, data: firestoreValueToJson({ mapValue: { fields: subJson.fields } }) };
+              }
+            } else if (subRes && subRes.status !== 404) {
+              console.warn(`[SYNC REST] Cold-container /tables/${tId} fallback GET returned HTTP ${subRes.status}`);
+            }
+            return { tId, data: null };
+          })
+        );
+        for (const r of subdocResults) {
+          if (r.status === 'fulfilled' && r.value && r.value.data) {
+            subdocExistingMap[r.value.tId] = r.value.data;
+          } else if (r.status === 'rejected') {
+            console.warn('[SYNC REST] Cold-container /tables subdoc fallback GET error:', r.reason?.message || r.reason);
+          }
+        }
+      }
       mergedTables = {};
       for (const tId of incomingTableKeys) {
-        mergedTables[tId] = (typeof payload.tables[tId] === 'object') ? { ...payload.tables[tId] } : payload.tables[tId];
+        const tData = payload.tables[tId];
+        mergedTables[tId] = (tData && typeof tData === 'object')
+          ? mergeTableEntry(subdocExistingMap[tId] || null, tData)
+          : tData;
       }
       usePerTableDotMask = true;
       perTableMaskKeys = incomingTableKeys;
@@ -1820,11 +2084,12 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   if (rootPatchError) {
     if (rootPatchStatus === 429) {
       // Firestore free-tier daily write quota exhausted: persist authoritative LWW state in server cache, disk & Netlify Blobs
-      const mergedTablesState = { ...(cachedStore?.tables || {}) };
-      if (fieldsToPatch.tables && typeof fieldsToPatch.tables === 'object') {
+      const shouldPersist429Tables = Boolean(hasTablesPayload || (payload.tables && payload.replaceTables));
+      const mergedTablesState = {};
+      if (shouldPersist429Tables && fieldsToPatch.tables && typeof fieldsToPatch.tables === 'object') {
         for (const [tId, tData] of Object.entries(fieldsToPatch.tables)) {
-          if (tData !== undefined && tData !== null) {
-            mergedTablesState[tId] = mergeTableEntry(mergedTablesState[tId], tData);
+          if (isSafeTableId(tId) && tData !== undefined && tData !== null) {
+            mergedTablesState[tId] = mergeTableEntry(cachedStore?.tables?.[tId], tData);
           }
         }
       }
@@ -1841,7 +2106,8 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
         ...(hasAnyStockLevels ? { _stockLevels: carriedStockLevels } : {}),
         staff: effectiveStaff,
         history: fullMergedHistory,
-        tables: mergedTablesState,
+        ...(shouldPersist429Tables ? { tables: mergedTablesState } : { tables: undefined }),
+        ...(payload.replaceTables ? { _replaceTables: true } : {}),
         _quotaFallbackActive: true
       };
       await saveStoreStateToPersistentCache(code, updatedState);
@@ -1878,20 +2144,34 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     }
   }
 
-  // Root write succeeded on Firestore: seed mergedTablesState from hydratedRootSnapshot.tables first
-  // so a cold non-table write (e.g. menu/profile/history) NEVER wipes active occupied tables to {}!
-  const mergedTablesState = { ...(hydratedRootSnapshot.tables && typeof hydratedRootSnapshot.tables === 'object' ? hydratedRootSnapshot.tables : {}) };
-  if (cachedStore?.tables && typeof cachedStore.tables === 'object') {
-    for (const [tId, tData] of Object.entries(cachedStore.tables)) {
-      if (tData !== undefined && tData !== null) {
-        mergedTablesState[tId] = mergeTableEntry(mergedTablesState[tId], tData);
+  // Root write succeeded on Firestore: seed mergedTablesState safely with isSafeTableId.
+  // When patching targeted dot-mask keys on a warm store, pass only touched tables to
+  // saveStoreStateToPersistentCache so stale sibling snapshots never overwrite fresher Blobs KOTs.
+  const mergedTablesState = {};
+  if (usePerTableDotMask && hasTablesPayload && !payload.replaceTables && fieldsToPatch.tables && typeof fieldsToPatch.tables === 'object') {
+    for (const [tId, tData] of Object.entries(fieldsToPatch.tables)) {
+      if (isSafeTableId(tId) && tData !== undefined && tData !== null) {
+        mergedTablesState[tId] = tData;
       }
     }
-  }
-  if (fieldsToPatch.tables && typeof fieldsToPatch.tables === 'object') {
-    for (const [tId, tData] of Object.entries(fieldsToPatch.tables)) {
-      if (tData !== undefined && tData !== null) {
-        mergedTablesState[tId] = mergeTableEntry(mergedTablesState[tId], tData);
+  } else {
+    if (hydratedRootSnapshot.tables && typeof hydratedRootSnapshot.tables === 'object') {
+      for (const [tId, tData] of Object.entries(hydratedRootSnapshot.tables)) {
+        if (isSafeTableId(tId) && tData !== undefined && tData !== null) mergedTablesState[tId] = tData;
+      }
+    }
+    if (cachedStore?.tables && typeof cachedStore.tables === 'object') {
+      for (const [tId, tData] of Object.entries(cachedStore.tables)) {
+        if (isSafeTableId(tId) && tData !== undefined && tData !== null) {
+          mergedTablesState[tId] = mergeTableEntry(mergedTablesState[tId], tData);
+        }
+      }
+    }
+    if (fieldsToPatch.tables && typeof fieldsToPatch.tables === 'object') {
+      for (const [tId, tData] of Object.entries(fieldsToPatch.tables)) {
+        if (isSafeTableId(tId) && tData !== undefined && tData !== null) {
+          mergedTablesState[tId] = mergeTableEntry(mergedTablesState[tId], tData);
+        }
       }
     }
   }
@@ -1906,6 +2186,11 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   const mergedMenuForState = (fieldsToPatch.menu !== undefined)
     ? fieldsToPatch.menu
     : (hydratedRootSnapshot.menu !== undefined ? hydratedRootSnapshot.menu : (fullCachedBase.menu || partialCachedFallback.menu));
+  const shouldPersistTablesInCache = Boolean(
+    hasTablesPayload ||
+    rootReadSucceeded ||
+    (payload.tables && payload.replaceTables)
+  );
   const updatedState = {
     ...partialCachedFallback,
     ...fullCachedBase,
@@ -1917,7 +2202,8 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     ...(hasAnyStockLevels ? { _stockLevels: carriedStockLevels } : {}),
     staff: effectiveStaff,
     history: fullMergedHistory.length > 0 ? fullMergedHistory : (hydratedRootSnapshot.history || []),
-    tables: mergedTablesState,
+    ...(shouldPersistTablesInCache ? { tables: mergedTablesState } : { tables: undefined }),
+    ...(payload.replaceTables ? { _replaceTables: true } : {}),
     _hasFullSnapshot: Boolean(rootReadSucceeded || cachedStore?._hasFullSnapshot),
     _quotaFallbackActive: false
   };
@@ -2091,15 +2377,32 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       } else {
         itemPayload = { id: String(tId), status: mergedTData, _syncedAt: timestamp };
       }
-      postRootTasks.push(
-        fetchWithTimeout(tableDocUrl, {
+      const patchTableSubdoc = async () => {
+        const reqOpts = {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ fields: jsonToFirestoreFields(itemPayload) })
-        }).catch((err) => {
-          console.warn(`[SYNC REST] Table subdoc patch notice (${tId}):`, err?.message || err);
-        })
-      );
+        };
+        try {
+          const res = await fetchWithTimeout(tableDocUrl, reqOpts);
+          if (res && !res.ok && res.status !== 400 && res.status !== 403 && res.status !== 429) {
+            const retryRes = await fetchWithTimeout(tableDocUrl, reqOpts);
+            if (retryRes && !retryRes.ok) {
+              console.warn(`[SYNC REST] Table subdoc retry failed (${tId}): HTTP ${retryRes.status}`);
+            }
+          }
+        } catch (err) {
+          try {
+            const retryRes = await fetchWithTimeout(tableDocUrl, reqOpts);
+            if (retryRes && !retryRes.ok) {
+              console.warn(`[SYNC REST] Table subdoc retry failed (${tId}): HTTP ${retryRes.status}`);
+            }
+          } catch (retryErr) {
+            console.warn(`[SYNC REST] Table subdoc patch notice (${tId}):`, retryErr?.message || err?.message || retryErr);
+          }
+        }
+      };
+      postRootTasks.push(patchTableSubdoc());
     }
   }
 
@@ -2752,7 +3055,7 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
     const fTime = Date.parse(baseResult.updatedAt || 0) || 0;
     if ((cached?._quotaFallbackActive || cTime > fTime) && cached?.tables && typeof cached.tables === 'object') {
       for (const [tId, tData] of Object.entries(cached.tables)) {
-        resolvedTables[tId] = mergeTableEntry(resolvedTables[tId], tData);
+        if (isSafeTableId(tId)) resolvedTables[tId] = mergeTableEntry(resolvedTables[tId], tData);
       }
     }
     const resolvedHistory = fullHistory
@@ -2762,6 +3065,7 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
     if (cached && (cached._quotaFallbackActive || cTime > fTime)) {
       finalResponse = sanitizeStaffForTenant(code, {
         ...baseResult,
+        _quotaFallbackActive: Boolean(cached._quotaFallbackActive),
         ownerEmail: (cTime > fTime ? cached.ownerEmail : undefined) ?? baseResult.ownerEmail,
         profile: (cached.profile && cTime > fTime)
           ? {

@@ -34,13 +34,29 @@ function checkAndRolloverStaleTables(options = {}) {
         const hasItems = Array.isArray(tInfo.items) && tInfo.items.length > 0;
         if (!hasItems) continue;
 
-        const savedTime = tInfo.savedTime ? Number(tInfo.savedTime) : null;
+        const _parseRolloverTs = (val) => {
+            if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+            if (typeof val === 'string' && val.trim() !== '') {
+                const n = Number(val);
+                if (Number.isFinite(n) && n > 0) return n;
+                const d = Date.parse(val);
+                if (!Number.isNaN(d) && d > 0) return d;
+            }
+            return 0;
+        };
+        const savedTime = _parseRolloverTs(tInfo.savedTime) || null;
+        const updatedAtTs = _parseRolloverTs(tInfo.updatedAt) || null;
+        const lastActivityTs = Math.max(savedTime || 0, updatedAtTs || 0);
         let isStale = false;
-        if (savedTime) {
-            const tableDateStr = new Date(savedTime).toDateString();
-            const elapsed = now - savedTime;
-            // Stale if from prior calendar date or older than 14 hours
-            if (tableDateStr !== todayDateStr || elapsed >= STALE_THRESHOLD_MS) {
+        if (lastActivityTs > 0) {
+            const lastActivityDateStr = new Date(lastActivityTs).toDateString();
+            const elapsedSinceActivity = now - lastActivityTs;
+            // Stale if untouched for >= 14 hours, OR from a prior calendar date AND idle for >= 4 hours
+            // (protects live midnight-crossing dinner/KOT tables while still rolling over yesterday's abandoned tables)
+            if (
+                elapsedSinceActivity >= STALE_THRESHOLD_MS ||
+                (lastActivityDateStr !== todayDateStr && elapsedSinceActivity >= (4 * 60 * 60 * 1000))
+            ) {
                 isStale = true;
             }
         }
@@ -63,7 +79,9 @@ function checkAndRolloverStaleTables(options = {}) {
             archivedOrders.push(archiveRecord);
 
             // Clean physical table so it is ready for today
+            const priorSessionId = tInfo.tableSessionId || tInfo.orderId || null;
             tInfo.status = 'empty';
+            tInfo.occupied = false;
             tInfo.items = [];
             tInfo.savedTime = null;
             tInfo.cartDiscount = 0;
@@ -74,6 +92,9 @@ function checkAndRolloverStaleTables(options = {}) {
             tInfo.lastAddonItemName = '';
             tInfo.readyForBillingTime = null;
             tInfo.readyForBillingBy = null;
+            tInfo.tableSessionId = null;
+            tInfo.orderId = null;
+            tInfo.clearedSessionId = priorSessionId;
             tInfo.clearedAt = now;
             tInfo.updatedAt = now;
         }
@@ -87,8 +108,12 @@ function checkAndRolloverStaleTables(options = {}) {
         if (typeof idb !== 'undefined' && idb.get && idb.set) {
             idb.get('cafe_unsettled_orders').then(existing => {
                 const list = Array.isArray(existing) ? existing : [];
-                idb.set('cafe_unsettled_orders', list.concat(archivedOrders));
-            }).catch(() => {});
+                return idb.set('cafe_unsettled_orders', list.concat(archivedOrders));
+            }).catch((err) => {
+                if (typeof console !== 'undefined' && console.warn) {
+                    console.warn('[POS ROLLOVER] Failed to archive unsettled orders to IndexedDB:', err?.message || err);
+                }
+            });
         }
         if (typeof showToast === 'function') {
             showToast(`ℹ️ Archived ${rolledOverCount} unpaid table(s) from yesterday to Reports. Physical tables are now clear.`, 'info');
@@ -754,8 +779,10 @@ function addToCart(itemId, event) {
         if (typeof showToast === 'function') showToast(`⚠️ ${menuItem.name || 'Item'} is unavailable or removed from menu.`);
         return;
     }
+    const wasEmpty = !Array.isArray(tInfo.items) || tInfo.items.length === 0;
     const existing = tInfo.items.find(i => String(i.id) === String(itemId) || (i.name && menuItem.name && i.name === menuItem.name));
     if (menuItem.trackStock && (existing ? existing.qty + 1 : 1) > menuItem.stockQty) return showToast(`Only ${menuItem.stockQty} left!`);
+    const nowTs = Date.now();
     if (existing) {
         existing.qty = Number(existing.qty || 1) + 1;
     } else {
@@ -770,13 +797,29 @@ function addToCart(itemId, event) {
             qtyKotPrinted: 0,
             image: menuItem.image || menuItem.image_url || '',
             category: menuItem.category || '',
-            priceSnapshotAt: Date.now(),
+            priceSnapshotAt: nowTs,
             isAvailable: true
         });
     }
+    if (wasEmpty || !tInfo.tableSessionId) {
+        const devTag = (typeof _syncClientInstanceId === 'string' && _syncClientInstanceId)
+            ? _syncClientInstanceId.replace(/[^A-Za-z0-9]/g, '').slice(-6)
+            : 'pos';
+        const freshSessionId = `TS_${nowTs}_${devTag}_${Math.random().toString(36).slice(2, 6)}`;
+        tInfo.tableSessionId = freshSessionId;
+        tInfo.orderId = freshSessionId;
+        tInfo.tableSeq = 1;
+        tInfo.lastOrderId = null;
+        tInfo.clearedSessionId = null;
+    } else {
+        tInfo.tableSeq = (Number(tInfo.tableSeq || 0) || 0) + 1;
+    }
     if(tInfo.status === 'empty' || tInfo.status === 'booked' || !tInfo.status) tInfo.status = 'occupied'; 
-    if(!tInfo.savedTime) tInfo.savedTime = Date.now();
-    tInfo.updatedAt = Date.now();
+    tInfo.occupied = true;
+    if (wasEmpty || !tInfo.savedTime) tInfo.savedTime = nowTs;
+    const prevUpdTs = (typeof _parseClientTableTs === 'function') ? _parseClientTableTs(tInfo.updatedAt) : (Number(tInfo.updatedAt || 0) || 0);
+    const prevClrTs = (typeof _parseClientTableTs === 'function') ? _parseClientTableTs(tInfo.clearedAt) : (Number(tInfo.clearedAt || 0) || 0);
+    tInfo.updatedAt = Math.max(nowTs, prevUpdTs + 1, prevClrTs + 1);
     tInfo.clearedAt = null;
     if (Array.isArray(tInfo.removedItemIds) && menuItem.id !== undefined && menuItem.id !== null) {
         const addedIdStr = String(menuItem.id);
@@ -833,10 +876,14 @@ function modifyQty(itemId, delta, event) {
                 if (item.name) delete tInfo.kotPrintedMap[item.name];
             }
         }
-        const nowTs = Date.now();
+        const prevModTs = (typeof _parseClientTableTs === 'function') ? _parseClientTableTs(tInfo.updatedAt) : (Number(tInfo.updatedAt || 0) || 0);
+        const nowTs = Math.max(Date.now(), prevModTs + 1);
         tInfo.updatedAt = nowTs;
+        tInfo.tableSeq = (Number(tInfo.tableSeq || 0) || 0) + 1;
         if(tInfo.items.length === 0 && tInfo.status !== 'booked') { 
+            const emptiedSessionId = tInfo.tableSessionId || tInfo.orderId || tInfo.clearedSessionId || null;
             tInfo.status = 'empty'; 
+            tInfo.occupied = false;
             tInfo.savedTime = null; 
             tInfo.lastReminder = null; 
             tInfo.kotPrintedMap = {};
@@ -845,6 +892,9 @@ function modifyQty(itemId, delta, event) {
             tInfo.lastAddonItemName = '';
             tInfo.readyForBillingTime = null;
             tInfo.readyForBillingBy = null;
+            tInfo.tableSessionId = null;
+            tInfo.orderId = null;
+            tInfo.clearedSessionId = emptiedSessionId;
             tInfo.clearedAt = nowTs;
         } else if (tInfo.items.length > 0) {
             if (!tInfo.savedTime) {
@@ -948,9 +998,12 @@ function clearTable() {
             clearTimeout(_tablePersistDebounceTimer);
             _tablePersistDebounceTimer = null;
         }
-        const nowTs = Date.now();
+        const curClearTbl = tablesInfo[activeTable];
+        const prevClearSess = curClearTbl?.tableSessionId || curClearTbl?.orderId || curClearTbl?.clearedSessionId || null;
+        const prevClearTs = (typeof _parseClientTableTs === 'function') ? _parseClientTableTs(curClearTbl?.updatedAt) : (Number(curClearTbl?.updatedAt || 0) || 0);
+        const nowTs = Math.max(Date.now(), prevClearTs + 1);
         const currentTName = typeof getTableName === 'function' ? getTableName(activeTable) : `Table ${activeTable}`;
-        tablesInfo[activeTable] = { items: [], status: 'empty', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, clearedAt: nowTs, updatedAt: nowTs };
+        tablesInfo[activeTable] = { items: [], status: 'empty', occupied: false, savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, tableSessionId: null, orderId: null, clearedSessionId: prevClearSess, clearedAt: nowTs, updatedAt: nowTs };
         persistTables();
         syncTableUI();
         updateCartUI();
@@ -1845,7 +1898,9 @@ function markTableKotItemsPrinted(tableId) {
         tInfo.addonAddedBy = '';
         tInfo.lastAddonItemName = '';
     }
-    tInfo.updatedAt = Date.now();
+    const prevKotTs = (typeof _parseClientTableTs === 'function') ? _parseClientTableTs(tInfo.updatedAt) : (Number(tInfo.updatedAt || 0) || 0);
+    tInfo.updatedAt = Math.max(Date.now(), prevKotTs + 1);
+    tInfo.tableSeq = (Number(tInfo.tableSeq || 0) || 0) + 1;
 }
 window.markTableKotItemsPrinted = markTableKotItemsPrinted;
 
@@ -2507,9 +2562,11 @@ function onCheckoutTableSelect(newTableNo) {
 
     if (!targetHasItems && currentHasItems) {
         // Target is vacant: Move / Transfer active table order to target table
-        const transferTs = Date.now();
-        tablesInfo[newTableNo] = { ...JSON.parse(JSON.stringify(currentTInfo)), updatedAt: transferTs, clearedAt: null };
-        tablesInfo[activeTable] = { items: [], status: 'vacant', notes: '', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, clearedAt: transferTs, updatedAt: transferTs };
+        const prevTransferSess = currentTInfo?.tableSessionId || currentTInfo?.orderId || null;
+        const prevTransferTs = (typeof _parseClientTableTs === 'function') ? _parseClientTableTs(currentTInfo?.updatedAt) : (Number(currentTInfo?.updatedAt || 0) || 0);
+        const transferTs = Math.max(Date.now(), prevTransferTs + 1);
+        tablesInfo[newTableNo] = { ...JSON.parse(JSON.stringify(currentTInfo)), updatedAt: transferTs, clearedAt: null, clearedSessionId: null };
+        tablesInfo[activeTable] = { items: [], status: 'vacant', occupied: false, notes: '', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, tableSessionId: null, orderId: null, clearedSessionId: prevTransferSess, clearedAt: transferTs, updatedAt: transferTs };
         activeTable = newTableNo;
         window.activeTable = newTableNo;
         persistTables();
@@ -2728,7 +2785,12 @@ async function confirmCheckout() {
         return;
     }
     window._spotCheckoutOverrideActive = false;
-    if (typeof flushDebouncedTablePersist === 'function') flushDebouncedTablePersist();
+    // Cancel any pending pre-checkout table debounce timer instead of flushing occupied items
+    // immediately before clearing the table (prevents occupied/clear race in sync coalescing).
+    if (_tablePersistDebounceTimer) {
+        clearTimeout(_tablePersistDebounceTimer);
+        _tablePersistDebounceTimer = null;
+    }
     let tInfo = tablesInfo[activeTable]; 
     if(!tInfo || tInfo.items.length === 0) return showToast(`Table ${activeTable} is empty!`);
     
@@ -3040,8 +3102,9 @@ async function confirmCheckout() {
             clearTimeout(_tablePersistDebounceTimer);
             _tablePersistDebounceTimer = null;
         }
-        const settledAtTs = Date.now();
-        tablesInfo[activeTable] = { items: [], status: 'empty', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, clearedAt: settledAtTs, updatedAt: settledAtTs, lastOrderId: newOrder.id }; 
+        const settledSessionId = tInfo.tableSessionId || tInfo.orderId || null;
+        const settledAtTs = Math.max(Date.now(), Number(tInfo.updatedAt || 0) + 1);
+        tablesInfo[activeTable] = { items: [], status: 'empty', occupied: false, savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, tableSessionId: null, orderId: null, clearedSessionId: settledSessionId, clearedAt: settledAtTs, updatedAt: settledAtTs, lastOrderId: newOrder.id }; 
         persistTables({ skipSync: useAtomicCheckoutPacket });
         if (cModal) cModal.style.display = 'none'; 
 
@@ -3100,7 +3163,7 @@ async function confirmCheckout() {
         if (useAtomicCheckoutPacket) {
             checkoutSyncPromise = persistCheckoutPacket({
                 tableId: activeTable,
-                tableData: { ...tablesInfo[activeTable], status: 'cleared', lastOrderId: newOrder.id },
+                tableData: { ...tablesInfo[activeTable], status: 'cleared', occupied: false, lastOrderId: newOrder.id, clearedSessionId: settledSessionId },
                 newOrder,
                 stockDeltas: stockModified ? stockDeltas : undefined,
                 kots: updatedKotListForPacket || undefined
@@ -4313,8 +4376,24 @@ function getNextUnifiedKotNumber(reservedKotNo = null) {
         localStorage.setItem('billnaw_last_kot_no', String(nextKot));
         if (typeof shopProfile !== 'undefined' && shopProfile) {
             shopProfile.lastKotNo = nextKot;
-            if (typeof persistProfile === 'function') persistProfile();
-            else if (typeof persistShopProfile === 'function') persistShopProfile();
+            // Role Guard: Only Admin/Owner or staff with explicit can_change_settings may dispatch a profile sync;
+            // Cashier, Manager, Floor Server, or locked terminals must NOT enqueue restricted profile writes.
+            const isLockedForKot = Boolean(typeof window !== 'undefined' && window.isTerminalLocked === true);
+            const activeStaffForKot = (typeof currentStaff !== 'undefined' && currentStaff) ? currentStaff : (typeof window !== 'undefined' ? window.currentStaff : null);
+            const kotStaffRole = String(activeStaffForKot?.role || '').trim().toLowerCase();
+            const canPersistKotProfile = Boolean(
+                !isLockedForKot &&
+                activeStaffForKot &&
+                activeStaffForKot.role &&
+                (kotStaffRole === 'admin' ||
+                 kotStaffRole === 'owner' ||
+                 kotStaffRole === 'superadmin' ||
+                 (typeof hasPermission === 'function' && hasPermission(activeStaffForKot, 'can_change_settings')))
+            );
+            if (canPersistKotProfile) {
+                if (typeof persistProfile === 'function') persistProfile();
+                else if (typeof persistShopProfile === 'function') persistShopProfile();
+            }
         }
     } catch(e) {
         console.warn('[POS KOT] Failed to persist last KOT number to storage:', e);

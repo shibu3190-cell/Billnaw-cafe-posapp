@@ -2436,14 +2436,122 @@ function _mergeTableItemsWithSkuGuard({ baseItems = [], otherItems = [], prevTab
     return { items: mergedItems, kotPrintedMap: prunedMap };
 }
 
+function _parseClientTableTs(val) {
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+    if (typeof val === 'string' && val.trim() !== '') {
+        const asNum = Number(val);
+        if (Number.isFinite(asNum) && asNum > 0) return asNum;
+        const parsed = Date.parse(val);
+        if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+    }
+    return 0;
+}
+
+function _isSafeClientTableId(key) {
+    return (
+        typeof key === 'string' &&
+        /^[A-Za-z0-9_-]{1,64}$/.test(key) &&
+        key !== '__proto__' &&
+        key !== 'constructor' &&
+        key !== 'prototype'
+    );
+}
+
+function _normalizeClientSessionId(val) {
+    if (typeof val !== 'string' && typeof val !== 'number') return null;
+    const s = String(val).trim();
+    return /^[A-Za-z0-9_.:-]{1,128}$/.test(s) ? s : null;
+}
+
+function _isClientTableReset(tData) {
+    if (!tData || typeof tData !== 'object' || Array.isArray(tData)) return false;
+    const items = Array.isArray(tData.items) ? tData.items : [];
+    if (items.length > 0) return false;
+    const st = String(tData.status || '').trim().toLowerCase();
+    return tData.occupied === false || st === 'empty' || st === 'vacant' || st === 'cleared' || st === 'available' || st === 'billed' || !st;
+}
+
+function _mergePendingTableEntry(prevTbl, nextTbl) {
+    if (!prevTbl || typeof prevTbl !== 'object') return nextTbl;
+    if (!nextTbl || typeof nextTbl !== 'object') return prevTbl;
+    const prevIsReset = _isClientTableReset(prevTbl);
+    const nextIsReset = _isClientTableReset(nextTbl);
+    const prevTs = Math.max(_parseClientTableTs(prevTbl.updatedAt), _parseClientTableTs(prevTbl.clearedAt), _parseClientTableTs(prevTbl.savedTime));
+    const nextTs = Math.max(_parseClientTableTs(nextTbl.updatedAt), _parseClientTableTs(nextTbl.clearedAt), _parseClientTableTs(nextTbl.savedTime));
+    const prevSess = _normalizeClientSessionId(prevTbl.tableSessionId) || _normalizeClientSessionId(prevTbl.orderId);
+    const nextSess = _normalizeClientSessionId(nextTbl.tableSessionId) || _normalizeClientSessionId(nextTbl.orderId);
+    const prevClearedSess = _normalizeClientSessionId(prevTbl.clearedSessionId) || _normalizeClientSessionId(prevTbl.lastOrderId);
+    const nextClearedSess = _normalizeClientSessionId(nextTbl.clearedSessionId);
+
+    if (prevIsReset && !nextIsReset) {
+        if (nextSess && prevClearedSess && nextSess === prevClearedSess) return prevTbl;
+        if (nextTs <= prevTs) return prevTbl;
+        return nextTbl;
+    }
+    if (!prevIsReset && nextIsReset) {
+        if (prevSess && nextClearedSess && prevSess !== nextClearedSess) return prevTbl;
+        if (prevSess && nextClearedSess && prevSess === nextClearedSess) return nextTbl;
+        const nextStatus = String(nextTbl.status || '').trim().toLowerCase();
+        const nextHasClearSig = Boolean(nextTbl.lastOrderId || nextStatus === 'cleared' || nextStatus === 'billed');
+        if (nextTs >= prevTs || nextHasClearSig) return nextTbl;
+        return prevTbl;
+    }
+    return (prevTs > nextTs) ? prevTbl : nextTbl;
+}
+
+function _shouldAcceptPeerTableUpdate(prevTable, incomingTable) {
+    if (!incomingTable || typeof incomingTable !== 'object' || Array.isArray(incomingTable)) return false;
+    if (!prevTable || typeof prevTable !== 'object') return true;
+    const prevItems = Array.isArray(prevTable.items) ? prevTable.items : [];
+    const incItems = Array.isArray(incomingTable.items) ? incomingTable.items : [];
+    const incIsReset = _isClientTableReset(incomingTable);
+    const prevTs = Math.max(_parseClientTableTs(prevTable.updatedAt), _parseClientTableTs(prevTable.savedTime), _parseClientTableTs(prevTable.clearedAt));
+    const incTs = Math.max(_parseClientTableTs(incomingTable.updatedAt), _parseClientTableTs(incomingTable.savedTime), _parseClientTableTs(incomingTable.clearedAt));
+
+    if (prevItems.length > 0 && incIsReset) {
+        const localSess = _normalizeClientSessionId(prevTable.tableSessionId) || _normalizeClientSessionId(prevTable.orderId);
+        const incClearedSess = _normalizeClientSessionId(incomingTable.clearedSessionId);
+        if (localSess && incClearedSess) return localSess === incClearedSess;
+        return incTs > 0 && incTs >= prevTs;
+    }
+    if (prevItems.length === 0 && incIsReset) {
+        if (incTs === 0 && (prevTs > 0 || prevTable.clearedSessionId || prevTable.lastOrderId)) {
+            return false; // Never let untimestamped empty boot slot erase peer clearedAt / lastOrderId
+        }
+        return incTs >= prevTs;
+    }
+    if (prevItems.length === 0 && incItems.length > 0) {
+        const incSess = _normalizeClientSessionId(incomingTable.tableSessionId) || _normalizeClientSessionId(incomingTable.orderId);
+        const localClearedSess = _normalizeClientSessionId(prevTable.clearedSessionId);
+        const localLastOrderId = _normalizeClientSessionId(prevTable.lastOrderId);
+        if (incSess && ((localClearedSess && incSess === localClearedSess) || (localLastOrderId && incSess === localLastOrderId))) {
+            return false;
+        }
+        const localClearedTs = _parseClientTableTs(prevTable.clearedAt);
+        if (localClearedTs > 0) {
+            const isDistinctNew = Boolean(incSess && (localClearedSess || localLastOrderId) && incSess !== localClearedSess && incSess !== localLastOrderId);
+            if (isDistinctNew) return incTs > 0 && (incTs > localClearedTs || (localClearedTs - incTs) <= 600000);
+            return incTs > localClearedTs;
+        }
+        return true;
+    }
+    if (prevTs > 0 && incTs > 0 && incTs < prevTs) return false;
+    return true;
+}
+
 if (posMeshChannel) {
     posMeshChannel.onmessage = (event) => {
         const data = event?.data;
         if (!data || !data.type) return;
         if (typeof canAccessStoreData === 'function' && !canAccessStoreData()) return;
-        if (data.storeCode && typeof getActiveStoreIdentifier === 'function') {
-            const activeStore = getActiveStoreIdentifier();
-            if (activeStore && String(data.storeCode) !== String(activeStore)) return;
+        const activeStoreRaw = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+        const normActiveMeshStore = String(activeStoreRaw || '').trim().toUpperCase();
+        const normMsgMeshStore = String(data.storeCode || '').trim().toUpperCase();
+        const isAuthMeshMode = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'authenticated');
+        if (isAuthMeshMode) {
+            if (!normActiveMeshStore || !normMsgMeshStore || normActiveMeshStore !== normMsgMeshStore) return;
+        } else if (normActiveMeshStore && normMsgMeshStore && normActiveMeshStore !== normMsgMeshStore) {
+            return;
         }
         if (data.type === 'READY_FOR_BILLING') {
             if (isBillingAlertEligibleRole()) {
@@ -2454,18 +2562,37 @@ if (posMeshChannel) {
                 triggerItemAddedAlert(data.tableNumber, data.tableName, data.itemName, data.staffName, data.addonAddedAt);
             }
         } else if (data.type === 'TABLES_UPDATED' && data.tables && typeof data.tables === 'object' && !Array.isArray(data.tables)) {
-            // Merge per-table key so partial delta broadcasts never overwrite untouched sibling tables in peer tabs
+            // Merge per-table key with session-aware LWW so stale peer tabs NEVER resurrect settled tables
+            // or auto-clear newly dispatched KOT sessions!
             if (!tablesInfo || typeof tablesInfo !== 'object') tablesInfo = {};
+            let anyPeerTableApplied = false;
             for (const [tId, tVal] of Object.entries(data.tables)) {
-                if (tId === '__proto__' || tId === 'constructor' || tId === 'prototype') continue;
+                if (!_isSafeClientTableId(tId)) continue;
                 if (tVal && typeof tVal === 'object' && !Array.isArray(tVal)) {
-                    const nextTbl = { ...tVal };
+                    const prevPeer = Object.prototype.hasOwnProperty.call(tablesInfo, tId) ? tablesInfo[tId] : undefined;
+                    if (typeof _shouldAcceptPeerTableUpdate === 'function' && !_shouldAcceptPeerTableUpdate(prevPeer, tVal)) {
+                        continue;
+                    }
+                    const nextTbl = _isClientTableReset(tVal)
+                        ? {
+                            ...tVal,
+                            items: [],
+                            status: (String(tVal.status || '').toLowerCase() === 'cleared' || String(tVal.status || '').toLowerCase() === 'available') ? 'empty' : (tVal.status || 'empty'),
+                            occupied: false,
+                            tableSessionId: null,
+                            orderId: null,
+                            clearedSessionId: _normalizeClientSessionId(tVal.clearedSessionId) ?? _normalizeClientSessionId(prevPeer?.tableSessionId) ?? _normalizeClientSessionId(prevPeer?.orderId) ?? _normalizeClientSessionId(prevPeer?.clearedSessionId) ?? null,
+                            lastOrderId: tVal.lastOrderId ?? prevPeer?.lastOrderId ?? null,
+                            clearedAt: tVal.clearedAt || prevPeer?.clearedAt || tVal.updatedAt || Date.now()
+                        }
+                        : { ...tVal, clearedAt: null, clearedSessionId: null };
                     if (typeof hasUnprintedAddonItems === 'function' && !hasUnprintedAddonItems(nextTbl).hasAddon) {
                         nextTbl.addonAddedAt = null;
                         nextTbl.addonAddedBy = '';
                         nextTbl.lastAddonItemName = '';
                     }
                     tablesInfo[tId] = nextTbl;
+                    anyPeerTableApplied = true;
                     if (typeof _lastPersistedTableState === 'object' && typeof _computeTableSyncHash === 'function') {
                         _lastPersistedTableState[tId] = {
                             hasItems: Array.isArray(nextTbl.items) && nextTbl.items.length > 0,
@@ -2475,6 +2602,7 @@ if (posMeshChannel) {
                     }
                 }
             }
+            if (!anyPeerTableApplied) return;
             window.tablesInfo = tablesInfo;
             if (typeof idb !== 'undefined' && idb.set) idb.set('cafe_tables', tablesInfo);
             if (typeof scheduleUIUpdate === 'function') {
@@ -2488,10 +2616,25 @@ if (posMeshChannel) {
             if (typeof syncMenuUIQuantities === 'function') syncMenuUIQuantities();
         } else if (data.type === 'TABLE_DELTA' && data.tableId !== undefined) {
             const tId = String(data.tableId);
-            if (tId === '__proto__' || tId === 'constructor' || tId === 'prototype') return;
+            if (!_isSafeClientTableId(tId)) return;
             if (!data.tableData || typeof data.tableData !== 'object' || Array.isArray(data.tableData)) return;
             if (!tablesInfo || typeof tablesInfo !== 'object') tablesInfo = {};
-            const nextDeltaTbl = { ...(tablesInfo[tId] || {}), ...data.tableData };
+            const prevDeltaPeer = Object.prototype.hasOwnProperty.call(tablesInfo, tId) ? tablesInfo[tId] : undefined;
+            if (typeof _shouldAcceptPeerTableUpdate === 'function' && !_shouldAcceptPeerTableUpdate(prevDeltaPeer, data.tableData)) {
+                return;
+            }
+            const nextDeltaTbl = _isClientTableReset(data.tableData)
+                ? {
+                    ...(prevDeltaPeer || {}),
+                    ...data.tableData,
+                    items: [],
+                    status: (String(data.tableData.status || '').toLowerCase() === 'cleared' || String(data.tableData.status || '').toLowerCase() === 'available') ? 'empty' : (data.tableData.status || 'empty'),
+                    occupied: false,
+                    tableSessionId: null,
+                    orderId: null,
+                    clearedSessionId: _normalizeClientSessionId(data.tableData.clearedSessionId) ?? _normalizeClientSessionId(prevDeltaPeer?.tableSessionId) ?? _normalizeClientSessionId(prevDeltaPeer?.orderId) ?? _normalizeClientSessionId(prevDeltaPeer?.clearedSessionId) ?? null
+                }
+                : { ...(prevDeltaPeer || {}), ...data.tableData, clearedAt: null, clearedSessionId: null };
             if (typeof hasUnprintedAddonItems === 'function' && !hasUnprintedAddonItems(nextDeltaTbl).hasAddon) {
                 nextDeltaTbl.addonAddedAt = null;
                 nextDeltaTbl.addonAddedBy = '';
@@ -3590,9 +3733,9 @@ function handleRemoteFirestoreUpdate(data) {
         };
 
         for (const [tId, tData] of Object.entries(data.tables)) {
-            if (tId === '__proto__' || tId === 'constructor' || tId === 'prototype') continue;
+            if (!_isSafeClientTableId(tId)) continue;
             if (!tData || typeof tData !== 'object' || Array.isArray(tData)) continue;
-            const prevTable = tablesInfo[tId];
+            const prevTable = Object.prototype.hasOwnProperty.call(tablesInfo, tId) ? tablesInfo[tId] : undefined;
             const prevStatus = prevTable?.status;
             const newStatus = tData.status;
             const prevItems = Array.isArray(prevTable?.items) ? prevTable.items : [];
@@ -3602,29 +3745,60 @@ function handleRemoteFirestoreUpdate(data) {
             const isRemoteClear = (remoteItems.length === 0 && (newStatus === 'empty' || newStatus === 'vacant' || newStatus === 'cleared' || newStatus === 'available' || newStatus === 'billed' || !newStatus));
             const hasExplicitRemoteClearSignal = Boolean(isRemoteClear && (newStatus === 'billed' || newStatus === 'cleared' || tData.lastOrderId || _parseTableTs(tData.clearedAt) > 0));
 
-            // Guard against stale remote empty boot snapshots overwriting a locally active sibling table
+            // Session-aware guard against stale remote clear overwriting a locally active table
             if (prevTable && prevItems.length > 0 && isRemoteClear) {
-                const remoteClearedTs = Math.max(_parseTableTs(tData.clearedAt), _parseTableTs(tData.updatedAt));
-                const localActiveTs = Math.max(_parseTableTs(prevTable.updatedAt), _parseTableTs(prevTable.savedTime));
-                const withinSkewClear = hasExplicitRemoteClearSignal && remoteClearedTs > 0 && (localActiveTs - remoteClearedTs) <= 60000;
-                const hasNewerCheckoutInHistory = remoteHistoryList.some(o => {
-                    if (!o) return false;
-                    const oTable = String(o.tableId || o.table_id || o.table || '').replace(/^Table\s+/i, '').trim();
-                    if (oTable !== String(tId)) return false;
-                    const oTs = Number(o.settled_at ? new Date(o.settled_at).getTime() : (o.created_at ? new Date(o.created_at).getTime() : (o.id || 0))) || 0;
-                    return oTs >= localActiveTs;
-                });
-                if (!(newStatus === 'billed' || newStatus === 'cleared' || withinSkewClear || (remoteClearedTs > 0 && remoteClearedTs >= localActiveTs) || hasNewerCheckoutInHistory)) {
-                    continue;
+                const localActiveSess = _normalizeClientSessionId(prevTable.tableSessionId) || _normalizeClientSessionId(prevTable.orderId);
+                const remoteClearedSess = _normalizeClientSessionId(tData.clearedSessionId);
+                if (localActiveSess && remoteClearedSess && localActiveSess !== remoteClearedSess) {
+                    continue; // Delayed prior-diner clear must NEVER wipe a different active KOT session
+                }
+                const isSameSessionClear = Boolean(localActiveSess && remoteClearedSess && localActiveSess === remoteClearedSess);
+                if (!isSameSessionClear) {
+                    const remoteClearedTs = Math.max(_parseTableTs(tData.clearedAt), _parseTableTs(tData.updatedAt));
+                    const localActiveTs = Math.max(_parseTableTs(prevTable.updatedAt), _parseTableTs(prevTable.savedTime));
+                    const withinSkewClear = hasExplicitRemoteClearSignal && remoteClearedTs > 0 && (localActiveTs - remoteClearedTs) <= 60000;
+                    const hasNewerCheckoutInHistory = remoteHistoryList.some(o => {
+                        if (!o) return false;
+                        const oTable = String(o.tableId || o.table_id || o.table || '').replace(/^Table\s+/i, '').trim();
+                        if (oTable !== String(tId)) return false;
+                        const oTs = Number(o.settled_at ? new Date(o.settled_at).getTime() : (o.created_at ? new Date(o.created_at).getTime() : (o.id || 0))) || 0;
+                        return oTs >= localActiveTs;
+                    });
+                    const allowUntimestampedExplicitClear = (remoteClearedTs === 0 && (newStatus === 'billed' || newStatus === 'cleared'));
+                    if (!(allowUntimestampedExplicitClear || withinSkewClear || (remoteClearedTs > 0 && remoteClearedTs >= localActiveTs) || hasNewerCheckoutInHistory)) {
+                        continue;
+                    }
                 }
             }
 
-            // Guard against stale remote active table snapshot resurrecting a locally settled/cleared table (Last-Edit-Wins)
+            // Session-aware guard against stale remote active snapshot resurrecting a locally settled/cleared table
             const localClearedTs = _parseTableTs(prevTable?.clearedAt);
-            if (prevTable && prevItems.length === 0 && localClearedTs > 0 && remoteItems.length > 0) {
-                const rActiveTs = Math.max(_parseTableTs(tData.updatedAt), _parseTableTs(tData.savedTime));
-                if (rActiveTs === 0 || rActiveTs <= localClearedTs) {
-                    continue;
+            if (prevTable && prevItems.length === 0 && remoteItems.length > 0) {
+                const remoteActiveSess = _normalizeClientSessionId(tData.tableSessionId) || _normalizeClientSessionId(tData.orderId);
+                const localClearedSess = _normalizeClientSessionId(prevTable.clearedSessionId);
+                const localLastOrderId = _normalizeClientSessionId(prevTable.lastOrderId);
+                if (
+                    remoteActiveSess &&
+                    ((localClearedSess && remoteActiveSess === localClearedSess) ||
+                      (localLastOrderId && remoteActiveSess === localLastOrderId))
+                ) {
+                    continue; // Unconditionally block same-session resurrection regardless of device clock skew
+                }
+                if (localClearedTs > 0) {
+                    const rActiveTs = Math.max(_parseTableTs(tData.updatedAt), _parseTableTs(tData.savedTime));
+                    const isDistinctNewSession = Boolean(
+                        remoteActiveSess &&
+                        (localClearedSess || localLastOrderId) &&
+                        remoteActiveSess !== localClearedSess &&
+                        remoteActiveSess !== localLastOrderId
+                    );
+                    if (isDistinctNewSession) {
+                        if (rActiveTs === 0 || (rActiveTs <= localClearedTs && (localClearedTs - rActiveTs) > 600000)) {
+                            continue;
+                        }
+                    } else if (rActiveTs === 0 || rActiveTs <= localClearedTs) {
+                        continue;
+                    }
                 }
             }
 
@@ -3639,9 +3813,11 @@ function handleRemoteFirestoreUpdate(data) {
             // Non-mutating clone for merge (respecting LWW base table metadata)
             let mergedTable;
             if (isRemoteClear) {
+                const resolvedClearedSess = _normalizeClientSessionId(tData.clearedSessionId) ?? _normalizeClientSessionId(prevTable?.tableSessionId) ?? _normalizeClientSessionId(prevTable?.orderId) ?? _normalizeClientSessionId(prevTable?.clearedSessionId) ?? null;
                 mergedTable = {
                     items: [],
-                    status: (newStatus === 'cleared' || newStatus === 'available') ? 'empty' : (newStatus || 'empty'),
+                    status: (newStatus === 'cleared' || newStatus === 'available' || newStatus === 'billed') ? 'empty' : (newStatus || 'empty'),
+                    occupied: false,
                     savedTime: null,
                     lastReminder: null,
                     kotPrintedMap: {},
@@ -3650,7 +3826,10 @@ function handleRemoteFirestoreUpdate(data) {
                     lastAddonItemName: '',
                     readyForBillingTime: null,
                     readyForBillingBy: null,
-                    lastOrderId: tData.lastOrderId ?? null,
+                    tableSessionId: null,
+                    orderId: null,
+                    clearedSessionId: resolvedClearedSess,
+                    lastOrderId: tData.lastOrderId ?? prevTable?.lastOrderId ?? null,
                     clearedAt: tData.clearedAt || tData.updatedAt || Date.now(),
                     updatedAt: tData.updatedAt || Date.now()
                 };
@@ -3659,11 +3838,21 @@ function handleRemoteFirestoreUpdate(data) {
                 mergedTable = prevTable
                     ? (useLocalAsBase ? { ...tData, ...prevTable } : { ...prevTable, ...tData })
                     : { ...tData };
+                mergedTable.clearedAt = null;
+                mergedTable.clearedSessionId = null;
+                if (localClearedTs > 0 && _parseTableTs(mergedTable.updatedAt) <= localClearedTs) {
+                    mergedTable.updatedAt = localClearedTs + 1;
+                }
             }
             if (prevTable?.clearedAt && (!remoteItems || remoteItems.length === 0) && (!prevItems || prevItems.length === 0)) {
                 const pClear = _parseTableTs(prevTable.clearedAt);
                 const rClear = _parseTableTs(tData.clearedAt);
-                if (pClear >= rClear) mergedTable.clearedAt = prevTable.clearedAt;
+                if (pClear >= rClear) {
+                    mergedTable.clearedAt = prevTable.clearedAt;
+                    if (prevTable.clearedSessionId && !tData.clearedSessionId) {
+                        mergedTable.clearedSessionId = prevTable.clearedSessionId;
+                    }
+                }
             }
 
             // Preserve qtyKotPrinted, kotPrintedMap, concurrent items within 60s skew & frozen price snapshots for running orders
@@ -4701,9 +4890,9 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                 if (tData._writerId === _syncClientInstanceId) continue;
 
                 const tId = String(tData.id || docId || '').trim();
-                if (!tId || tId === '__proto__' || tId === 'constructor' || tId === 'prototype') continue;
+                if (!_isSafeClientTableId(tId)) continue;
 
-                const prevTable = tablesInfo[tId];
+                const prevTable = Object.prototype.hasOwnProperty.call(tablesInfo, tId) ? tablesInfo[tId] : undefined;
                 const prevItems = Array.isArray(prevTable?.items) ? prevTable.items : [];
                 const remoteItems = Array.isArray(tData.items) ? tData.items : [];
                 const newStatus = tData.status || '';
@@ -4712,23 +4901,70 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                 const isRemoteClear = remoteItems.length === 0 && (newStatus === 'empty' || newStatus === 'vacant' || newStatus === 'cleared' || newStatus === 'available' || newStatus === 'billed' || !newStatus);
                 const hasExplicitRemoteClear = Boolean(isRemoteClear && (newStatus === 'billed' || newStatus === 'cleared' || tData.lastOrderId || parseTs(tData.clearedAt) > 0));
 
-                // Guard against untimestamped/stale empty subdoc overwriting a locally active table
+                // Session-aware guard against stale/different-session empty subdoc overwriting a locally active table
                 if (prevTable && prevItems.length > 0 && isRemoteClear) {
-                    const remoteClearedTs = Math.max(parseTs(tData.clearedAt), parseTs(tData.updatedAt));
-                    const localActiveTs = Math.max(parseTs(prevTable.updatedAt), parseTs(prevTable.savedTime));
-                    const withinSkewClear = hasExplicitRemoteClear && remoteClearedTs > 0 && (localActiveTs - remoteClearedTs) <= 60000;
-                    if (!(newStatus === 'billed' || newStatus === 'cleared' || withinSkewClear || (remoteClearedTs > 0 && remoteClearedTs >= localActiveTs))) {
+                    const localActiveSess = _normalizeClientSessionId(prevTable.tableSessionId) || _normalizeClientSessionId(prevTable.orderId);
+                    const remoteClearedSess = _normalizeClientSessionId(tData.clearedSessionId);
+                    if (localActiveSess && remoteClearedSess && localActiveSess !== remoteClearedSess) {
                         continue;
+                    }
+                    const isSameSessionClear = Boolean(localActiveSess && remoteClearedSess && localActiveSess === remoteClearedSess);
+                    if (!isSameSessionClear) {
+                        const remoteClearedTs = Math.max(parseTs(tData.clearedAt), parseTs(tData.updatedAt));
+                        const localActiveTs = Math.max(parseTs(prevTable.updatedAt), parseTs(prevTable.savedTime));
+                        const withinSkewClear = hasExplicitRemoteClear && remoteClearedTs > 0 && (localActiveTs - remoteClearedTs) <= 60000;
+                        const allowUntimestampedExplicitClear = (remoteClearedTs === 0 && (newStatus === 'billed' || newStatus === 'cleared'));
+                        if (!(allowUntimestampedExplicitClear || withinSkewClear || (remoteClearedTs > 0 && remoteClearedTs >= localActiveTs))) {
+                            continue;
+                        }
                     }
                 }
 
                 // Skip stale table subdoc updates only when outside 60s clock skew window and not a checkout clear
-                if (prevTable && lTime > 0 && rTime > 0 && (lTime - rTime) > 60000 && !isRemoteClear) continue;
+                if (prevTable && lTime > 0 && rTime > 0 && (lTime - rTime) > 60000 && !isRemoteClear) {
+                    const remoteActiveSess = _normalizeClientSessionId(tData.tableSessionId) || _normalizeClientSessionId(tData.orderId);
+                    const localClearedSess = _normalizeClientSessionId(prevTable.clearedSessionId);
+                    const localLastOrderId = _normalizeClientSessionId(prevTable.lastOrderId);
+                    const isDistinctNewKotWithinSkew = Boolean(
+                        prevItems.length === 0 &&
+                        remoteItems.length > 0 &&
+                        remoteActiveSess &&
+                        (localClearedSess || localLastOrderId) &&
+                        remoteActiveSess !== localClearedSess &&
+                        remoteActiveSess !== localLastOrderId &&
+                        (lTime - rTime) <= 600000
+                    );
+                    if (!isDistinctNewKotWithinSkew) continue;
+                }
 
-                // Protect recently cleared local table from stale active snapshot
+                // Session-aware protection for locally cleared table against stale active snapshot
                 const localClearedTs = parseTs(prevTable?.clearedAt);
-                if (prevTable && prevItems.length === 0 && localClearedTs > 0 && remoteItems.length > 0 && (rTime === 0 || rTime <= localClearedTs)) {
-                    continue;
+                if (prevTable && prevItems.length === 0 && remoteItems.length > 0) {
+                    const remoteActiveSess = _normalizeClientSessionId(tData.tableSessionId) || _normalizeClientSessionId(tData.orderId);
+                    const localClearedSess = _normalizeClientSessionId(prevTable.clearedSessionId);
+                    const localLastOrderId = _normalizeClientSessionId(prevTable.lastOrderId);
+                    if (
+                        remoteActiveSess &&
+                        ((localClearedSess && remoteActiveSess === localClearedSess) ||
+                          (localLastOrderId && remoteActiveSess === localLastOrderId))
+                    ) {
+                        continue;
+                    }
+                    if (localClearedTs > 0) {
+                        const isDistinctNewSession = Boolean(
+                            remoteActiveSess &&
+                            (localClearedSess || localLastOrderId) &&
+                            remoteActiveSess !== localClearedSess &&
+                            remoteActiveSess !== localLastOrderId
+                        );
+                        if (isDistinctNewSession) {
+                            if (rTime === 0 || (rTime <= localClearedTs && (localClearedTs - rTime) > 600000)) {
+                                continue;
+                            }
+                        } else if (rTime === 0 || rTime <= localClearedTs) {
+                            continue;
+                        }
+                    }
                 }
 
                 const cleanRemote = { ...tData };
@@ -4745,10 +4981,14 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
 
                 let mergedTable;
                 if (isRemoteClear) {
-                    // Clean reset on empty/cleared/available/billed transition
+                    // Clean reset on empty/cleared/available/billed transition without downgrading newer clearedAt/clearedSessionId
+                    const pClearTs = parseTs(prevTable?.clearedAt);
+                    const rClearTs = parseTs(cleanRemote.clearedAt) || parseTs(cleanRemote.updatedAt);
+                    const keepPrevClearMeta = Boolean(prevTable && prevItems.length === 0 && pClearTs > 0 && pClearTs >= rClearTs);
                     mergedTable = {
                         items: [],
-                        status: (newStatus === 'cleared' || newStatus === 'available') ? 'empty' : (newStatus || 'empty'),
+                        status: (newStatus === 'cleared' || newStatus === 'available' || newStatus === 'billed') ? 'empty' : (newStatus || 'empty'),
+                        occupied: false,
                         savedTime: null,
                         lastReminder: null,
                         kotPrintedMap: {},
@@ -4757,15 +4997,27 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                         lastAddonItemName: '',
                         readyForBillingTime: null,
                         readyForBillingBy: null,
-                        lastOrderId: cleanRemote.lastOrderId ?? null,
-                        clearedAt: cleanRemote.clearedAt || cleanRemote.updatedAt || Date.now(),
-                        updatedAt: cleanRemote.updatedAt || Date.now()
+                        tableSessionId: null,
+                        orderId: null,
+                        clearedSessionId: keepPrevClearMeta
+                            ? (prevTable.clearedSessionId ?? cleanRemote.clearedSessionId ?? null)
+                            : (cleanRemote.clearedSessionId ?? prevTable?.tableSessionId ?? prevTable?.orderId ?? prevTable?.clearedSessionId ?? null),
+                        lastOrderId: keepPrevClearMeta
+                            ? (prevTable.lastOrderId ?? cleanRemote.lastOrderId ?? null)
+                            : (cleanRemote.lastOrderId ?? prevTable?.lastOrderId ?? null),
+                        clearedAt: keepPrevClearMeta ? prevTable.clearedAt : (cleanRemote.clearedAt || cleanRemote.updatedAt || Date.now()),
+                        updatedAt: keepPrevClearMeta ? Math.max(parseTs(prevTable.updatedAt), parseTs(cleanRemote.updatedAt)) || prevTable.clearedAt : (cleanRemote.updatedAt || Date.now())
                     };
                     if (cleanRemote.name || prevTable?.name) mergedTable.name = cleanRemote.name || prevTable.name;
                 } else {
                     mergedTable = prevTable
                         ? (useLocalAsBase ? { ...cleanRemote, ...prevTable } : { ...prevTable, ...cleanRemote })
                         : { ...cleanRemote };
+                    mergedTable.clearedAt = null;
+                    mergedTable.clearedSessionId = null;
+                    if (localClearedTs > 0 && parseTs(mergedTable.updatedAt) <= localClearedTs) {
+                        mergedTable.updatedAt = localClearedTs + 1;
+                    }
                     const baseItems = useLocalAsBase ? prevItems : remoteItems;
                     const otherItems = useLocalAsBase ? remoteItems : prevItems;
                     const allowConcurrentUnion = (lTime === 0 || rTime === 0 || Math.abs(lTime - rTime) <= 60000);
@@ -5526,6 +5778,7 @@ function resetBackendSyncQueues() {
     followUpBackendSyncByStore = {};
     if (typeof window !== 'undefined') {
         window._syncQueueGenByStore = {};
+        window._cloudQuotaFallbackActive = false;
     }
 }
 if (typeof window !== 'undefined') {
@@ -5759,17 +6012,31 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
         const prev = (baseObj && typeof baseObj === 'object') ? baseObj : {};
         const next = (incomingObj && typeof incomingObj === 'object') ? incomingObj : {};
         const merged = { ...prev, ...next, storeCode: targetCode };
-        // Deep-merge partial table, stock, & history deltas so coalescing never drops earlier queued bills or items
-        if (prev.tables && typeof prev.tables === 'object' && next.tables && typeof next.tables === 'object') {
+        // Deep-merge & sanitize partial table, stock, & history deltas using session-aware LWW so coalescing
+        // NEVER overwrites a checkout clear with pre-checkout items, drops queued bills, or passes unsafe keys.
+        if ((prev.tables && typeof prev.tables === 'object') || (next.tables && typeof next.tables === 'object')) {
             const safeTables = {};
-            for (const [k, v] of Object.entries(prev.tables)) { if (_isSafeSyncKey(k)) safeTables[k] = v; }
-            for (const [k, v] of Object.entries(next.tables)) { if (_isSafeSyncKey(k)) safeTables[k] = v; }
+            if (prev.tables && typeof prev.tables === 'object') {
+                for (const [k, v] of Object.entries(prev.tables)) { if (_isSafeClientTableId(k)) safeTables[k] = v; }
+            }
+            if (next.tables && typeof next.tables === 'object') {
+                for (const [k, v] of Object.entries(next.tables)) {
+                    if (!_isSafeClientTableId(k)) continue;
+                    safeTables[k] = (safeTables[k] !== undefined)
+                        ? _mergePendingTableEntry(safeTables[k], v)
+                        : v;
+                }
+            }
             merged.tables = safeTables;
         }
-        if (prev.stockUpdates && typeof prev.stockUpdates === 'object' && next.stockUpdates && typeof next.stockUpdates === 'object') {
+        if ((prev.stockUpdates && typeof prev.stockUpdates === 'object') || (next.stockUpdates && typeof next.stockUpdates === 'object')) {
             const safeUpdates = {};
-            for (const [k, v] of Object.entries(prev.stockUpdates)) { if (_isSafeSyncKey(k)) safeUpdates[k] = v; }
-            for (const [k, v] of Object.entries(next.stockUpdates)) { if (_isSafeSyncKey(k)) safeUpdates[k] = v; }
+            if (prev.stockUpdates && typeof prev.stockUpdates === 'object') {
+                for (const [k, v] of Object.entries(prev.stockUpdates)) { if (_isSafeSyncKey(k)) safeUpdates[k] = v; }
+            }
+            if (next.stockUpdates && typeof next.stockUpdates === 'object') {
+                for (const [k, v] of Object.entries(next.stockUpdates)) { if (_isSafeSyncKey(k)) safeUpdates[k] = v; }
+            }
             merged.stockUpdates = safeUpdates;
         }
         if (prev.stockDeltas && typeof prev.stockDeltas === 'object' && next.stockDeltas && typeof next.stockDeltas === 'object') {
@@ -5812,7 +6079,26 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
             for (const [tId, qTbl] of Object.entries(nextQ.tables)) {
                 if (!_isSafeSyncKey(tId)) continue;
                 const cTbl = committedPayload.tables[tId];
-                if (!cTbl || (Number(qTbl?.updatedAt || 0) > Number(cTbl?.updatedAt || 0))) {
+                if (!cTbl) {
+                    remainingTables[tId] = qTbl;
+                    continue;
+                }
+                const qTs = Math.max(_parseClientTableTs(qTbl?.updatedAt), _parseClientTableTs(qTbl?.clearedAt), _parseClientTableTs(qTbl?.savedTime));
+                const cTs = Math.max(_parseClientTableTs(cTbl?.updatedAt), _parseClientTableTs(cTbl?.clearedAt), _parseClientTableTs(cTbl?.savedTime));
+                const qIsClear = _isClientTableReset(qTbl);
+                const cIsClear = _isClientTableReset(cTbl);
+                const qHasSameOrNewerClear = Boolean(qIsClear && !cIsClear && qTs >= cTs);
+                const qDistinctClearMeta = Boolean(
+                    qIsClear &&
+                    ((qTbl?.clearedSessionId && qTbl.clearedSessionId !== cTbl?.clearedSessionId) ||
+                      (qTbl?.lastOrderId && qTbl.lastOrderId !== cTbl?.lastOrderId))
+                );
+                const qDistinctActiveSession = Boolean(
+                    !qIsClear &&
+                    qTbl?.tableSessionId &&
+                    qTbl.tableSessionId !== cTbl?.tableSessionId
+                );
+                if (qTs > cTs || qHasSameOrNewerClear || qDistinctClearMeta || qDistinctActiveSession) {
                     remainingTables[tId] = qTbl;
                 }
             }
@@ -6166,6 +6452,9 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
                 }
                 if (respJson && respJson.success === false) {
                     throw new Error(respJson.error || 'Sync rejected by server');
+                }
+                if (typeof window !== 'undefined') {
+                    window._cloudQuotaFallbackActive = Boolean(respJson && respJson.quotaFallback === true);
                 }
                 lastCloudSyncTime = Date.now();
                 setCloudSyncStatus('synced', 'Real-Time Synced');
@@ -6879,11 +7168,12 @@ function persistTables(options = {}) {
             const curHash = _computeTableSyncHash(tbl);
 
             if (!hasItems && prevState && prevState.hasItems) {
-                tbl.clearedAt = nowTs;
-                tbl.updatedAt = nowTs;
+                const monoClearTs = Math.max(nowTs, _parseClientTableTs(tbl.clearedAt), _parseClientTableTs(tbl.updatedAt));
+                tbl.clearedAt = monoClearTs;
+                tbl.updatedAt = monoClearTs;
                 hasClearedOrStatusChange = true;
             } else if (hasItems && (!prevState || prevState.hash !== curHash)) {
-                tbl.updatedAt = nowTs;
+                tbl.updatedAt = Math.max(nowTs, _parseClientTableTs(tbl.updatedAt));
             }
 
             const finalHash = _computeTableSyncHash(tbl);
@@ -6958,10 +7248,14 @@ window.persistTables = persistTables;
  * @returns {boolean}
  */
 function canManageTableStatus(staff) {
+    if (typeof window !== 'undefined' && window.isTerminalLocked === true) return false;
     const s = staff || (typeof currentStaff !== 'undefined' ? currentStaff : null) || (typeof window !== 'undefined' ? window.currentStaff : null);
-    if (!s || !s.role) return true; // Default allow in single-user demo mode
+    if (!s || !s.role) {
+        const isAuthMode = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'authenticated');
+        return !isAuthMode; // Allow unstaffed fallback only in explicit single-user demo mode
+    }
     const role = String(s.role).trim().toLowerCase();
-    return role === 'admin' || role === 'cashier' || role === 'manager';
+    return role === 'admin' || role === 'owner' || role === 'superadmin' || role === 'cashier' || role === 'manager';
 }
 window.canManageTableStatus = canManageTableStatus;
 
@@ -6972,12 +7266,14 @@ window.canManageTableStatus = canManageTableStatus;
  * @param {object} tableData
  */
 function broadcastTableDelta(tableId, tableData) {
-    if (!tableId || !tableData) return;
+    if (tableId === undefined || tableId === null || !tableData) return;
     const tId = String(tableId);
+    if (!_isSafeClientTableId(tId)) return;
 
     if (!tablesInfo || typeof tablesInfo !== 'object') tablesInfo = {};
-    const nowTs = Date.now();
-    tablesInfo[tId] = { ...(tablesInfo[tId] || {}), ...tableData, updatedAt: nowTs };
+    const existingTbl = Object.prototype.hasOwnProperty.call(tablesInfo, tId) ? tablesInfo[tId] : null;
+    const nowTs = Math.max(Date.now(), _parseClientTableTs(existingTbl?.updatedAt) + 1);
+    tablesInfo[tId] = { ...(existingTbl || {}), ...tableData, updatedAt: nowTs };
     window.tablesInfo = tablesInfo;
 
     // 1. Local IndexedDB & delta hash tracking
@@ -7058,12 +7354,21 @@ function updateTableStatus(tableId, newStatus, options = {}) {
     }
 
     const tId = String(tableId);
+    if (!_isSafeClientTableId(tId)) return false;
     if (!tablesInfo || typeof tablesInfo !== 'object') tablesInfo = {};
-    const cur = tablesInfo[tId] || { items: [] };
-    cur.status = newStatus;
-    cur.updatedAt = Date.now();
+    const existingCur = Object.prototype.hasOwnProperty.call(tablesInfo, tId) ? tablesInfo[tId] : null;
+    const nowStatusTs = Math.max(Date.now(), _parseClientTableTs(existingCur?.updatedAt) + 1);
+    const cur = { ...(existingCur || { items: [] }), status: newStatus, updatedAt: nowStatusTs };
     if (newStatus === 'empty' || newStatus === 'vacant') {
-        cur.clearedAt = Date.now();
+        const prevSess = _normalizeClientSessionId(cur.tableSessionId) || _normalizeClientSessionId(cur.orderId) || _normalizeClientSessionId(cur.clearedSessionId) || null;
+        cur.items = [];
+        cur.occupied = false;
+        cur.savedTime = null;
+        cur.kotPrintedMap = {};
+        cur.tableSessionId = null;
+        cur.orderId = null;
+        cur.clearedSessionId = prevSess;
+        cur.clearedAt = nowStatusTs;
     }
     broadcastTableDelta(tId, cur);
     if (typeof showToast === 'function' && !options.silent) {
@@ -7546,7 +7851,23 @@ async function persistCheckoutPacket({ tableId = null, tableData = null, newOrde
             const existingKey = Object.keys(qMap).find(k => String(qMap[k]?.storeCode || k).trim().toUpperCase() === String(sc).trim().toUpperCase()) || sc;
             const prev = (qMap[existingKey] && typeof qMap[existingKey] === 'object') ? qMap[existingKey] : {};
             const mergedPacket = { ...prev, ...packet, storeCode: sc };
-            if (prev.tables && packet.tables) mergedPacket.tables = { ...prev.tables, ...packet.tables };
+            if ((prev.tables && typeof prev.tables === 'object') || (packet.tables && typeof packet.tables === 'object')) {
+                const safeMergedTables = {};
+                if (prev.tables && typeof prev.tables === 'object') {
+                    for (const [tKey, tVal] of Object.entries(prev.tables)) {
+                        if (_isSafeClientTableId(tKey)) safeMergedTables[tKey] = tVal;
+                    }
+                }
+                if (packet.tables && typeof packet.tables === 'object') {
+                    for (const [tKey, tVal] of Object.entries(packet.tables)) {
+                        if (!_isSafeClientTableId(tKey)) continue;
+                        safeMergedTables[tKey] = (safeMergedTables[tKey] !== undefined)
+                            ? _mergePendingTableEntry(safeMergedTables[tKey], tVal)
+                            : tVal;
+                    }
+                }
+                mergedPacket.tables = safeMergedTables;
+            }
             if (prev.stockUpdates && packet.stockUpdates) mergedPacket.stockUpdates = { ...prev.stockUpdates, ...packet.stockUpdates };
             if (prev.stockDeltas && packet.stockDeltas) {
                 const combinedDeltas = {};
@@ -7577,15 +7898,43 @@ async function persistCheckoutPacket({ tableId = null, tableData = null, newOrde
             }
             qMap[existingKey] = mergedPacket;
             writeOfflineSyncQueueMap(qMap);
+            // Also reconcile ONLY tables (and drop stale buffered kots) in pendingBackendSyncByStore[normScKey]
+            // so a pre-checkout buffered occupied table NEVER overwrites this checkout clear on follow-up,
+            // while NEVER duplicating stockDeltas or history (which already live in qMap and would double-deduct!).
+            const normScKey = _normalizeSyncStoreKey(sc);
+            if (pendingBackendSyncByStore && pendingBackendSyncByStore[normScKey] && typeof pendingBackendSyncByStore[normScKey] === 'object') {
+                const pendBucket = pendingBackendSyncByStore[normScKey];
+                const nextPend = { ...pendBucket, storeCode: sc };
+                if (packet.tables && typeof packet.tables === 'object' && pendBucket.tables && typeof pendBucket.tables === 'object') {
+                    const nextPendTables = {};
+                    for (const [tKey, tVal] of Object.entries(pendBucket.tables)) {
+                        if (_isSafeClientTableId(tKey)) nextPendTables[tKey] = tVal;
+                    }
+                    for (const [tKey, tVal] of Object.entries(packet.tables)) {
+                        if (!_isSafeClientTableId(tKey)) continue;
+                        if (nextPendTables[tKey] !== undefined) {
+                            nextPendTables[tKey] = _mergePendingTableEntry(nextPendTables[tKey], tVal);
+                        }
+                    }
+                    nextPend.tables = nextPendTables;
+                }
+                if (Array.isArray(packet.kots) && nextPend.kots !== undefined) {
+                    delete nextPend.kots;
+                }
+                pendingBackendSyncByStore[normScKey] = nextPend;
+            }
             // Bump per-store queue generation so any concurrently in-flight POST /api/sync/store-data
             // subtracts only its own committed payload instead of wiping newly persisted checkout packets.
             if (typeof window !== 'undefined') {
-                const normScKey = _normalizeSyncStoreKey(sc);
                 window._syncQueueGenByStore = window._syncQueueGenByStore || {};
                 window._syncQueueGenByStore[normScKey] = (window._syncQueueGenByStore[normScKey] || 0) + 1;
             }
         }
-    } catch (_) {}
+    } catch (chkQueueErr) {
+        if (typeof console !== 'undefined' && console.warn) {
+            console.warn('[CHECKOUT QUEUE] Failed to stage checkout packet in local queue:', chkQueueErr?.message || chkQueueErr);
+        }
+    }
 
     if (typeof dispatchBackendStoreSync === 'function') {
         const syncOk = await dispatchBackendStoreSync(packet, true, { fromQueue: true });
@@ -8398,7 +8747,10 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
         }
 
         // Skip redundant root getDoc / REST pull when Firestore realtime listeners for this station are healthy
+        // (unless server is actively in Firestore 429 quotaFallback mode, where REST serves fresher Blobs state!)
+        const isQuotaFallbackActive = Boolean(typeof window !== 'undefined' && window._cloudQuotaFallbackActive === true);
         const hasHealthyRealtimeListeners = Boolean(
+            !isQuotaFallbackActive &&
             (!options || !options.forceFull) &&
             (typeof firestoreUnsubscribe === 'function' || (typeof firestoreTablesUnsubscribe === 'function' && typeof firestoreInventoryStockUnsubscribe === 'function')) &&
             (typeof _hasPendingOfflineQueueForBgSync !== 'function' || !_hasPendingOfflineQueueForBgSync()) &&
@@ -8415,7 +8767,7 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
         if (activeToken) reqHeaders['Authorization'] = 'Bearer ' + activeToken;
         if (storeCode) reqHeaders['x-store-code'] = storeCode;
 
-        if (window.firestoreDB && window.firestoreDoc && window.firestoreGetDoc && window.auth && window.auth.currentUser) {
+        if (!isQuotaFallbackActive && window.firestoreDB && window.firestoreDoc && window.firestoreGetDoc && window.auth && window.auth.currentUser) {
             try {
                 const collectionName = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(storeCode) : 'shops';
                 const docRef = window.firestoreDoc(window.firestoreDB, collectionName, storeCode);
@@ -8467,6 +8819,9 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
                     _bgHealthCheckBackoffCount = 0;
                     _bgHealthCheckBackoffUntil = 0;
                     data = await res.json();
+                    if (typeof window !== 'undefined' && data && typeof data._quotaFallbackActive === 'boolean') {
+                        window._cloudQuotaFallbackActive = data._quotaFallbackActive;
+                    }
                 }
             } catch (restErr) {
             } finally {
@@ -8573,6 +8928,9 @@ function _hasPendingOfflineQueueForBgSync() {
 }
 
 function _getBackgroundSyncInterval() {
+    if (typeof window !== 'undefined' && window._cloudQuotaFallbackActive === true) {
+        return SYNC_ACTIVE_INTERVAL;
+    }
     const hasRealtime = Boolean(
         (typeof firestoreInvoicesUnsubscribe === 'function' || typeof firestoreTablesUnsubscribe === 'function' || typeof firestoreUnsubscribe === 'function') &&
         !_hasPendingOfflineQueueForBgSync()

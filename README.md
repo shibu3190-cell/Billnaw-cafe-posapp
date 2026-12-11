@@ -71,7 +71,7 @@ All store data syncs automatically across terminals and devices using Google Clo
 | Collection Path | Purpose |
 | :--- | :--- |
 | `/shops/{shopId}` (Root Doc) | Store profile (name, logo, address, phone, FSSAI, GSTIN, UPI ID), `menu`, `categories`, `menuVersion`, `deletedMenuIds`, `customers`, `expenses`, `khata`, tax settings, and subscription status (`ACTIVE`, `PAUSED`, `RESUMED`, `REVOKED`). |
-| `/shops/{shopId}/tables/{tableId}` | Real-time dine-in table states (`T1`, `T2`, ...), occupied item lists, Delta-KOT print counters (`kotPrintedMap`), `addonAddedAt` glow telemetry, and `clearedAt` LWW guards. |
+| `/shops/{shopId}/tables/{tableId}` | Real-time dine-in table states (`T1`, `T2`, ...), occupied item lists, session-aware LWW tokens (`tableSessionId`, `clearedSessionId`, `clearedAt`), Delta-KOT print counters (`kotPrintedMap`), and `addonAddedAt` glow telemetry. |
 | `/shops/{shopId}/invoices/{invId}` | Immutable settled customer tax invoices (audit-logged `PAID -> VOID` transition; physical deletion forbidden). |
 | `/shops/{shopId}/reports/{date}` | Pre-aggregated daily Z-report summaries (`YYYY-MM-DD`) and role-redacted Cashier Today Shift Summaries. |
 | `/shops/{shopId}/inventory_stock/levels` | High-frequency POS stock levels updated via Firestore `updateTime` CAS retries without triggering menu re-downloads. |
