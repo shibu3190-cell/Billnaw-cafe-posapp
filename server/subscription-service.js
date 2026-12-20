@@ -9,8 +9,8 @@ import { normalizeEmail, isValidEmail, generateStoreCode } from './auth-service.
 import { getFirestoreAuthHeaders, getStoreCollectionName } from './sync-service.js';
 import { getDbClient } from '../src/core/db-client.js';
 
-const isServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
-const DATA_DIR = isServerless ? '/tmp' : path.resolve(process.cwd(), 'data');
+const isServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT || process.env.K_SERVICE || process.env.K_REVISION);
+const DATA_DIR = process.env.DATA_DIR || (isServerless ? '/tmp' : path.resolve(process.cwd(), 'data'));
 const AUTH_FILE = path.join(DATA_DIR, 'auth_store.json');
 
 // In-memory subscription map: shopId -> subscription & email -> subscription

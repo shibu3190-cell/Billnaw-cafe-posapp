@@ -49,7 +49,7 @@ function getDeviceHmacSecret() {
   if (configured.length > 0 && configured.length < 16) {
     throw new HttpsError('internal', 'Server misconfiguration: DEVICE_TOKEN_SECRET must be at least 16 characters.');
   }
-  const isProd = Boolean((process.env.NETLIFY || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
+  const isProd = Boolean((process.env.NETLIFY || process.env.K_SERVICE || process.env.K_REVISION || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
   if (isProd) {
     throw new HttpsError('internal', 'Server misconfiguration: DEVICE_TOKEN_SECRET environment variable must be set in production.');
   }

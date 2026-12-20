@@ -6,8 +6,10 @@ import path from 'path';
 import crypto from 'crypto';
 import { CONFIG } from './config.js';
 
-const isServerlessEnv = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
-const STORE_CACHE_FILE = path.join(isServerlessEnv ? '/tmp' : path.resolve(process.cwd(), 'data'), 'stores_state_cache.json');
+const isNetlifyEnv = Boolean(process.env.NETLIFY);
+const isCloudRunEnv = Boolean(process.env.K_SERVICE || process.env.K_REVISION);
+const isServerlessEnv = Boolean(isNetlifyEnv || isCloudRunEnv || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
+const STORE_CACHE_FILE = path.join(process.env.DATA_DIR || (isServerlessEnv ? '/tmp' : path.resolve(process.cwd(), 'data')), 'stores_state_cache.json');
 const serverStoreMemoryCache = new Map();
 const _storeCacheWriteLocks = new Map();
 export const MAX_ROOT_HISTORY_COUNT = 50;
@@ -185,6 +187,7 @@ export function sanitizeStaffForTenant(storeCode, data) {
 }
 
 async function getNetlifyBlobStore() {
+  if (!isNetlifyEnv) return null;
   try {
     const blobs = await import('@netlify/blobs');
     if (blobs && typeof blobs.getStore === 'function') {
@@ -204,13 +207,15 @@ async function getNetlifyBlobStore() {
 export function getStoreCacheAdapter() {
   if (_customStoreCacheAdapter) return _customStoreCacheAdapter;
   return {
-    name: isServerlessEnv ? 'netlify-blobs-strong' : 'local-memory-disk',
+    name: isNetlifyEnv ? 'netlify-blobs-strong' : (isCloudRunEnv ? 'cloudrun-memory-tmp' : 'local-memory-disk'),
     async get(code) {
+      if (!isNetlifyEnv) return null;
       const blobStore = await getNetlifyBlobStore();
       if (!blobStore) return null;
       return await blobStore.get(code, { type: 'json' });
     },
     async set(code, state) {
+      if (!isNetlifyEnv) return false;
       const blobStore = await getNetlifyBlobStore();
       if (!blobStore) return false;
       await blobStore.setJSON(code, state);

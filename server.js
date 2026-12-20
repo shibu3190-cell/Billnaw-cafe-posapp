@@ -68,6 +68,7 @@ import {
   computeSlidingTokenRefreshes,
   resolveAndValidateNetworkPrinterTarget,
   validateGoogleSheetsWebhookUrl,
+  verifyAdminSecretHeader,
   isProductionRuntime
 } from './server/auth-service.js';
 import { getShopSubscription, updateShopSubscription, validateSubscriptionTransition } from './server/subscription-service.js';
@@ -149,9 +150,17 @@ process.on('uncaughtException', (err, origin) => {
 });
 
 // Persistent Disk Storage for Food Images & Offloaded Reports (reports stored outside public /uploads)
-const uploadsDir = path.join(__dirname, 'uploads');
+const isCloudRunOrServerless = Boolean(
+  process.env.NETLIFY ||
+  process.env.AWS_LAMBDA_FUNCTION_NAME ||
+  process.env.LAMBDA_TASK_ROOT ||
+  process.env.K_SERVICE ||
+  process.env.K_REVISION
+);
+const RUNTIME_DATA_DIR = process.env.DATA_DIR || (isCloudRunOrServerless ? '/tmp/billnaw' : __dirname);
+const uploadsDir = path.join(RUNTIME_DATA_DIR, 'uploads');
 const uploadsFoodImagesDir = path.join(uploadsDir, 'food-images');
-const uploadsReportsDir = path.resolve(__dirname, 'data', 'reports');
+const uploadsReportsDir = path.resolve(RUNTIME_DATA_DIR, 'data', 'reports');
 try {
   fs.mkdirSync(uploadsFoodImagesDir, { recursive: true });
   fs.mkdirSync(uploadsReportsDir, { recursive: true });
@@ -159,8 +168,47 @@ try {
   console.warn('[Storage] Could not create uploads directories:', e.message);
 }
 
+let isShuttingDown = false;
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
+
+function _timingSafeSecretEqual(candidate, expected) {
+  if (!candidate || !expected || typeof candidate !== 'string' || typeof expected !== 'string') return false;
+  const hashA = crypto.createHash('sha256').update(candidate).digest();
+  const hashB = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function hasValidOriginProxySecret(req) {
+  const expected = String(process.env.ORIGIN_PROXY_SECRET || '').trim();
+  if (!expected) return false;
+  const provided = String(req.headers['x-proxy-secret'] || '').trim();
+  return _timingSafeSecretEqual(provided, expected);
+}
+
+function _isValidSingleIp(rawIp) {
+  if (!rawIp || typeof rawIp !== 'string') return false;
+  const clean = rawIp.trim().replace(/^::ffff:/i, '');
+  return net.isIP(clean) !== 0;
+}
+
+function resolveTrustedClientIp(req) {
+  // Behind Cloudflare Pages Function -> Cloud Run GFE (2 proxy hops), trust the
+  // Cloudflare-injected client IP ONLY when X-Proxy-Secret matches ORIGIN_PROXY_SECRET.
+  // Never trust arbitrary client-supplied X-Forwarded-For on direct *.run.app calls.
+  if (hasValidOriginProxySecret(req)) {
+    const rawXff = String(req.headers['x-forwarded-for'] || '');
+    const parts = rawXff.split(',').map(s => s.trim()).filter(Boolean);
+    if (parts.length >= 1 && _isValidSingleIp(parts[0])) {
+      return parts[0].replace(/^::ffff:/i, '');
+    }
+  }
+  const expressIp = String(req.ip || '').trim();
+  if (expressIp) return expressIp.replace(/^::ffff:/i, '');
+  const sockIp = String(req.socket?.remoteAddress || '').trim();
+  return sockIp ? sockIp.replace(/^::ffff:/i, '') : 'client';
+}
 
 // Explicit CORS Allowlist Middleware (Cloud Run + Cloudflare Pages + Capacitor APK ready)
 function isAllowedCorsOrigin(origin) {
@@ -172,7 +220,14 @@ function isAllowedCorsOrigin(origin) {
     .filter(Boolean);
   if (envOrigins.includes(cleanOrigin)) return true;
 
-  const siteOrigins = [process.env.PUBLIC_ORIGIN, process.env.NETLIFY_SITE_URL, process.env.URL, process.env.DEPLOY_PRIME_URL]
+  const siteOrigins = [
+    process.env.PUBLIC_ORIGIN,
+    process.env.PAGES_SITE_URL,
+    process.env.CLOUDFLARE_PAGES_URL,
+    process.env.NETLIFY_SITE_URL,
+    process.env.URL,
+    process.env.DEPLOY_PRIME_URL
+  ]
     .map(s => String(s || '').trim().replace(/\/+$/, ''))
     .filter(Boolean);
   if (siteOrigins.includes(cleanOrigin)) return true;
@@ -180,11 +235,14 @@ function isAllowedCorsOrigin(origin) {
   try {
     const parsed = new URL(cleanOrigin);
     const host = parsed.hostname.toLowerCase();
-    // Allow Capacitor native shell origins and local development
-    if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && (host === 'localhost' || host === '127.0.0.1')) {
+    // Allow Capacitor native shell origins always; allow plain http://localhost only outside production
+    if (parsed.protocol === 'capacitor:' && host === 'localhost') {
       return true;
     }
-    if (parsed.protocol === 'capacitor:' && host === 'localhost') {
+    if (parsed.protocol === 'https:' && (host === 'localhost' || host === '127.0.0.1')) {
+      return true;
+    }
+    if (!isProductionRuntime() && parsed.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1')) {
       return true;
     }
     // Allow official Billnaw hosted Netlify / Cloudflare Pages origins
@@ -199,16 +257,38 @@ app.use((req, res, next) => {
   const origin = req.headers.origin;
   if (origin && isAllowedCorsOrigin(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, x-shop-id, x-shop-email, x-store-code, x-auth-token, x-staff-token, x-staff-role, x-staff-id, x-session-token, x-gemini-api-key, x-api-key, x-admin-secret');
-    res.setHeader('Access-Control-Expose-Headers', 'x-refreshed-token, x-refreshed-staff-token, x-staff-token-invalid, Authorization, Content-Type');
+    res.vary('Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, If-None-Match, Cache-Control, Pragma, x-shop-id, x-shop-email, x-store-code, x-client-id, x-auth-token, x-staff-token, x-staff-role, x-staff-id, x-session-token, x-gemini-api-key, x-api-key, x-admin-secret');
+    res.setHeader('Access-Control-Expose-Headers', 'x-refreshed-token, x-refreshed-staff-token, x-staff-token-invalid, ETag, Retry-After, Authorization, Content-Type');
   }
   if (req.method === 'OPTIONS') {
     if (origin && !isAllowedCorsOrigin(origin)) {
       return res.status(403).json({ success: false, error: 'CORS origin not allowed.' });
     }
+    res.setHeader('Access-Control-Max-Age', '86400');
     return res.status(204).end();
+  }
+  next();
+});
+
+function sendSafe500(res, err, fallbackMessage = 'Internal Server Error') {
+  if (err) {
+    console.error(`[API 500] ${fallbackMessage}:`, err?.message || err);
+  }
+  const safeError = isProductionRuntime()
+    ? fallbackMessage
+    : ((err && err.message) ? err.message : fallbackMessage);
+  return res.status(500).json({ success: false, error: safeError });
+}
+
+// Optional strict origin-proxy enforcement for post-cutover Cloud Run lockdown
+app.use('/api', (req, res, next) => {
+  if (String(process.env.ENFORCE_ORIGIN_PROXY_SECRET || '').trim().toLowerCase() !== 'true') return next();
+  const cleanApiPath = String(req.path || '').toLowerCase();
+  if (cleanApiPath === '/health' || cleanApiPath === '/version') return next();
+  if (!hasValidOriginProxySecret(req)) {
+    return res.status(403).json({ success: false, error: 'Direct origin access forbidden.' });
   }
   next();
 });
@@ -216,9 +296,13 @@ app.use((req, res, next) => {
 // Security Headers Middleware
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('X-XSS-Protection', '1; mode=block');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (isProductionRuntime()) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 });
 
@@ -236,9 +320,14 @@ app.use((req, res, next) => {
   if (
     decodedPath.includes('\0') ||
     decodedPath.includes('\\') ||
+    /[\x00-\x1f\x7f]/.test(rawTarget) ||
+    /[\x00-\x1f\x7f]/.test(decodedPath) ||
     rawTarget.includes('..') ||
     lowerRaw.includes('%2e') ||
+    lowerRaw.includes('%2f') ||
     lowerRaw.includes('%5c') ||
+    lowerRaw.includes('%25') ||
+    lowerRaw.includes('%00') ||
     decodedPath.includes('..')
   ) {
     return res.status(403).json({ error: 'Access forbidden: Protected system resource' });
@@ -252,6 +341,10 @@ app.use((req, res, next) => {
     normPath.startsWith('/scratch') ||
     normPath.startsWith('/scripts') ||
     normPath.startsWith('/netlify') ||
+    normPath.startsWith('/functions') ||
+    normPath.startsWith('/deploy') ||
+    normPath.startsWith('/docs') ||
+    normPath.startsWith('/design-system') ||
     normPath.startsWith('/node_modules') ||
     normPath.startsWith('/uploads/reports') ||
     normPath.startsWith('/.') ||
@@ -259,9 +352,19 @@ app.use((req, res, next) => {
     normPath === '/package-lock.json' ||
     normPath === '/capacitor.config.json' ||
     normPath === '/firebase.json' ||
+    normPath === '/firebase-applet-config.json' ||
+    normPath === '/firebase-blueprint.json' ||
     normPath === '/firestore.rules' ||
     normPath === '/firestore.indexes.json' ||
+    normPath === '/storage.rules' ||
+    normPath === '/metadata.json' ||
+    normPath === '/theme.palette.suggested.json' ||
     normPath === '/netlify.toml' ||
+    normPath === '/wrangler.toml' ||
+    normPath === '/_redirects' ||
+    normPath === '/_headers' ||
+    normPath === '/_routes.json' ||
+    normPath === '/dockerfile' ||
     normPath.endsWith('.cjs') ||
     normPath.endsWith('.md') ||
     normPath.includes('auth_store') ||
@@ -337,15 +440,34 @@ function guardRoute(req, res, options = {}) {
 }
 
 app.get('/api/health', (req, res) => {
+  if (isShuttingDown) {
+    return res.status(503).json({ status: 'shutting_down', version: APP_VERSION });
+  }
   const showDiag = process.env.NODE_ENV === 'test' || process.env.NODE_ENV === 'development';
+  const showRuntimeDetails = showDiag || verifyAdminSecretHeader(req.headers['x-admin-secret']);
   const payload = {
     status: 'ok',
-    version: APP_VERSION,
-    buildTime: APP_BUILD_TIMESTAMP,
-    serverTime: new Date().toISOString(),
-    geminiConfigured: Boolean(CONFIG.gemini.apiKey),
-    sheetsConfigured: Boolean(CONFIG.sheets.defaultWebhookUrl)
+    version: APP_VERSION
   };
+  if (showRuntimeDetails) {
+    const runtime = (process.env.K_SERVICE || process.env.K_REVISION)
+      ? 'cloud-run'
+      : (process.env.NETLIFY ? 'netlify' : 'node');
+    const isApiOnly = process.env.API_ONLY === 'true' || (runtime === 'cloud-run' && process.env.SERVE_STATIC !== 'true');
+    payload.buildTime = APP_BUILD_TIMESTAMP;
+    payload.serverTime = new Date().toISOString();
+    payload.runtime = runtime;
+    payload.service = process.env.K_SERVICE || null;
+    payload.revision = process.env.K_REVISION || null;
+    payload.uptimeSec = Math.floor(process.uptime());
+    payload.apiOnly = isApiOnly;
+    payload.storageMode = isCloudRunOrServerless ? 'tmp-ephemeral' : 'local-disk';
+    payload.netlifyBlobsEnabled = Boolean(process.env.NETLIFY);
+    payload.jwtSecretConfigured = CONFIG.jwtSecret.length >= 16;
+    payload.firebaseAuthConfigured = Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || (process.env.FIREBASE_CLIENT_EMAIL && process.env.FIREBASE_PRIVATE_KEY));
+    payload.geminiConfigured = Boolean(CONFIG.gemini.apiKey);
+    payload.sheetsConfigured = Boolean(CONFIG.sheets.defaultWebhookUrl);
+  }
   if (showDiag) {
     payload.geminiKeySource = process.env.GEMINI_API_KEY2 ? 'GEMINI_API_KEY2 (primary)' : (process.env.GEMINI_API_KEY ? 'GEMINI_API_KEY (fallback)' : 'none');
     payload.firestoreDb = CONFIG.firebase.firestoreDatabaseId;
@@ -359,7 +481,7 @@ app.get('/api/config/client', (req, res) => {
     const config = getPublicClientConfig();
     res.json(config);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendSafe500(res, err, 'Failed to load client config');
   }
 });
 
@@ -380,7 +502,7 @@ app.get('/api/ai/quota', async (req, res) => {
     }
     res.json(quota);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    sendSafe500(res, err, 'Failed to load AI quota');
   }
 });
 
@@ -435,7 +557,7 @@ app.post('/api/admin/client-quota', async (req, res) => {
       quota: updatedQuota
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendSafe500(res, err, 'Failed to update client quota');
   }
 });
 
@@ -450,7 +572,7 @@ app.post('/api/admin/clear-cache', (req, res) => {
     clearGeminiCaches();
     res.json({ success: true, message: 'All server memory & verification caches cleared successfully.' });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendSafe500(res, err, 'Failed to clear caches');
   }
 });
 
@@ -809,13 +931,14 @@ app.post('/api/food-images/generate', async (req, res) => {
     const auth = guardRoute(req, res, { requiredPermission: 'manage_menu' });
     if (!auth) return;
 
-    const clientIp = req.ip || req.socket?.remoteAddress || '127.0.0.1';
+    const clientIp = resolveTrustedClientIp(req);
     const clientId = normalizeShopId(auth.storeCode);
     const rateLimitKey = `${clientIp}_${clientId}`;
 
     // 1. Rate Limiting (5-second cooldown and 20/hr burst limit)
     const rateLimit = checkFoodImageRateLimit(rateLimitKey);
     if (!rateLimit.allowed) {
+      if (rateLimit.retryAfter) res.setHeader('Retry-After', String(rateLimit.retryAfter));
       return res.status(429).json({
         success: false,
         error: rateLimit.message,
@@ -1017,16 +1140,22 @@ app.post('/api/food-images/save', (req, res) => {
     const safeDishId = String(dishId).replace(/[^a-zA-Z0-9_-]/g, '_').substring(0, 32) || 'dish';
     const now = Date.now();
     const filename = `${safeDishId}_${now}.${detected.ext}`;
-    const targetPath = path.join(uploadsFoodImagesDir, filename);
 
-    fs.writeFileSync(targetPath, buffer);
-
-    const relativeUrl = `/uploads/food-images/${filename}`;
+    // On Cloud Run / serverless, /tmp is ephemeral and Cloudflare Pages proxies strictly /api/* (not /uploads/*).
+    // Return a data URL (matching netlify/functions/api.js parity) until Priority 4 Cloudflare R2 media offload.
+    let resolvedUrl;
+    if (isCloudRunOrServerless) {
+      resolvedUrl = `data:${detected.mime};base64,${buffer.toString('base64')}`;
+    } else {
+      const targetPath = path.join(uploadsFoodImagesDir, filename);
+      fs.writeFileSync(targetPath, buffer);
+      resolvedUrl = `/uploads/food-images/${filename}`;
+    }
     return res.json({
       success: true,
       image: {
         id: `img_${safeDishId}_${now}`,
-        url: relativeUrl,
+        url: resolvedUrl,
         filename,
         source: 'gemini-imagen',
         createdAt: new Date(now).toISOString(),
@@ -1034,8 +1163,7 @@ app.post('/api/food-images/save', (req, res) => {
       }
     });
   } catch (err) {
-    console.error('[Food Image Save Error]:', err.message);
-    return res.status(500).json({ success: false, error: err.message || 'Failed to save food image' });
+    return sendSafe500(res, err, 'Failed to save food image');
   }
 });
 
@@ -1107,16 +1235,20 @@ app.post('/api/food-images/upload', (req, res) => {
     const safeDishId = String(dishId || 'upload').replace(/[^a-zA-Z0-9_-]/g, '_').substring(0, 32) || 'upload';
     const now = Date.now();
     const serverFilename = `${safeDishId}_${now}.${detected.ext}`;
-    const targetPath = path.join(uploadsFoodImagesDir, serverFilename);
 
-    fs.writeFileSync(targetPath, buffer);
-
-    const relativeUrl = `/uploads/food-images/${serverFilename}`;
+    let resolvedUrl;
+    if (isCloudRunOrServerless) {
+      resolvedUrl = `data:${detected.mime};base64,${buffer.toString('base64')}`;
+    } else {
+      const targetPath = path.join(uploadsFoodImagesDir, serverFilename);
+      fs.writeFileSync(targetPath, buffer);
+      resolvedUrl = `/uploads/food-images/${serverFilename}`;
+    }
     return res.json({
       success: true,
       image: {
         id: `img_${safeDishId}_${now}`,
-        url: relativeUrl,
+        url: resolvedUrl,
         filename: serverFilename,
         source: 'upload',
         createdAt: new Date(now).toISOString(),
@@ -1124,8 +1256,7 @@ app.post('/api/food-images/upload', (req, res) => {
       }
     });
   } catch (err) {
-    console.error('[Food Image Upload Error]:', err.message);
-    return res.status(500).json({ success: false, error: err.message || 'Failed to upload food image' });
+    return sendSafe500(res, err, 'Failed to upload food image');
   }
 });
 
@@ -1168,8 +1299,7 @@ app.delete('/api/food-images/:filename', (req, res) => {
       return res.json({ success: true, notFound: true, deletedFilename: safeFilename });
     }
   } catch (err) {
-    console.error('[Food Image Delete Error]:', err.message);
-    return res.status(500).json({ success: false, error: err.message || 'Failed to delete food image' });
+    return sendSafe500(res, err, 'Failed to delete food image');
   }
 });
 
@@ -1179,10 +1309,11 @@ app.post('/api/generate-image', async (req, res) => {
     const auth = guardRoute(req, res, { requiredPermission: 'manage_menu' });
     if (!auth) return;
 
-    const clientIp = req.ip || req.socket?.remoteAddress || '127.0.0.1';
+    const clientIp = resolveTrustedClientIp(req);
     const clientId = normalizeShopId(auth.storeCode);
     const rateLimit = checkFoodImageRateLimit(`genimg_${clientIp}_${clientId}`);
     if (!rateLimit.allowed) {
+      if (rateLimit.retryAfter) res.setHeader('Retry-After', String(rateLimit.retryAfter));
       return res.status(429).json({
         success: false,
         error: rateLimit.message,
@@ -1287,7 +1418,8 @@ app.post('/api/sync-sheets', async (req, res) => {
   } catch (error) {
     console.log('[Sheets Proxy] Sync request note:', error.message);
     const status = error.statusCode || 500;
-    res.status(status).json({ success: false, queued: status >= 500, error: error.message });
+    const safeMsg = (status >= 500 && isProductionRuntime()) ? 'Sheets sync relay failed' : error.message;
+    res.status(status).json({ success: false, queued: status >= 500, error: safeMsg });
   }
 });
 
@@ -1310,7 +1442,7 @@ app.post('/api/shop/export', (req, res) => {
     });
     res.json({ success: true, bundle });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    sendSafe500(res, err, 'Failed to export shop data');
   }
 });
 
@@ -1331,7 +1463,7 @@ app.post('/api/shop/import-validate', (req, res) => {
 // ==========================================
 
 function enforceIpRateLimit(req, res, prefix, limit, windowSeconds, message) {
-  const clientIp = req.ip || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'client';
+  const clientIp = resolveTrustedClientIp(req);
   const rateCheck = checkRateLimit({
     key: `${prefix}_${clientIp}`,
     limit,
@@ -1339,6 +1471,7 @@ function enforceIpRateLimit(req, res, prefix, limit, windowSeconds, message) {
     message
   });
   if (!rateCheck.allowed) {
+    if (rateCheck.retryAfter) res.setHeader('Retry-After', String(rateCheck.retryAfter));
     res.status(429).json({ success: false, error: rateCheck.error, retryAfter: rateCheck.retryAfter });
     return false;
   }
@@ -1353,7 +1486,7 @@ app.post('/api/auth/send-otp', (req, res) => {
     const result = sendOtp(email, purpose);
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to dispatch verification code' });
+    sendSafe500(res, err, 'Failed to dispatch verification code');
   }
 });
 
@@ -1453,7 +1586,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     }
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to verify verification code' });
+    sendSafe500(res, err, 'Failed to verify verification code');
   }
 });
 
@@ -1465,7 +1598,7 @@ app.post('/api/auth/admin-forgot-pin/send-otp', (req, res) => {
     const result = requestAdminPinResetOtp(email, storeCode);
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to dispatch reset code' });
+    sendSafe500(res, err, 'Failed to dispatch reset code');
   }
 });
 
@@ -1514,7 +1647,7 @@ app.post('/api/auth/admin-forgot-pin/reset', async (req, res) => {
     }
     res.status(result.status || (result.data?.success ? 200 : 400)).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to reset PIN' });
+    sendSafe500(res, err, 'Failed to reset PIN');
   }
 });
 
@@ -1526,7 +1659,7 @@ app.post('/api/auth/forgot-password/send-otp', (req, res) => {
     const result = requestPasswordResetOtp(email);
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to dispatch password reset code' });
+    sendSafe500(res, err, 'Failed to dispatch password reset code');
   }
 });
 
@@ -1537,7 +1670,7 @@ app.post('/api/auth/forgot-password/reset', (req, res) => {
     const result = resetPasswordWithOtp(email, otp, newPassword, otpTicket);
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to reset password' });
+    sendSafe500(res, err, 'Failed to reset password');
   }
 });
 
@@ -1553,7 +1686,7 @@ app.post(['/api/auth/validate-device', '/api/auth/validate-device-and-login'], a
       deviceId,
       metadata: {
         platform: req.headers['sec-ch-ua-platform'] || req.headers['user-agent'] || 'desktop',
-        ip: req.ip || req.headers['x-forwarded-for'] || '127.0.0.1',
+        ip: resolveTrustedClientIp(req) || '127.0.0.1',
         userAgent: req.headers['user-agent'] || 'node'
       }
     });
@@ -1729,7 +1862,7 @@ app.post(['/api/auth/signup', '/api/auth/register'], async (req, res) => {
     const result = registerUser(req.body || {});
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to create account' });
+    sendSafe500(res, err, 'Failed to create account');
   }
 });
 
@@ -1762,7 +1895,7 @@ app.post(['/api/auth/login', '/api/auth/login-password'], async (req, res) => {
     }
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to authenticate' });
+    sendSafe500(res, err, 'Failed to authenticate');
   }
 });
 
@@ -1777,7 +1910,7 @@ app.all('/api/auth/session', (req, res) => {
     const result = verifySession(token);
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to verify session' });
+    sendSafe500(res, err, 'Failed to verify session');
   }
 });
 
@@ -1794,7 +1927,7 @@ app.post('/api/auth/staff-token', async (req, res) => {
     });
     if (!auth) return;
     const storeCode = auth.storeCode || requestedStore;
-    const clientIp = req.ip || 'client';
+    const clientIp = resolveTrustedClientIp(req);
     const rateCheck = checkRateLimit({
       key: `staff_pin_token_${clientIp}_${storeCode}`,
       limit: 20,
@@ -1802,6 +1935,7 @@ app.post('/api/auth/staff-token', async (req, res) => {
       message: 'Too many staff PIN verification attempts. Please wait 5 minutes.'
     });
     if (!rateCheck.allowed) {
+      if (rateCheck.retryAfter) res.setHeader('Retry-After', String(rateCheck.retryAfter));
       return res.status(429).json({ success: false, error: rateCheck.error, retryAfter: rateCheck.retryAfter });
     }
     const storeRateCheck = checkRateLimit({
@@ -1811,6 +1945,7 @@ app.post('/api/auth/staff-token', async (req, res) => {
       message: 'Too many staff PIN verification attempts for this store. Please wait 5 minutes.'
     });
     if (!storeRateCheck.allowed) {
+      if (storeRateCheck.retryAfter) res.setHeader('Retry-After', String(storeRateCheck.retryAfter));
       return res.status(429).json({ success: false, error: storeRateCheck.error, retryAfter: storeRateCheck.retryAfter });
     }
 
@@ -1860,7 +1995,7 @@ app.post('/api/auth/staff-token', async (req, res) => {
       elevatedVoid: Boolean(issued.elevatedVoid)
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to issue staff session token' });
+    sendSafe500(res, err, 'Failed to issue staff session token');
   }
 });
 
@@ -1876,7 +2011,7 @@ app.post('/api/auth/staff-first-login-pin', async (req, res) => {
     });
     if (!auth) return;
     const storeCode = auth.storeCode || requestedStore;
-    const clientIp = req.ip || 'client';
+    const clientIp = resolveTrustedClientIp(req);
     const rateCheck = checkRateLimit({
       key: `staff_first_pin_${clientIp}_${storeCode}`,
       limit: 15,
@@ -1884,6 +2019,7 @@ app.post('/api/auth/staff-first-login-pin', async (req, res) => {
       message: 'Too many first-login PIN attempts. Please wait 5 minutes.'
     });
     if (!rateCheck.allowed) {
+      if (rateCheck.retryAfter) res.setHeader('Retry-After', String(rateCheck.retryAfter));
       return res.status(429).json({ success: false, error: rateCheck.error, retryAfter: rateCheck.retryAfter });
     }
     const storeRateCheck = checkRateLimit({
@@ -1893,6 +2029,7 @@ app.post('/api/auth/staff-first-login-pin', async (req, res) => {
       message: 'Too many first-login PIN attempts for this store. Please wait 5 minutes.'
     });
     if (!storeRateCheck.allowed) {
+      if (storeRateCheck.retryAfter) res.setHeader('Retry-After', String(storeRateCheck.retryAfter));
       return res.status(429).json({ success: false, error: storeRateCheck.error, retryAfter: storeRateCheck.retryAfter });
     }
 
@@ -1969,7 +2106,7 @@ app.post('/api/auth/logout', (req, res) => {
     });
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Logout failed' });
+    sendSafe500(res, err, 'Logout failed');
   }
 });
 
@@ -2000,7 +2137,7 @@ app.get('/api/auth/sessions', (req, res) => {
       sessions
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to list active sessions' });
+    sendSafe500(res, err, 'Failed to list active sessions');
   }
 });
 
@@ -2063,7 +2200,7 @@ app.post('/api/auth/sessions/revoke', (req, res) => {
     const result = revokeSession(targetToken, isSuper ? null : (auth.storeCode || '__MISSING_STORE__'));
     res.status(result.status).json(result.data);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to revoke session' });
+    sendSafe500(res, err, 'Failed to revoke session');
   }
 });
 
@@ -2085,7 +2222,7 @@ app.post('/api/store/reset-data', (req, res) => {
     const result = resetStoreCloudData(targetCode);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to reset store data' });
+    sendSafe500(res, err, 'Failed to reset store data');
   }
 });
 
@@ -2192,7 +2329,7 @@ app.get('/api/sync/store-data', async (req, res) => {
       : result;
     res.status(status).json(roleFiltered);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Fetch failed' });
+    sendSafe500(res, err, 'Fetch failed');
   }
 });
 
@@ -2219,7 +2356,7 @@ app.get('/api/sync/invoices', async (req, res) => {
       : result;
     res.status(filteredInv.success ? 200 : (filteredInv.status >= 400 ? filteredInv.status : 500)).json(filteredInv);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to fetch invoices' });
+    sendSafe500(res, err, 'Failed to fetch invoices');
   }
 });
 
@@ -2249,7 +2386,7 @@ app.get('/api/sync/reports', async (req, res) => {
     });
     res.status(result.success ? 200 : (result.status >= 400 ? result.status : 500)).json(result);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to fetch reports' });
+    sendSafe500(res, err, 'Failed to fetch reports');
   }
 });
 
@@ -2390,7 +2527,7 @@ app.post('/api/sync/store-data', async (req, res) => {
     }, { canEditStock: Boolean(menuStockRbac.allowed), canRestoreStock: allowVoidAndEdit });
     res.status(result.success ? 200 : (result.status >= 400 ? result.status : 500)).json(result);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Sync failed' });
+    sendSafe500(res, err, 'Sync failed');
   }
 });
 
@@ -2416,7 +2553,7 @@ app.post('/api/sync/staff', async (req, res) => {
     const result = await syncStoreToFirestoreREST(code, { staff, replaceStaff, deletedStaffId, deletedStaffIds });
     res.status(result.success ? 200 : (result.status >= 400 ? result.status : 500)).json(result);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Staff sync failed' });
+    sendSafe500(res, err, 'Staff sync failed');
   }
 });
 
@@ -2442,7 +2579,7 @@ app.post('/api/sync/staff/delete', async (req, res) => {
     const result = await deleteStaffFromFirestoreREST(code, staffId, staff);
     res.status(result.success ? 200 : (result.status >= 400 ? result.status : 500)).json(result);
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Staff deletion sync failed' });
+    sendSafe500(res, err, 'Staff deletion sync failed');
   }
 });
 
@@ -2623,7 +2760,7 @@ app.get('/api/subscription/features', (req, res) => {
       }
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message || 'Failed to load subscription' });
+    sendSafe500(res, err, 'Failed to load subscription');
   }
 });
 
@@ -2654,7 +2791,12 @@ app.get('/api/inventory/snapshot', async (req, res) => {
     const ctx = guardInventoryRoute(req, res, { requiredPermission: 'manage_inventory' });
     if (!ctx) return;
     res.set('Cache-Control', 'no-store');
-    res.set('Vary', 'Authorization, x-store-code, x-shop-id, x-client-id, x-staff-token');
+    res.vary('Origin');
+    res.vary('Authorization');
+    res.vary('x-store-code');
+    res.vary('x-shop-id');
+    res.vary('x-client-id');
+    res.vary('x-staff-token');
     const rawIfNoneMatch = String(req.headers['if-none-match'] || '').trim();
     const etagMatch = rawIfNoneMatch.match(/^(?:W\/)?["']?v-(?:([A-Za-z0-9_-]+)-)?(\d+)["']?$/i);
     const etagTenantOk = !etagMatch || !etagMatch[1] || etagMatch[1].toUpperCase() === String(ctx.storeCode || '').toUpperCase();
@@ -3084,7 +3226,7 @@ app.post('/api/admin/maintenance/purge', async (req, res) => {
     res.json({ success: true, report });
   } catch (err) {
     console.error('[Admin:Purge] Error executing data retention routine:', err);
-    res.status(500).json({ success: false, error: err.message || 'Data retention purge failed' });
+    sendSafe500(res, err, 'Data retention purge failed');
   }
 });
 
@@ -3289,7 +3431,7 @@ app.post('/api/reports/generate-statement', async (req, res) => {
     });
   } catch (err) {
     console.error('[Reports:GenerateStatement] Error:', err);
-    res.status(500).json({ success: false, error: err.message || 'Statement generation failed' });
+    sendSafe500(res, err, 'Statement generation failed');
   }
 });
 
@@ -3354,7 +3496,7 @@ app.get('/api/reports/download/:token', (req, res) => {
       res.send('Date,Bill No,Table,Customer,Items,Payment Mode,Gross (Rs),Tax (Rs),Net Total (Rs),Status\n');
     }
   } catch (err) {
-    res.status(500).send('Error streaming statement file: ' + err.message);
+    sendSafe500(res, err, 'Error streaming statement file');
   }
 });
 
@@ -3386,22 +3528,39 @@ app.use('/uploads', express.static(uploadsDir, {
   immutable: true
 }));
 
-// Serve static assets from project root
-app.use(express.static(__dirname));
+const isApiOnlyService = process.env.API_ONLY === 'true' || (Boolean(process.env.K_SERVICE || process.env.K_REVISION) && process.env.SERVE_STATIC !== 'true');
 
-// Fallback to index.html for navigation
-app.get('*', (req, res) => {
-  res.sendFile(path.join(__dirname, 'index.html'));
-});
+if (isApiOnlyService) {
+  // Cloud Run API-only deployment: static PWA shell is served from Cloudflare Pages
+  app.all('*', (req, res) => {
+    res.status(404).json({
+      success: false,
+      error: 'Route not found (API-only service)',
+      path: req.path
+    });
+  });
+} else {
+  // Serve static assets from project root (local dev / LAN / standalone VPS)
+  app.use(express.static(__dirname));
+
+  // Fallback to index.html for navigation
+  app.get('*', (req, res) => {
+    res.sendFile(path.join(__dirname, 'index.html'));
+  });
+}
 
 // Explicit error handler for non-falling-through static 404s
 app.use((err, req, res, next) => {
   if (err.status === 404 || err.statusCode === 404) {
     return res.status(404).send('Cannot GET ' + req.path);
   }
-  res.status(err.status || err.statusCode || 500).json({
+  const statusCode = err.status || err.statusCode || 500;
+  const safeErrorMsg = (isProductionRuntime() && statusCode >= 500)
+    ? 'Internal Server Error'
+    : (err.message || 'Internal Server Error');
+  res.status(statusCode).json({
     success: false,
-    error: err.message || 'Internal Server Error'
+    error: safeErrorMsg
   });
 });
 
@@ -3419,11 +3578,42 @@ function getNetworkIp() {
   return null;
 }
 
+function validateProductionStartupConfig() {
+  if (!isProductionRuntime()) return;
+  if (CONFIG.jwtSecret.length < 16) {
+    console.error('[FATAL] Missing or weak JWT_SECRET (>= 16 chars required, >= 32 recommended) in production runtime.');
+    process.exit(1);
+  }
+  if (CONFIG.jwtSecret.length < 32) {
+    console.warn('[SECURITY WARN] JWT_SECRET is shorter than 32 characters. Rotate to a 32+ byte secret.');
+  }
+  const deviceSecret = String(process.env.DEVICE_TOKEN_SECRET || '').trim();
+  if (deviceSecret.length < 16) {
+    console.error('[FATAL] Missing or weak DEVICE_TOKEN_SECRET (>= 16 chars required) in production runtime.');
+    process.exit(1);
+  }
+  if (process.env.ENABLE_DEMO_ACCOUNT === 'true') {
+    console.error('[FATAL] ENABLE_DEMO_ACCOUNT=true is forbidden in production runtime.');
+    process.exit(1);
+  }
+  if (String(process.env.REQUIRE_SIGNED_STAFF_TOKEN || '').trim().toLowerCase() === 'false') {
+    console.error('[FATAL] REQUIRE_SIGNED_STAFF_TOKEN=false is forbidden in production runtime.');
+    process.exit(1);
+  }
+  const enforceProxy = String(process.env.ENFORCE_ORIGIN_PROXY_SECRET || '').trim().toLowerCase() === 'true';
+  const originProxySecret = String(process.env.ORIGIN_PROXY_SECRET || '').trim();
+  if ((enforceProxy || originProxySecret.length > 0) && originProxySecret.length < 24) {
+    console.error('[FATAL] ORIGIN_PROXY_SECRET must be at least 24 characters whenever configured or enforced.');
+    process.exit(1);
+  }
+}
+
 let serverInstance = null;
 if (process.env.NODE_ENV !== 'test') {
+  validateProductionStartupConfig();
   serverInstance = app.listen(CONFIG.port, CONFIG.host, () => {
     const netIp = getNetworkIp();
-    console.log(`\n🚀 Billnaw POS Server running:`);
+    console.log(`\n🚀 Billnaw POS Server running (${isApiOnlyService ? 'API-only' : 'Full-Stack'}):`);
     console.log(`  ➜  Local:   http://localhost:${CONFIG.port}`);
     if (netIp) {
       console.log(`  ➜  Network: http://${netIp}:${CONFIG.port}`);
@@ -3433,7 +3623,31 @@ if (process.env.NODE_ENV !== 'test') {
   // Cloud Run / Load Balancer keep-alive compatibility (exceeds GCP LB 60s idle timeout)
   serverInstance.keepAliveTimeout = 65000;
   serverInstance.headersTimeout = 70000;
+
+  const gracefulShutdown = (signal) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[Server] Received ${signal} — draining active connections...`);
+    const forceTimer = setTimeout(() => {
+      console.warn('[Server] Forced exit after 8.5s Cloud Run drain timeout.');
+      process.exit(1);
+    }, 8500);
+    if (typeof forceTimer.unref === 'function') forceTimer.unref();
+    if (serverInstance) {
+      serverInstance.close(() => {
+        clearTimeout(forceTimer);
+        process.exit(0);
+      });
+      if (typeof serverInstance.closeIdleConnections === 'function') {
+        serverInstance.closeIdleConnections();
+      }
+    } else {
+      process.exit(0);
+    }
+  };
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
-export { app, serverInstance };
+export { app, serverInstance, resolveTrustedClientIp, hasValidOriginProxySecret, isAllowedCorsOrigin };
 

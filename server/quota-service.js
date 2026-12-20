@@ -11,8 +11,8 @@ import { getFirestoreAuthHeaders } from './sync-service.js';
 
 const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
 export const DEFAULT_MONTHLY_LIMIT = 15;
-const isServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
-const DATA_DIR = isServerless ? '/tmp' : path.resolve(process.cwd(), 'data');
+const isServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT || process.env.K_SERVICE || process.env.K_REVISION);
+const DATA_DIR = process.env.DATA_DIR || (isServerless ? '/tmp' : path.resolve(process.cwd(), 'data'));
 const QUOTA_FILE = path.join(DATA_DIR, 'ai-quota.json');
 
 const localClientMemoryStore = new Map();
@@ -237,7 +237,7 @@ export async function updateClientProfileData(clientId, fieldsToUpdate) {
   }
 
   // Skip synthetic test IDs from polluting live Cloud Firestore (disabled in production runtime)
-  const isProdQuotaRuntime = Boolean((process.env.NETLIFY || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
+  const isProdQuotaRuntime = Boolean((process.env.NETLIFY || process.env.K_SERVICE || process.env.K_REVISION || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
   const idStr = String(targetId || '');
   if (
     !isProdQuotaRuntime && (

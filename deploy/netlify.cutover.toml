@@ -1,0 +1,122 @@
+# STAGED ZERO-DOWNTIME NETLIFY CUTOVER TEMPLATE (DO NOT COPY DIRECTLY — USE scripts/apply-netlify-cutover.cjs)
+# Live netlify.toml stays untouched until Cloud Run (asia-southeast1) and Cloudflare Pages (billnawcafepos.pages.dev)
+# are deployed and smoke-tested. Apply via:
+#   node scripts/apply-netlify-cutover.cjs --backend-url https://<service>-<hash>-as.a.run.app --dry-run
+#   node scripts/apply-netlify-cutover.cjs --backend-url https://<service>-<hash>-as.a.run.app --apply
+#
+# CRITICAL ORDERING:
+#   1. /api/* -> Cloud Run 200 (force = true) MUST remain ABOVE /* -> 301 so cached PWA tabs finish
+#      in-flight POST/PUT/DELETE checkouts, KOTs, and sync payloads without body loss.
+#   2. /sw.js, /service-worker.js, and /version.json stay served 200 (browsers reject 301 on Service Worker fetches).
+#   3. /* -> Cloudflare Pages 301 (force = true) redirects all browser navigations to Cloudflare Pages.
+#   4. Root _redirects MUST be removed during --apply so it cannot shadow these rules.
+
+[build]
+  publish = "."
+  command = "npm run build"
+  functions = "netlify/functions"
+  # Skip Netlify builds on docs/tests-only commits to save build credits (disable auto-builds in UI post-cutover)
+  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- . ':!*.md' ':!docs/**' ':!scratch/**' ':!.agents/**'"
+
+[build.environment]
+  NODE_VERSION = "22"
+  SECRETS_SCAN_OMIT_KEYS = "SMTP_HOST,SMTP_PORT,SMTP_SECURE"
+  SECRETS_SCAN_SMART_DETECTION_ENABLED = "false"
+  SECRETS_SCAN_OMIT_PATHS = "scratch/**,.agents/**,.env.example,memory.md"
+
+[functions]
+  node_bundler = "esbuild"
+
+# 1. Preserve in-flight API POST/PUT/DELETE/GET from cached Netlify PWA tabs via 200 proxy -> Cloud Run
+[[redirects]]
+  from = "/api/*"
+  to = "https://BILLNAW_CLOUDRUN_ORIGIN_PLACEHOLDER/api/:splat"
+  status = 200
+  force = true
+
+# 2. Keep Service Worker scripts & version.json served 200 (browsers forbid 301 redirects on SW scripts)
+[[redirects]]
+  from = "/sw.js"
+  to = "/sw.js"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/service-worker.js"
+  to = "/service-worker.js"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/version.json"
+  to = "/version.json"
+  status = 200
+  force = true
+
+# 3. Redirect all web/PWA page navigations permanently to Cloudflare Pages
+[[redirects]]
+  from = "/*"
+  to = "https://BILLNAW_PAGES_ORIGIN_PLACEHOLDER/:splat"
+  status = 301
+  force = true
+
+# Security and caching headers
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    X-XSS-Protection = "1; mode=block"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=()"
+    Strict-Transport-Security = "max-age=31536000; includeSubDomains"
+
+[[headers]]
+  for = "/sw.js"
+  [headers.values]
+    Cache-Control = "no-cache, no-store, must-revalidate"
+
+[[headers]]
+  for = "/service-worker.js"
+  [headers.values]
+    Cache-Control = "no-cache, no-store, must-revalidate"
+
+[[headers]]
+  for = "/version.json"
+  [headers.values]
+    Cache-Control = "no-cache, no-store, must-revalidate"
+
+[[headers]]
+  for = "/index.html"
+  [headers.values]
+    Cache-Control = "no-cache, must-revalidate"
+
+[[headers]]
+  for = "/js/*"
+  [headers.values]
+    Cache-Control = "public, max-age=86400, stale-while-revalidate=604800"
+
+[[headers]]
+  for = "/src/*"
+  [headers.values]
+    Cache-Control = "no-cache, must-revalidate"
+
+[[headers]]
+  for = "/style.css"
+  [headers.values]
+    Cache-Control = "public, max-age=86400, stale-while-revalidate=604800"
+
+[[headers]]
+  for = "/app.js"
+  [headers.values]
+    Cache-Control = "public, max-age=86400, stale-while-revalidate=604800"
+
+[[headers]]
+  for = "/manifest.json"
+  [headers.values]
+    Cache-Control = "public, max-age=3600, stale-while-revalidate=86400"
+
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"

@@ -615,10 +615,11 @@ Schema:
   let successfulModel = null;
   let lastError = null;
   const startTime = Date.now();
-  const isServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
-  // Serverless functions have strict gateway limits (10s default / 26s raised); abort sluggish models early enough to fall back cleanly.
-  const PER_MODEL_CAP_MS = isServerless ? 9500 : 28000;
-  const MAX_TOTAL_CASCADE_MS = isServerless ? 22000 : 55000;
+  const isLambdaServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
+  const isCloudRun = Boolean(process.env.K_SERVICE || process.env.K_REVISION);
+  // Netlify/Lambda has tight 10s/26s gateway limits; Cloud Run sits behind Cloudflare Pages' 50s AI proxy cap.
+  const PER_MODEL_CAP_MS = isLambdaServerless ? 9500 : (isCloudRun ? 18000 : 28000);
+  const MAX_TOTAL_CASCADE_MS = isLambdaServerless ? 22000 : (isCloudRun ? 42000 : 55000);
 
   for (const modelName of candidateModels) {
     const elapsed = Date.now() - startTime;
