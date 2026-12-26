@@ -1,11 +1,11 @@
 # Priority 3 Runbook — Google Cloud Run (`asia-southeast1`) + Cloudflare Pages (`billnawpos.pages.dev`) + Zero-Downtime Netlify Cutover
 
 > **Safety Guarantee:** Live `netlify.toml`, `_redirects`, and `netlify/functions/api.js` remain **100% untouched** until Step 5 (`--apply`). All 5 live shops continue operating normally on `billnawcafepos.netlify.app` throughout Steps 1–4.
-> **Live Deployment Status (2026-12-27):**
-> - **Google Cloud Run (`asia-southeast1`):** LIVE at `https://billnaw-pos-api-323985422709.asia-southeast1.run.app` (`v4.5.5`, all 8 Secret Manager secrets verified live including 100% Netlify `JWT_SECRET` parity, dedicated SA `billnaw-pos-run-sa@abhi-pro-cafe-pos.iam.gserviceaccount.com`).
-> - **Cloudflare Pages:** LIVE at `https://billnawpos.pages.dev` (tracking `main`, CORS & Firebase Authorized Domains active).
-> - **Netlify Zero-Downtime Cutover (Step 5):** APPLIED (`netlify.toml` proxies `/api/*` → Cloud Run `200`, keeps `/sw.js` & `/service-worker.js` `200`, and `301`-redirects `/*` → `https://billnawpos.pages.dev/:splat`; rollback backups stored in `deploy/netlify.rollback.toml` & `deploy/redirects.rollback`).
-> - **Remaining Final Operator Steps:** (1) Click **Stop Builds** in Netlify UI (`0` Netlify credits); (2) After 48–72h when Netlify `/api/*` reaches 0, enable `ENFORCE_ORIGIN_PROXY_SECRET=true` on Cloud Run.
+> **Live Deployment Status (2026-12-27, `main` @ `79679ab`):**
+> - **Google Cloud Run (`asia-southeast1`):** LIVE at `https://billnaw-pos-api-323985422709.asia-southeast1.run.app` (`v4.5.5`, all 8 Secret Manager secrets verified live including 100% Netlify `JWT_SECRET` parity, dedicated SA `billnaw-pos-run-sa@abhi-pro-cafe-pos.iam.gserviceaccount.com`, preview CORS `204`, unclaimed `billnawcafepos.pages.dev` blocked `403`).
+> - **Cloudflare Pages:** LIVE at `https://billnawpos.pages.dev` (tracking `main`, CORS & Firebase Authorized Domains active, test login verified).
+> - **Netlify Zero-Downtime Cutover (Step 5):** LIVE & VERIFIED (`netlify.toml` proxies `/api/*` → Cloud Run `200`, keeps `/sw.js`, `/service-worker.js`, and `/version.json` `200` `no-store`, and `301`-redirects `/*` → `https://billnawpos.pages.dev/:splat`; rollback backups stored in `deploy/netlify.rollback.toml` & `deploy/redirects.rollback`).
+> - **Final Security Lock Status (PENDING):** `ENFORCE_ORIGIN_PROXY_SECRET=false` intentionally kept open during the 48–72h transition window so active Netlify tabs keep syncing via the `200` `/api/*` proxy. Once Netlify **Stop Builds** is active and Netlify `/api/*` traffic reaches `0` (after 48–72h), enable `ENFORCE_ORIGIN_PROXY_SECRET=true` on Cloud Run.
 
 ---
 
@@ -73,7 +73,7 @@ curl -i https://billnaw-pos-api-323985422709.asia-southeast1.run.app/server.js
 ## Step 3 — Deploy Frontend + Edge Proxy to Cloudflare Pages
 
 1. Connect the GitHub repository in **Cloudflare Dashboard → Workers & Pages → Create → Pages** (project name: `billnawpos` → `https://billnawpos.pages.dev`):
-   - **Production branch:** `main` *(switch from `feat/p3-cloudrun-cloudflare-pages` right after merge)*
+   - **Production branch:** `main` *(active)*
    - **Build command:** `npm run build:pages`
    - **Build output directory:** `dist`
    - **Root directory:** `/` *(so Cloudflare automatically detects repo-root `functions/api/[[path]].js`)*

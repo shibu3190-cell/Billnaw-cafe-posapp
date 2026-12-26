@@ -1,6 +1,6 @@
 # Billnaw Cafe POS & Culinary Operations Manual
 
-This document provides a technical and operational overview of **Billnaw Cafe POS**, featuring a 6-hub navigation system (POS, Tables, Menu, Reports, Customers/Khata, Culinary Inventory & Settings), offline-first PWA support (`v4.5.5` / `ASSET_VER = '3017'` live on `main` at `08cd7ad`; Priority 3 Cloud Run `asia-southeast1` + Cloudflare Pages `https://billnawpos.pages.dev` live-deployed on `feat/p3-cloudrun-cloudflare-pages`), real-time Cloud Firestore synchronization, Express/Cloud Run + Netlify Functions backend, 5-role multi-staff RBAC, AI menu scanning, and multi-device staff workflows.
+This document provides a technical and operational overview of **Billnaw Cafe POS**, featuring a 6-hub navigation system (POS, Tables, Menu, Reports, Customers/Khata, Culinary Inventory & Settings), offline-first PWA support (`v4.5.5` / `ASSET_VER = '3017'` live on `main` @ `79679ab` via **Cloudflare Pages** `https://billnawpos.pages.dev` + **Google Cloud Run** `asia-southeast1`, with zero-downtime Netlify `301` redirect & `/api/*` `200` proxy active), real-time Cloud Firestore synchronization, 5-role multi-staff RBAC, AI menu scanning, and multi-device staff workflows.
 
 > For deep technical blueprints and current costing/architecture decisions, see [architecture.md](architecture.md), [workflow.md](workflow.md), [memory.md](memory.md), and [docs/ROADMAP.md](docs/ROADMAP.md).
 

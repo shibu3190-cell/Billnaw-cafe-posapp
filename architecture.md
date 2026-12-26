@@ -2,7 +2,7 @@
 
 > **Purpose**: Authoritative architectural blueprint for developers, team leads, and AI assistants working on Billnaw Cafe POS. Designed to explain how every layer connects, why specific guardrails exist, and exactly where to make safe feature adjustments without breaking single-device, multi-device, or low-RAM mobile reliability.
 >
-> **Active Branch**: `feat/p3-cloudrun-cloudflare-pages` (Priority 3 Cloud Run `https://billnaw-pos-api-323985422709.asia-southeast1.run.app` + Cloudflare Pages `https://billnawpos.pages.dev` live-deployed; `main` LIVE at **`v4.5.5` / `ASSET_VER = '3017'`**, commit `08cd7ad`, Netlify untouched until Step 5 cutover) | **Default Local Server**: `http://localhost:5000` (`0.0.0.0:5000`)
+> **Production State (`main` @ `79679ab`, `v4.5.5` / `ASSET_VER = '3017'`)**: Live on **Cloudflare Pages** (`https://billnawpos.pages.dev`) + **Google Cloud Run** (`https://billnaw-pos-api-323985422709.asia-southeast1.run.app`, `asia-southeast1`), with **Netlify** (`billnawcafepos.netlify.app`) cut over to zero-downtime `301` → `billnawpos.pages.dev` + `/api/*` `200` Cloud Run proxy (`ENFORCE_ORIGIN_PROXY_SECRET=false` pending 48–72h transition window) | **Default Local Server**: `http://localhost:5000` (`0.0.0.0:5000`)
 
 ---
 
