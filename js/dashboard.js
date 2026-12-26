@@ -1185,14 +1185,19 @@ async function renderDashboardAnalytics() {
         setDashboardViewMode(currentDashboardViewMode);
     }
 
-    // 6. Selling Items (Top 5 Preview Card -> Click to open full drill-down modal)
+    // 6. Selling Items (Top 5 Preview Card synced with Executive Business Overview filters -> Click opens Full-Page Selling Items)
     const topListEl = document.getElementById('dashTopSellingList');
     if (topListEl) {
-        const allSoldItems = aggregateSellingItems(filteredOrders, { sortBy: 'qty' });
+        const overviewFilteredForSelling = filteredOrders.filter(o => {
+            if (payModeFilter !== 'all' && String(o.paymentMode || 'Cash').toLowerCase() !== payModeFilter.toLowerCase()) return false;
+            if (orderTypeFilter !== 'all' && String(o.orderType || 'Dine-In').toLowerCase() !== orderTypeFilter.toLowerCase()) return false;
+            return true;
+        });
+        const allSoldItems = aggregateSellingItems(overviewFilteredForSelling, { sortBy: 'qty' });
         const sortedItems = allSoldItems.slice(0, 5);
 
         if (sortedItems.length === 0) {
-            topListEl.innerHTML = `<div style="text-align: center; color: var(--text-muted); font-size: 12px; padding: 15px;">No selling item data recorded in this period.</div>`;
+            topListEl.innerHTML = `<div style="text-align: center; color: var(--text-muted); font-size: 12px; padding: 15px;">No selling item data recorded in this filter.</div>`;
         } else {
             const rowsHtml = sortedItems.map((item, idx) => {
                 const rankCls = idx === 0 ? 'rank-gold' : (idx === 1 ? 'rank-silver' : (idx === 2 ? 'rank-bronze' : 'rank-plain'));
@@ -1210,8 +1215,8 @@ async function renderDashboardAnalytics() {
                 `;
             }).join('');
             const moreHint = allSoldItems.length > 5
-                ? `<div style="text-align: center; font-size: 11px; font-weight: 700; color: var(--em-dark); padding-top: 4px;">+${allSoldItems.length - 5} more items — tap to view all</div>`
-                : `<div style="text-align: center; font-size: 11px; font-weight: 600; color: var(--text-muted); padding-top: 4px;">Tap for full breakdown &amp; search</div>`;
+                ? `<div style="text-align: center; font-size: 11px; font-weight: 700; color: var(--em-dark); padding-top: 4px;">+${allSoldItems.length - 5} more items — tap for full page</div>`
+                : `<div style="text-align: center; font-size: 11px; font-weight: 600; color: var(--text-muted); padding-top: 4px;">Tap for full-page breakdown &amp; search</div>`;
             topListEl.innerHTML = rowsHtml + moreHint;
         }
     }
@@ -1231,11 +1236,21 @@ async function renderDashboardAnalytics() {
 window.renderDashboardAnalytics = renderDashboardAnalytics;
 
 // ============================================================================
-// SELLING ITEMS AGGREGATION & FULL DRILL-DOWN MODAL
+// SELLING ITEMS AGGREGATION & FULL-PAGE DRILL-DOWN (EXECUTIVE OVERVIEW SYNCED)
 // ============================================================================
 let _sellingItemsModalPeriod = 'today';
 let _sellingItemsModalSort = 'qty';
 let _sellingItemsSearchTimer = null;
+let _sellingItemsLastFocusedEl = null;
+const _VALID_SELLING_PERIODS = ['today', 'yesterday', 'week', 'month', 'all', 'custom'];
+const _SELLING_PERIOD_LABELS = {
+    today: 'Today',
+    yesterday: 'Yesterday',
+    week: 'This Week',
+    month: 'This Month',
+    all: 'All Time',
+    custom: 'Custom Range'
+};
 
 function _isOrderVoidedForSelling(o) {
     return Boolean(
@@ -1256,10 +1271,13 @@ function aggregateSellingItems(ordersList, options = {}) {
         ? window.menuItems
         : (typeof menuItems !== 'undefined' && Array.isArray(menuItems) ? menuItems : []);
     const catalogPriceByName = new Map();
+    const catalogCategoryByName = new Map();
     for (const m of catalog) {
         if (m && m.name) {
+            const key = String(m.name).trim().toLowerCase();
             const p = Number(m.price);
-            if (Number.isFinite(p) && p > 0) catalogPriceByName.set(String(m.name).trim().toLowerCase(), p);
+            if (Number.isFinite(p) && p > 0) catalogPriceByName.set(key, p);
+            if (m.category) catalogCategoryByName.set(key, String(m.category).trim());
         }
     }
 
@@ -1277,9 +1295,11 @@ function aggregateSellingItems(ordersList, options = {}) {
                 const hasExplicitPrice = it?.price !== null && it?.price !== undefined && it?.price !== '';
                 const unitP = hasExplicitPrice ? Number(it.price) : NaN;
                 const resolvedUnit = (Number.isFinite(unitP) && unitP >= 0) ? unitP : (catalogPriceByName.get(key) || 0);
-                const prev = byKey.get(key) || { name: rawName, qty: 0, revenue: 0, orderCount: 0 };
+                const resolvedCat = String(it?.category || catalogCategoryByName.get(key) || '').trim();
+                const prev = byKey.get(key) || { name: rawName, category: resolvedCat, qty: 0, revenue: 0, orderCount: 0 };
                 byKey.set(key, {
                     name: prev.name,
+                    category: prev.category || resolvedCat,
                     qty: prev.qty + qty,
                     revenue: prev.revenue + (resolvedUnit * qty),
                     orderCount: prev.orderCount + 1
@@ -1295,9 +1315,11 @@ function aggregateSellingItems(ordersList, options = {}) {
                 if (!rawName || qty <= 0) continue;
                 const key = rawName.toLowerCase();
                 const fallbackUnit = catalogPriceByName.get(key) || 0;
-                const prev = byKey.get(key) || { name: rawName, qty: 0, revenue: 0, orderCount: 0 };
+                const resolvedCat = catalogCategoryByName.get(key) || '';
+                const prev = byKey.get(key) || { name: rawName, category: resolvedCat, qty: 0, revenue: 0, orderCount: 0 };
                 byKey.set(key, {
                     name: prev.name,
+                    category: prev.category || resolvedCat,
                     qty: prev.qty + qty,
                     revenue: prev.revenue + (fallbackUnit * qty),
                     orderCount: prev.orderCount + 1
@@ -1312,7 +1334,10 @@ function aggregateSellingItems(ordersList, options = {}) {
     }));
 
     if (searchQuery) {
-        result = result.filter(item => item.name.toLowerCase().includes(searchQuery));
+        result = result.filter(item =>
+            item.name.toLowerCase().includes(searchQuery) ||
+            (item.category && item.category.toLowerCase().includes(searchQuery))
+        );
     }
 
     result.sort((a, b) => {
@@ -1330,44 +1355,103 @@ window.aggregateSellingItems = aggregateSellingItems;
 
 function _filterOrdersForSellingPeriod(period) {
     const cashierOnly = (typeof isCashierTodayOnlyMode === 'function' && isCashierTodayOnlyMode());
-    const safePeriod = cashierOnly ? 'today' : (['today', 'yesterday', 'month'].includes(period) ? period : 'today');
+    const fallbackRange = _VALID_SELLING_PERIODS.includes(currentDashboardRange) ? currentDashboardRange : 'today';
+    const requested = _VALID_SELLING_PERIODS.includes(period) ? period : fallbackRange;
+    const safePeriod = cashierOnly ? 'today' : requested;
+
     const todayISO = (typeof getLocalISODate === 'function') ? getLocalISODate() : new Date().toISOString().slice(0, 10);
     const yDate = new Date();
     yDate.setDate(yDate.getDate() - 1);
     const yesterdayISO = (typeof getLocalISODate === 'function') ? getLocalISODate(yDate) : yDate.toISOString().slice(0, 10);
-    const currentMonthISO = (typeof getLocalISOMonth === 'function') ? getLocalISOMonth() : todayISO.slice(0, 7);
+    const weekAgo = new Date();
+    weekAgo.setDate(weekAgo.getDate() - 7);
+    const weekAgoISO = (typeof getLocalISODate === 'function') ? getLocalISODate(weekAgo) : weekAgo.toISOString().slice(0, 10);
+
+    const selectedMonth = (typeof document !== 'undefined' && document.getElementById('reportDateSelect')?.value)
+        || ((typeof getLocalISOMonth === 'function') ? getLocalISOMonth() : todayISO.slice(0, 7));
+    const customStart = (typeof document !== 'undefined' && document.getElementById('reportCustomStartDate')?.value) || '';
+    const customEnd = (typeof document !== 'undefined' && document.getElementById('reportCustomEndDate')?.value) || '';
+    const payModeFilter = (typeof document !== 'undefined' && document.getElementById('dashPayModeFilter')?.value) || 'all';
+    const orderTypeFilter = (typeof document !== 'undefined' && document.getElementById('dashOrderTypeFilter')?.value) || 'all';
+
     const allOrders = Array.isArray(orderHistory) ? orderHistory : [];
 
     return {
         period: safePeriod,
         cashierOnly,
+        selectedMonth,
+        customStart,
+        customEnd,
+        payModeFilter,
+        orderTypeFilter,
         orders: allOrders.filter(o => {
             if (!o || _isOrderVoidedForSelling(o)) return false;
             const fDate = (typeof getOrderFilterDate === 'function') ? getOrderFilterDate(o) : String(o.date || '').slice(0, 10);
-            if (safePeriod === 'today') return fDate === todayISO;
-            if (safePeriod === 'yesterday') return fDate === yesterdayISO;
-            if (safePeriod === 'month') return fDate.startsWith(currentMonthISO);
-            return false;
+            let dateOk = true;
+            if (safePeriod === 'today') dateOk = (fDate === todayISO);
+            else if (safePeriod === 'yesterday') dateOk = (fDate === yesterdayISO);
+            else if (safePeriod === 'week') dateOk = (fDate >= weekAgoISO && fDate <= todayISO);
+            else if (safePeriod === 'month') dateOk = fDate.startsWith(selectedMonth);
+            else if (safePeriod === 'custom') {
+                if (customStart && customEnd) dateOk = (fDate >= customStart && fDate <= customEnd);
+                else if (customStart) dateOk = (fDate >= customStart);
+                else if (customEnd) dateOk = (fDate <= customEnd);
+            }
+            if (!dateOk) return false;
+            if (payModeFilter !== 'all' && String(o.paymentMode || 'Cash').toLowerCase() !== payModeFilter.toLowerCase()) return false;
+            if (orderTypeFilter !== 'all' && String(o.orderType || 'Dine-In').toLowerCase() !== orderTypeFilter.toLowerCase()) return false;
+            return true;
         })
     };
 }
 
+function _syncExecutiveFilterControlsFromSelling(period, label) {
+    if (typeof currentDashboardRange !== 'undefined') {
+        currentDashboardRange = period;
+    }
+    if (typeof document !== 'undefined') {
+        const rangeLabelEl = document.getElementById('reportActiveRangeLabel');
+        if (rangeLabelEl && label) rangeLabelEl.textContent = label;
+        _VALID_SELLING_PERIODS.forEach(r => {
+            const btn = document.getElementById(`fRange-${r}`);
+            if (btn) btn.classList.toggle('active', r === period);
+        });
+        const customWrap = document.getElementById('reportCustomDateWrap');
+        if (customWrap) customWrap.style.display = period === 'custom' ? 'block' : 'none';
+    }
+}
+
 function openSellingItemsModal(initialPeriod) {
     const cashierOnly = (typeof isCashierTodayOnlyMode === 'function' && isCashierTodayOnlyMode());
-    const defaultFromDash = (['today', 'yesterday', 'month'].includes(currentDashboardRange)) ? currentDashboardRange : 'today';
-    _sellingItemsModalPeriod = cashierOnly ? 'today' : (initialPeriod || defaultFromDash);
+    const activeOverviewRange = _VALID_SELLING_PERIODS.includes(currentDashboardRange) ? currentDashboardRange : 'today';
+    const chosen = _VALID_SELLING_PERIODS.includes(initialPeriod) ? initialPeriod : activeOverviewRange;
+    _sellingItemsModalPeriod = cashierOnly ? 'today' : chosen;
     _sellingItemsModalSort = 'qty';
+    if (typeof document !== 'undefined' && document.activeElement && document.activeElement !== document.body) {
+        _sellingItemsLastFocusedEl = document.activeElement;
+    }
     const searchEl = document.getElementById('sellingItemsSearchInput');
     if (searchEl) searchEl.value = '';
     renderSellingItemsModal();
     const modal = document.getElementById('sellingItemsModal');
-    if (modal) modal.style.display = 'flex';
+    if (modal) {
+        modal.style.display = 'flex';
+        const backBtn = modal.querySelector('.selling-items-close-btn');
+        if (backBtn && typeof backBtn.focus === 'function') {
+            setTimeout(() => { try { backBtn.focus(); } catch (_) {} }, 30);
+        }
+    }
 }
 window.openSellingItemsModal = openSellingItemsModal;
 
 function closeSellingItemsModal() {
     const modal = document.getElementById('sellingItemsModal');
     if (modal) modal.style.display = 'none';
+    const prevEl = _sellingItemsLastFocusedEl;
+    _sellingItemsLastFocusedEl = null;
+    if (prevEl && typeof prevEl.focus === 'function') {
+        try { prevEl.focus(); } catch (_) {}
+    }
 }
 window.closeSellingItemsModal = closeSellingItemsModal;
 
@@ -1376,12 +1460,82 @@ function setSellingItemsPeriod(period) {
     if (cashierOnly && period !== 'today') {
         if (typeof showToast === 'function') showToast('Cashier view is restricted to Today shift data.', 'info');
         _sellingItemsModalPeriod = 'today';
-    } else if (['today', 'yesterday', 'month'].includes(period)) {
-        _sellingItemsModalPeriod = period;
+        if (typeof currentDashboardRange !== 'undefined') currentDashboardRange = 'today';
+        renderSellingItemsModal();
+        return;
     }
-    renderSellingItemsModal();
+    if (!_VALID_SELLING_PERIODS.includes(period)) return;
+    _sellingItemsModalPeriod = period;
+    const label = _SELLING_PERIOD_LABELS[period] || 'Today';
+    _syncExecutiveFilterControlsFromSelling(period, label);
+    if (typeof renderDashboardAnalytics === 'function') {
+        renderDashboardAnalytics();
+    } else {
+        renderSellingItemsModal();
+    }
 }
 window.setSellingItemsPeriod = setSellingItemsPeriod;
+
+function onSellingCustomDateChanged() {
+    if (typeof isCashierTodayOnlyMode === 'function' && isCashierTodayOnlyMode()) {
+        _sellingItemsModalPeriod = 'today';
+        if (typeof currentDashboardRange !== 'undefined') currentDashboardRange = 'today';
+        return;
+    }
+    const sStart = document.getElementById('sellingCustomStartDate')?.value || '';
+    const sEnd = document.getElementById('sellingCustomEndDate')?.value || '';
+    const dashStart = document.getElementById('reportCustomStartDate');
+    const dashEnd = document.getElementById('reportCustomEndDate');
+    if (dashStart) dashStart.value = sStart;
+    if (dashEnd) dashEnd.value = sEnd;
+    _sellingItemsModalPeriod = 'custom';
+    _syncExecutiveFilterControlsFromSelling('custom', 'Custom');
+    if (typeof renderDashboardAnalytics === 'function') {
+        renderDashboardAnalytics();
+    } else {
+        renderSellingItemsModal();
+    }
+}
+window.onSellingCustomDateChanged = onSellingCustomDateChanged;
+
+function onSellingMonthChanged() {
+    if (typeof isCashierTodayOnlyMode === 'function' && isCashierTodayOnlyMode()) {
+        _sellingItemsModalPeriod = 'today';
+        if (typeof currentDashboardRange !== 'undefined') currentDashboardRange = 'today';
+        return;
+    }
+    const mVal = document.getElementById('sellingMonthInput')?.value || '';
+    const dashMonth = document.getElementById('reportDateSelect');
+    if (dashMonth && mVal) dashMonth.value = mVal;
+    _sellingItemsModalPeriod = 'month';
+    _syncExecutiveFilterControlsFromSelling('month', mVal ? `Month (${mVal})` : 'This Month');
+    if (typeof renderDashboardAnalytics === 'function') {
+        renderDashboardAnalytics();
+    } else {
+        renderSellingItemsModal();
+    }
+}
+window.onSellingMonthChanged = onSellingMonthChanged;
+
+function onSellingSecondaryFilterChanged() {
+    const sPay = document.getElementById('sellingPayModeFilter')?.value || 'all';
+    const sType = document.getElementById('sellingOrderTypeFilter')?.value || 'all';
+    const dPay = document.getElementById('dashPayModeFilter');
+    const dType = document.getElementById('dashOrderTypeFilter');
+    if (dPay) dPay.value = sPay;
+    if (dType) dType.value = sType;
+    if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+        document.querySelectorAll('.dashPayFilterPill').forEach(btn => {
+            btn.classList.toggle('active', btn.getAttribute('data-mode') === sPay);
+        });
+    }
+    if (typeof renderDashboardAnalytics === 'function') {
+        renderDashboardAnalytics();
+    } else {
+        renderSellingItemsModal();
+    }
+}
+window.onSellingSecondaryFilterChanged = onSellingSecondaryFilterChanged;
 
 function setSellingItemsSort(sortBy) {
     _sellingItemsModalSort = (sortBy === 'revenue') ? 'revenue' : 'qty';
@@ -1400,10 +1554,20 @@ window.debouncedRenderSellingItemsModal = debouncedRenderSellingItemsModal;
 
 function renderSellingItemsModal() {
     if (typeof document === 'undefined') return;
-    const { period, cashierOnly, orders } = _filterOrdersForSellingPeriod(_sellingItemsModalPeriod);
+    const activeOverviewRange = _VALID_SELLING_PERIODS.includes(currentDashboardRange) ? currentDashboardRange : _sellingItemsModalPeriod;
+    const {
+        period,
+        cashierOnly,
+        selectedMonth,
+        customStart,
+        customEnd,
+        payModeFilter,
+        orderTypeFilter,
+        orders
+    } = _filterOrdersForSellingPeriod(activeOverviewRange);
     _sellingItemsModalPeriod = period;
 
-    // Sync period pills & RBAC state
+    // 1. Sync period pills & Cashier RBAC state
     const pillsWrap = document.getElementById('sellingItemsPeriodPills');
     if (pillsWrap) {
         pillsWrap.querySelectorAll('.selling-period-pill').forEach(btn => {
@@ -1411,23 +1575,60 @@ function renderSellingItemsModal() {
             const isRestricted = cashierOnly && p !== 'today';
             btn.style.display = isRestricted ? 'none' : '';
             btn.classList.toggle('active', p === period);
-            btn.setAttribute('aria-selected', p === period ? 'true' : 'false');
+            btn.setAttribute('aria-pressed', p === period ? 'true' : 'false');
         });
     }
 
-    // Sync sort toggle buttons
+    // 2. Sync Custom date inputs, Month picker, Payment & Order Type dropdowns with Executive Overview
+    const customRow = document.getElementById('sellingCustomDateRow');
+    if (customRow) customRow.style.display = (!cashierOnly && period === 'custom') ? 'flex' : 'none';
+    const monthRow = document.getElementById('sellingMonthPickerRow');
+    if (monthRow) monthRow.style.display = (!cashierOnly && period === 'month') ? 'flex' : 'none';
+    if (!cashierOnly) {
+        const sStartEl = document.getElementById('sellingCustomStartDate');
+        const sEndEl = document.getElementById('sellingCustomEndDate');
+        if (sStartEl && sStartEl.value !== customStart) sStartEl.value = customStart;
+        if (sEndEl && sEndEl.value !== customEnd) sEndEl.value = customEnd;
+        const sMonthEl = document.getElementById('sellingMonthInput');
+        if (sMonthEl && selectedMonth && sMonthEl.value !== selectedMonth) sMonthEl.value = selectedMonth;
+    }
+
+    const sPayEl = document.getElementById('sellingPayModeFilter');
+    const sTypeEl = document.getElementById('sellingOrderTypeFilter');
+    if (sPayEl && sPayEl.value !== payModeFilter) sPayEl.value = payModeFilter;
+    if (sTypeEl && sTypeEl.value !== orderTypeFilter) sTypeEl.value = orderTypeFilter;
+
+    // 3. Sync sort toggle buttons
     const qtyBtn = document.getElementById('sellingSortQtyBtn');
     const revBtn = document.getElementById('sellingSortRevBtn');
-    if (qtyBtn) qtyBtn.classList.toggle('active', _sellingItemsModalSort === 'qty');
-    if (revBtn) revBtn.classList.toggle('active', _sellingItemsModalSort === 'revenue');
+    if (qtyBtn) {
+        qtyBtn.classList.toggle('active', _sellingItemsModalSort === 'qty');
+        qtyBtn.setAttribute('aria-pressed', _sellingItemsModalSort === 'qty' ? 'true' : 'false');
+    }
+    if (revBtn) {
+        revBtn.classList.toggle('active', _sellingItemsModalSort === 'revenue');
+        revBtn.setAttribute('aria-pressed', _sellingItemsModalSort === 'revenue' ? 'true' : 'false');
+    }
 
     const query = (document.getElementById('sellingItemsSearchInput')?.value || '').trim();
     const items = aggregateSellingItems(orders, { sortBy: _sellingItemsModalSort, query });
 
-    const periodLabels = { today: 'Today', yesterday: 'Yesterday', month: 'This Month' };
+    // 4. Build Executive Overview filter summary badge & subtitle
+    let rangeDesc = _SELLING_PERIOD_LABELS[period] || 'Today';
+    if (period === 'month' && selectedMonth) rangeDesc = `Month (${selectedMonth})`;
+    if (period === 'custom' && (customStart || customEnd)) {
+        rangeDesc = `${customStart || '...'} to ${customEnd || '...'}`;
+    }
+    const filterTokens = [rangeDesc];
+    if (payModeFilter !== 'all') filterTokens.push(payModeFilter);
+    if (orderTypeFilter !== 'all') filterTokens.push(orderTypeFilter);
+
+    const badgeEl = document.getElementById('sellingActiveFilterBadge');
+    if (badgeEl) badgeEl.textContent = filterTokens.join(' · ');
+
     const subEl = document.getElementById('sellingItemsModalSub');
     if (subEl) {
-        subEl.textContent = `${periodLabels[period] || 'Today'} — Sorted by ${_sellingItemsModalSort === 'revenue' ? 'Price / Revenue' : 'Sold Quantity'}`;
+        subEl.textContent = `${filterTokens.join(' · ')} — Sorted by ${_sellingItemsModalSort === 'revenue' ? 'Price / Revenue' : 'Sold Quantity'}`;
     }
 
     const totalQty = items.reduce((acc, it) => acc + it.qty, 0);
@@ -1435,9 +1636,9 @@ function renderSellingItemsModal() {
     const summaryEl = document.getElementById('sellingItemsSummaryStrip');
     if (summaryEl) {
         summaryEl.innerHTML = `
-            <div class="selling-summary-metric"><span>Items</span><strong>${items.length}</strong></div>
-            <div class="selling-summary-metric"><span>Qty Sold</span><strong>${totalQty}</strong></div>
-            <div class="selling-summary-metric"><span>Total Sales</span><strong>₹ ${totalRev.toFixed(0)}</strong></div>
+            <div class="selling-summary-metric"><span>Items Sold</span><strong>${items.length}</strong></div>
+            <div class="selling-summary-metric"><span>Total Qty</span><strong>${totalQty}</strong></div>
+            <div class="selling-summary-metric"><span>Total Revenue</span><strong>₹ ${totalRev.toFixed(0)}</strong></div>
         `;
     }
 
@@ -1447,23 +1648,33 @@ function renderSellingItemsModal() {
     if (items.length === 0) {
         listEl.innerHTML = `
             <div class="selling-items-empty">
-                ${query ? `No sold items matching "${escapeHtml(query)}" in ${periodLabels[period] || 'this period'}.` : `No items sold in ${periodLabels[period] || 'this period'}.`}
+                ${query ? `No sold items matching "${escapeHtml(query)}" for ${escapeHtml(filterTokens.join(' · '))}.` : `No items sold for ${escapeHtml(filterTokens.join(' · '))}.`}
             </div>
         `;
         return;
     }
 
+    const shareDenominator = _sellingItemsModalSort === 'revenue' ? (totalRev || 1) : (totalQty || 1);
     listEl.innerHTML = items.map((item, idx) => {
         const rankCls = idx === 0 ? 'rank-gold' : (idx === 1 ? 'rank-silver' : (idx === 2 ? 'rank-bronze' : 'rank-plain'));
         const unitLabel = item.unitPrice > 0 ? `₹ ${item.unitPrice.toFixed(0)} / unit` : 'Unit price N/A';
+        const catBadge = item.category ? `<span class="selling-item-cat-pill">${escapeHtml(item.category)}</span>` : '';
         const revLabel = item.revenue > 0 ? `₹ ${item.revenue.toFixed(2)}` : '—';
+        const metricVal = _sellingItemsModalSort === 'revenue' ? item.revenue : item.qty;
+        const rawPct = shareDenominator > 0 ? Math.round((metricVal / shareDenominator) * 100) : 0;
+        const displayPct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
+        const sharePct = displayPct > 0 ? Math.max(2, displayPct) : 0;
         return `
             <div class="selling-item-row">
                 <div class="selling-item-left">
                     <span class="selling-rank-badge ${rankCls}">${idx + 1}</span>
                     <div class="selling-item-meta">
-                        <div class="selling-item-name">${escapeHtml(item.name)}</div>
-                        <div class="selling-item-sub">${unitLabel}</div>
+                        <div class="selling-item-name-line">
+                            <span class="selling-item-name">${escapeHtml(item.name)}</span>
+                            ${catBadge}
+                        </div>
+                        <div class="selling-item-sub">${unitLabel} · ${displayPct}% share</div>
+                        <div class="selling-share-track"><div class="selling-share-fill" style="width: ${sharePct}%;"></div></div>
                     </div>
                 </div>
                 <div class="selling-item-right">

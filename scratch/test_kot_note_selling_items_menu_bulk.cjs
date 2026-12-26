@@ -89,8 +89,11 @@ function makeMockEl(id = '', tag = 'div') {
   await test('INV-01: index.html preserves exact 26 .modal-close-btn SVG buttons and uses collision-free .selling-items-close-btn', () => {
     const closeBtnMatches = indexHtml.match(/<button\b[^>]*class=["'][^"']*modal-close-btn[^"']*["'][^>]*><svg[^>]*>.*?<\/svg><\/button>/g) || [];
     assert.strictEqual(closeBtnMatches.length, 26, `Expected exactly 26 modal-close-btn SVGs, got ${closeBtnMatches.length}`);
-    assert.ok(indexHtml.includes('id="sellingItemsModal"'), 'sellingItemsModal must exist');
-    assert.ok(indexHtml.includes('class="selling-items-close-btn"'), 'sellingItemsModal must use .selling-items-close-btn');
+    assert.ok(indexHtml.includes('id="sellingItemsModal" class="modal-overlay selling-items-fullpage"'), 'sellingItemsModal must keep .modal-overlay for lock/revocation/Escape dismissal AND .selling-items-fullpage for full-viewport UI');
+    assert.ok(indexHtml.includes('class="selling-items-close-btn selling-page-back-btn"'), 'sellingItemsModal must use collision-free .selling-items-close-btn');
+    assert.ok(indexHtml.includes('<option value="Khata">Khata / Udhar</option>'), 'dashPayModeFilter and sellingPayModeFilter must support Khata');
+    assert.ok(indexHtml.includes('data-mode="Khata" onclick="setDashboardPaymentFilter(\'Khata\')"'), 'Executive Business Overview payment pills must include Khata');
+    assert.ok(read('app.js').includes('.selling-items-close-btn'), 'app.js dismissTopModal must wire .selling-items-close-btn for Escape focus restore');
     assert.ok(indexHtml.includes('id="kotCommentToggleBtn"'), 'kotCommentToggleBtn must exist in kotModal');
     assert.ok(indexHtml.includes('id="kotCommentWrap" class="kot-comment-wrap" style="display: none;"'), 'kotCommentWrap must start collapsed');
     assert.ok(indexHtml.includes('id="printKotNoteBox"'), 'printKotNoteBox must exist inside #print-kot');
@@ -239,7 +242,7 @@ function makeMockEl(id = '', tag = 'div') {
   // -------------------------------------------------------------------------
   // 3. Feature 2: Selling Items Card & Interactive Drill-Down Modal
   // -------------------------------------------------------------------------
-  await test('F2-01 & F2-02: Selling Items aggregates all items (Qty + Price), filters Today/Yesterday/This Month, searches, sorts, and enforces Cashier RBAC', () => {
+  await test('F2-01 & F2-02: Full-page Selling Items syncs 2-way with all Executive Business Overview filters (Today/Yesterday/Week/Month/All/Custom + Payment + Order Type) and enforces Cashier RBAC', () => {
     const today = new Date();
     const fmt = (dt) => `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
     const todayISO = fmt(today);
@@ -249,46 +252,79 @@ function makeMockEl(id = '', tag = 'div') {
     const monthISO = todayISO.slice(0, 7);
     const earlierDayInMonth = `${monthISO}-01`;
 
-    const periodBtns = ['today', 'yesterday', 'month'].map(p => {
+    const periodBtns = ['today', 'yesterday', 'week', 'month', 'all', 'custom'].map(p => {
       const b = makeMockEl(`pill-${p}`, 'button');
       b.setAttribute('data-period', p);
+      return b;
+    });
+    const dashPayPills = ['all', 'Cash', 'UPI', 'Card', 'Khata'].map(m => {
+      const b = makeMockEl(`dash-pay-${m}`, 'button');
+      b.setAttribute('data-mode', m);
+      if (m === 'all') b.classList.add('active');
       return b;
     });
     const els = {
       sellingItemsModal: makeMockEl('sellingItemsModal'),
       sellingItemsModalSub: makeMockEl('sellingItemsModalSub'),
+      sellingActiveFilterBadge: makeMockEl('sellingActiveFilterBadge'),
       sellingItemsPeriodPills: { ...makeMockEl('sellingItemsPeriodPills'), querySelectorAll: () => periodBtns },
       sellingItemsSearchInput: makeMockEl('sellingItemsSearchInput', 'input'),
       sellingSortQtyBtn: makeMockEl('sellingSortQtyBtn', 'button'),
       sellingSortRevBtn: makeMockEl('sellingSortRevBtn', 'button'),
       sellingItemsSummaryStrip: makeMockEl('sellingItemsSummaryStrip'),
-      sellingItemsModalList: makeMockEl('sellingItemsModalList')
+      sellingItemsModalList: makeMockEl('sellingItemsModalList'),
+      sellingCustomDateRow: makeMockEl('sellingCustomDateRow'),
+      sellingCustomStartDate: makeMockEl('sellingCustomStartDate', 'input'),
+      sellingCustomEndDate: makeMockEl('sellingCustomEndDate', 'input'),
+      sellingMonthPickerRow: makeMockEl('sellingMonthPickerRow'),
+      sellingMonthInput: makeMockEl('sellingMonthInput', 'input'),
+      sellingPayModeFilter: { ...makeMockEl('sellingPayModeFilter', 'select'), value: 'all' },
+      sellingOrderTypeFilter: { ...makeMockEl('sellingOrderTypeFilter', 'select'), value: 'all' },
+      dashPayModeFilter: { ...makeMockEl('dashPayModeFilter', 'select'), value: 'all' },
+      dashOrderTypeFilter: { ...makeMockEl('dashOrderTypeFilter', 'select'), value: 'all' },
+      reportDateSelect: { ...makeMockEl('reportDateSelect', 'input'), value: monthISO },
+      reportCustomStartDate: makeMockEl('reportCustomStartDate', 'input'),
+      reportCustomEndDate: makeMockEl('reportCustomEndDate', 'input'),
+      reportActiveRangeLabel: makeMockEl('reportActiveRangeLabel', 'span'),
+      reportCustomDateWrap: makeMockEl('reportCustomDateWrap')
     };
 
     let cashierRestricted = false;
+    let dashRenderCalls = 0;
     const sandbox = {
       window: {},
-      document: { getElementById: (id) => els[id] || null },
+      document: {
+        getElementById: (id) => els[id] || null,
+        querySelectorAll: (sel) => (sel === '.dashPayFilterPill' ? dashPayPills : []),
+        addEventListener: () => {}
+      },
       currentDashboardRange: 'today',
       menuItems: [
-        { id: 1, name: 'Tea', price: 15 },
-        { id: 2, name: 'Chicken Curry', price: 220 },
-        { id: 3, name: 'Samosa', price: 20 }
+        { id: 1, name: 'Tea', category: 'Beverages', price: 15 },
+        { id: 2, name: 'Chicken Curry', category: 'Mains', price: 220 },
+        { id: 3, name: 'Samosa', category: 'Snacks', price: 20 }
       ],
       orderHistory: [
-        // Today: Tea x5 (₹75), Chicken Curry x2 (₹440)
-        { billNo: 'B1', date: todayISO, status: 'PAID', rawItems: [{ name: 'Tea', qty: 5, price: 15 }, { name: 'Chicken Curry', qty: 2, price: 220 }] },
+        // Today Cash Dine-In: Tea x5 (₹75), Chicken Curry x2 (₹440)
+        { billNo: 'B1', date: todayISO, status: 'PAID', paymentMode: 'Cash', orderType: 'Dine-In', rawItems: [{ name: 'Tea', qty: 5, price: 15 }, { name: 'Chicken Curry', qty: 2, price: 220 }] },
+        // Today UPI Takeaway: Cold Coffee x2 (₹200)
+        { billNo: 'B1B', date: todayISO, status: 'PAID', paymentMode: 'UPI', orderType: 'Takeaway', rawItems: [{ name: 'Cold Coffee', qty: 2, price: 100 }] },
+        // Today Khata Dine-In: Paneer Roll x1 (₹120)
+        { billNo: 'B1C', date: todayISO, status: 'PAID', paymentMode: 'Khata', orderType: 'Dine-In', rawItems: [{ name: 'Paneer Roll', qty: 1, price: 120 }] },
         // Today VOIDED: MUST be excluded!
-        { billNo: 'B2', date: todayISO, status: 'VOID', rawItems: [{ name: 'Tea', qty: 50, price: 15 }] },
+        { billNo: 'B2', date: todayISO, status: 'VOID', paymentMode: 'Cash', orderType: 'Dine-In', rawItems: [{ name: 'Tea', qty: 50, price: 15 }] },
         // Yesterday: Samosa x6 (legacy string fallback -> catalog price ₹20 = ₹120)
-        { billNo: 'B3', date: yesterdayISO, status: 'PAID', items: 'Samosa (x6)' },
+        { billNo: 'B3', date: yesterdayISO, status: 'PAID', paymentMode: 'UPI', orderType: 'Dine-In', items: 'Samosa (x6)' },
         // Earlier this month: Cold Coffee x3 (₹300) + Tea x1 with null price (falls back to catalog ₹15)
-        { billNo: 'B4', date: earlierDayInMonth, status: 'PAID', rawItems: [{ name: 'Cold Coffee', qty: 3, price: 100 }, { name: 'Tea', qty: 1, price: null }] }
+        { billNo: 'B4', date: earlierDayInMonth, status: 'PAID', paymentMode: 'Card', orderType: 'Takeaway', rawItems: [{ name: 'Cold Coffee', qty: 3, price: 100 }, { name: 'Tea', qty: 1, price: null }] },
+        // Previous year order (for All Time & Month picker)
+        { billNo: 'B5', date: '2025-05-10', status: 'PAID', paymentMode: 'Cash', orderType: 'Dine-In', rawItems: [{ name: 'Vintage Cake', qty: 1, price: 500 }] }
       ],
       getLocalISODate: (dt) => fmt(dt || today),
       getLocalISOMonth: () => monthISO,
       getOrderFilterDate: (o) => String(o.date || '').slice(0, 10),
       isCashierTodayOnlyMode: () => cashierRestricted,
+      renderDashboardAnalytics: () => { dashRenderCalls++; sandbox.renderSellingItemsModal(); },
       escapeHtml: (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[c])),
       showToast: () => {},
       setTimeout,
@@ -303,9 +339,9 @@ function makeMockEl(id = '', tag = 'div') {
     };
     sandbox.window = sandbox;
 
-    const sIdx = dashJs.indexOf('// SELLING ITEMS AGGREGATION & FULL DRILL-DOWN MODAL');
+    const sIdx = dashJs.indexOf('// SELLING ITEMS AGGREGATION & FULL-PAGE DRILL-DOWN');
     const eIdx = dashJs.indexOf('window.renderSellingItemsModal = renderSellingItemsModal;') + 'window.renderSellingItemsModal = renderSellingItemsModal;'.length;
-    assert.ok(sIdx > 0 && eIdx > sIdx, 'Selling Items modal subsystem must exist in js/dashboard.js');
+    assert.ok(sIdx > 0 && eIdx > sIdx, 'Selling Items full-page subsystem must exist in js/dashboard.js');
     vm.runInNewContext(dashJs.slice(sIdx, eIdx), sandbox);
 
     // 1. Open Today (default Qty sort: Tea=5 before Chicken Curry=2; VOID 50 excluded!)
@@ -313,37 +349,85 @@ function makeMockEl(id = '', tag = 'div') {
     assert.strictEqual(els.sellingItemsModal.style.display, 'flex');
     assert.ok(els.sellingItemsModalList.innerHTML.indexOf('Tea') < els.sellingItemsModalList.innerHTML.indexOf('Chicken Curry'), 'Qty sort puts Tea (5) before Chicken Curry (2)');
     assert.ok(!els.sellingItemsModalList.innerHTML.includes('55 sold'), 'VOID order quantities must be excluded');
-    assert.ok(els.sellingItemsSummaryStrip.innerHTML.includes('₹ 515'), 'Today total sales must be ₹ 515 (75 + 440)');
+    assert.ok(els.sellingItemsSummaryStrip.innerHTML.includes('₹ 835'), 'Today total revenue must be ₹ 835 (75 + 440 + 200 + 120)');
+    assert.ok(els.sellingItemsModalList.innerHTML.includes('Beverages') && els.sellingItemsModalList.innerHTML.includes('selling-share-fill'), 'Row renders category pill and % share bar');
+    assert.strictEqual(periodBtns[0].getAttribute('aria-pressed'), 'true', 'Active period pill sets aria-pressed=true');
+    assert.strictEqual(els.sellingSortQtyBtn.getAttribute('aria-pressed'), 'true', 'Active sort button sets aria-pressed=true');
 
-    // 2. Switch Sort to Price/Revenue -> Chicken Curry (₹440) before Tea (₹75)
+    // 2. Payment (including Khata) + Order Type 2-way filter sync with Executive Business Overview + dashPayFilterPill active state
+    els.sellingPayModeFilter.value = 'Khata';
+    sandbox.onSellingSecondaryFilterChanged();
+    assert.strictEqual(els.dashPayModeFilter.value, 'Khata', 'Khata payment filter syncs back to Executive Overview');
+    assert.strictEqual(dashPayPills.find(b => b.getAttribute('data-mode') === 'Khata').classList.contains('active'), true, 'Khata pill active state syncs on Reports');
+    assert.strictEqual(dashPayPills.find(b => b.getAttribute('data-mode') === 'all').classList.contains('active'), false, 'Previous All pill clears active state on Reports');
+    assert.ok(els.sellingItemsModalList.innerHTML.includes('Paneer Roll') && !els.sellingItemsModalList.innerHTML.includes('Tea'), 'Khata filter isolates Paneer Roll');
+
+    els.sellingPayModeFilter.value = 'UPI';
+    els.sellingOrderTypeFilter.value = 'Takeaway';
+    sandbox.onSellingSecondaryFilterChanged();
+    assert.strictEqual(els.dashPayModeFilter.value, 'UPI', 'Payment filter syncs back to Executive Overview');
+    assert.strictEqual(els.dashOrderTypeFilter.value, 'Takeaway', 'Order Type filter syncs back to Executive Overview');
+    assert.ok(els.sellingItemsModalList.innerHTML.includes('Cold Coffee') && !els.sellingItemsModalList.innerHTML.includes('Chicken Curry'), 'UPI + Takeaway filter isolates Cold Coffee');
+    assert.ok(els.sellingActiveFilterBadge.textContent.includes('UPI') && els.sellingActiveFilterBadge.textContent.includes('Takeaway'));
+    els.sellingPayModeFilter.value = 'all';
+    els.sellingOrderTypeFilter.value = 'all';
+    sandbox.onSellingSecondaryFilterChanged();
+
+    // 3. Switch Sort to Price/Revenue -> Chicken Curry (₹440) before Tea (₹75)
     sandbox.setSellingItemsSort('revenue');
+    assert.strictEqual(els.sellingSortRevBtn.getAttribute('aria-pressed'), 'true', 'Price sort sets aria-pressed=true');
+    assert.strictEqual(els.sellingSortQtyBtn.getAttribute('aria-pressed'), 'false', 'Qty sort clears aria-pressed=false');
     assert.ok(els.sellingItemsModalList.innerHTML.indexOf('Chicken Curry') < els.sellingItemsModalList.innerHTML.indexOf('Tea'), 'Price/Revenue sort puts Chicken Curry (₹440) before Tea (₹75)');
 
-    // 3. Search filter narrows list cleanly
-    els.sellingItemsSearchInput.value = 'curry';
+    // 4. Search filter works by item name AND category
+    els.sellingItemsSearchInput.value = 'mains';
     sandbox.renderSellingItemsModal();
     assert.ok(els.sellingItemsModalList.innerHTML.includes('Chicken Curry') && !els.sellingItemsModalList.innerHTML.includes('Tea'));
     els.sellingItemsSearchInput.value = '';
 
-    // 4. Yesterday view resolves legacy string items + catalog price fallback
+    // 5. Yesterday & This Week views sync currentDashboardRange & resolve legacy string items + catalog price fallback
     sandbox.setSellingItemsPeriod('yesterday');
+    assert.strictEqual(sandbox.currentDashboardRange, 'yesterday', 'Period switch syncs back to Executive Overview');
+    assert.strictEqual(els.reportActiveRangeLabel.textContent, 'Yesterday');
     assert.ok(els.sellingItemsModalList.innerHTML.includes('Samosa'), 'Yesterday view shows Samosa');
     assert.ok(els.sellingItemsModalList.innerHTML.includes('6 sold') && els.sellingItemsModalList.innerHTML.includes('₹ 120.00'), 'Yesterday view calculates legacy item revenue from catalog fallback');
+    sandbox.setSellingItemsPeriod('week');
+    assert.strictEqual(sandbox.currentDashboardRange, 'week', 'Week switch syncs back to Executive Overview');
+    assert.ok(els.sellingItemsModalList.innerHTML.includes('Samosa') && els.sellingItemsModalList.innerHTML.includes('Tea'), 'This Week combines Today and Yesterday');
 
-    // 5. This Month view includes Cold Coffee & Today's items (plus null-price catalog fallback for Tea = ₹15)
-    sandbox.setSellingItemsPeriod('month');
+    // 6. All Time view, Custom Date Range, and Month Picker (onSellingMonthChanged)
+    sandbox.setSellingItemsPeriod('all');
+    assert.ok(els.sellingItemsModalList.innerHTML.includes('Vintage Cake'), 'All Time view includes historical items');
+    els.sellingCustomStartDate.value = '2025-05-01';
+    els.sellingCustomEndDate.value = '2025-05-31';
+    sandbox.onSellingCustomDateChanged();
+    assert.strictEqual(els.reportCustomStartDate.value, '2025-05-01', 'Custom start date syncs to Executive Overview');
+    assert.ok(els.sellingItemsModalList.innerHTML.includes('Vintage Cake') && !els.sellingItemsModalList.innerHTML.includes('Tea'));
+
+    els.sellingMonthInput.value = '2025-05';
+    sandbox.onSellingMonthChanged();
+    assert.strictEqual(els.reportDateSelect.value, '2025-05', 'Month picker syncs back to Executive Overview');
+    assert.strictEqual(els.reportActiveRangeLabel.textContent, 'Month (2025-05)', 'Month picker sets accurate range label');
+    assert.ok(els.sellingItemsModalList.innerHTML.includes('Vintage Cake') && !els.sellingItemsModalList.innerHTML.includes('Tea'));
+
+    // 7. Reset Month Picker to current month -> includes Cold Coffee & Today's items (plus null-price catalog fallback for Tea = ₹15)
+    els.sellingMonthInput.value = monthISO;
+    sandbox.onSellingMonthChanged();
     assert.ok(els.sellingItemsModalList.innerHTML.includes('Cold Coffee') && els.sellingItemsModalList.innerHTML.includes('Tea'));
     const monthAgg = sandbox.aggregateSellingItems(sandbox.orderHistory, { sortBy: 'qty' });
     const teaAgg = monthAgg.find(i => i.name === 'Tea');
     assert.strictEqual(teaAgg.qty, 6, 'Tea qty across month should be 5 + 1');
     assert.strictEqual(teaAgg.revenue, 90, 'Null price must fall back to catalog price (5*15 + 1*15 = 90)');
 
-    // 6. Cashier RBAC locks period to Today and hides Yesterday / This Month pills
+    // 8. Cashier RBAC locks period to Today, clamps currentDashboardRange, and hides ALL 5 non-Today pills
     cashierRestricted = true;
-    sandbox.setSellingItemsPeriod('month');
+    sandbox.setSellingItemsPeriod('all');
+    assert.strictEqual(sandbox.currentDashboardRange, 'today', 'Cashier mode clamps currentDashboardRange to today');
     assert.strictEqual(periodBtns[0].style.display, '');
-    assert.strictEqual(periodBtns[1].style.display, 'none', 'Cashier cannot access Yesterday pill');
-    assert.strictEqual(periodBtns[2].style.display, 'none', 'Cashier cannot access This Month pill');
+    for (let i = 1; i < periodBtns.length; i++) {
+      assert.strictEqual(periodBtns[i].style.display, 'none', `Cashier must not access ${periodBtns[i].getAttribute('data-period')} pill`);
+    }
+    assert.ok(dashRenderCalls >= 6, 'Filter changes must trigger 2-way Executive Overview re-renders');
   });
 
   // -------------------------------------------------------------------------
@@ -353,7 +437,7 @@ function makeMockEl(id = '', tag = 'div') {
     assert.ok(indexHtml.includes('id="catalogCategoryChips" class="catalog-category-scroll"'), 'catalogCategoryChips must use .catalog-category-scroll');
     assert.ok(posCss.includes('.catalog-category-scroll') && posCss.includes('flex-wrap: nowrap;') && posCss.includes('overflow-x: auto;'), 'css/pos.css must configure horizontal nowrap scroll');
     assert.ok(posCss.includes('.catalog-cat-chip') && posCss.includes('flex: 0 0 auto;') && posCss.includes('white-space: nowrap;'), 'css/pos.css must prevent category pills from shrinking or wrapping');
-    assert.ok(modalsCss.includes('.kot-comment-toggle-btn') && modalsCss.includes('.selling-items-modal-box'), 'css/modals.css must include KOT comment and Selling Items modal styles');
+    assert.ok(modalsCss.includes('.kot-comment-toggle-btn') && modalsCss.includes('.selling-items-fullpage'), 'css/modals.css must include KOT comment and full-page Selling Items styles');
   });
 
   // -------------------------------------------------------------------------

@@ -1649,62 +1649,122 @@
     color: #64748B;
     border: 1px solid #E2E8F0;
 }
-.selling-items-modal-box {
-    max-width: 540px;
-    width: 94%;
-    max-height: 86vh;
+.modal-overlay.selling-items-fullpage,
+.selling-items-fullpage {
+    position: fixed;
+    inset: 0;
+    z-index: 1000035;
+    width: 100%;
+    height: 100vh;
+    height: 100dvh;
+    padding: 0 !important;
+    align-items: stretch !important;
+    justify-content: flex-start !important;
+    background: var(--canvas, #F8F6F2) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
     display: flex;
     flex-direction: column;
-    padding: 18px 20px;
     overflow: hidden;
 }
-.selling-items-modal-header {
+.selling-page-topbar {
+    flex-shrink: 0;
+    background: #FFFFFF;
+    border-bottom: 1.5px solid var(--border, #E2E8F0);
+    padding: 12px max(16px, env(safe-area-inset-right, 16px)) 12px max(16px, env(safe-area-inset-left, 16px));
+    padding-top: max(12px, env(safe-area-inset-top, 12px));
+}
+.selling-page-topbar-inner {
+    max-width: 1080px;
+    margin: 0 auto;
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding-bottom: 12px;
-    border-bottom: 1px solid var(--border, #E2E8F0);
+    gap: 10px;
+}
+.selling-page-title-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
 }
 .selling-items-close-btn {
-    width: 34px;
-    height: 34px;
+    min-height: 40px;
+    padding: 6px 12px;
     border-radius: 10px;
-    border: 1px solid var(--border, #E2E8F0);
+    border: 1.5px solid var(--border, #E2E8F0);
     background: var(--canvas, #F8F6F2);
-    color: var(--ink, #0F172A);
+    color: var(--em-dark, #0F3D33);
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    gap: 4px;
+    font-size: 12.5px;
+    font-weight: 700;
     cursor: pointer;
     flex-shrink: 0;
 }
 .selling-items-close-btn:hover {
-    background: #FEE2E2;
-    color: #DC2626;
-    border-color: #FECACA;
+    background: var(--em-dark, #0F3D33);
+    color: #FFFFFF;
+    border-color: var(--em-dark, #0F3D33);
 }
-.selling-items-controls {
+.selling-active-filter-badge {
+    font-size: 11px;
+    font-weight: 800;
+    color: var(--em-dark, #0F3D33);
+    background: var(--mint-bg, #E6F4EA);
+    border: 1px solid rgba(15, 61, 51, 0.16);
+    padding: 5px 10px;
+    border-radius: 999px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    max-width: 45vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.selling-page-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    padding: 14px max(16px, env(safe-area-inset-right, 16px)) max(24px, env(safe-area-inset-bottom, 24px)) max(16px, env(safe-area-inset-left, 16px));
+}
+.selling-page-container {
+    max-width: 1080px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.selling-page-controls-card {
+    background: #FFFFFF;
+    border: 1px solid var(--border, #E2E8F0);
+    border-radius: 16px;
+    padding: 12px 14px;
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 12px 0 10px 0;
 }
 .selling-items-period-pills {
     display: flex;
     gap: 6px;
     flex-wrap: nowrap;
     overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
     scrollbar-width: none;
+    padding: 2px 0;
 }
 .selling-items-period-pills::-webkit-scrollbar {
     display: none;
 }
 .selling-period-pill {
-    flex: 1;
-    min-width: 84px;
-    padding: 7px 12px;
-    border-radius: 10px;
+    flex: 0 0 auto;
+    min-height: 40px;
+    padding: 8px 13px;
+    border-radius: 999px;
     border: 1.5px solid var(--border, #E2E8F0);
     background: #FFFFFF;
     color: var(--muted, #475569);
@@ -1718,29 +1778,67 @@
     border-color: var(--em-dark, #0F3D33);
     color: #FFFFFF;
 }
+.selling-extra-filter-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.selling-filter-input {
+    min-height: 40px;
+    padding: 6px 10px;
+    border-radius: 10px;
+    border: 1.5px solid var(--border, #E2E8F0);
+    background: var(--canvas, #F8F6F2);
+    color: var(--ink, #0F172A);
+    font-size: 13px;
+    font-weight: 600;
+}
 .selling-items-toolbar-row {
     display: flex;
     align-items: center;
     gap: 8px;
 }
+.selling-secondary-filters-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+.selling-filter-select {
+    width: 100%;
+    min-height: 40px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1.5px solid var(--border, #E2E8F0);
+    background: var(--canvas, #F8F6F2);
+    color: var(--ink, #0F172A);
+    font-size: 13px;
+    font-weight: 700;
+}
 .selling-items-search-wrap {
     flex: 1;
     min-width: 0;
+    min-height: 40px;
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 0 10px;
+    padding: 0 12px;
     border-radius: 10px;
     border: 1.5px solid var(--border, #E2E8F0);
     background: #FFFFFF;
     color: var(--muted, #64748B);
 }
+.selling-items-search-wrap:focus-within {
+    border-color: var(--em-dark, #0F3D33);
+    box-shadow: 0 0 0 2px rgba(15, 61, 51, 0.16);
+}
 .selling-items-search-wrap input {
     border: none;
     outline: none;
     width: 100%;
+    min-height: 38px;
     padding: 8px 0;
-    font-size: 12.5px;
+    font-size: 13px;
     background: transparent;
     color: var(--ink, #0F172A);
 }
@@ -1748,17 +1846,23 @@
     display: inline-flex;
     border-radius: 10px;
     border: 1.5px solid var(--border, #E2E8F0);
-    overflow: hidden;
     flex-shrink: 0;
 }
 .selling-sort-btn {
-    padding: 7px 11px;
+    min-height: 40px;
+    padding: 8px 13px;
     border: none;
     background: #FFFFFF;
     color: var(--muted, #475569);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 700;
     cursor: pointer;
+}
+.selling-sort-btn:first-child {
+    border-radius: 8px 0 0 8px;
+}
+.selling-sort-btn:last-child {
+    border-radius: 0 8px 8px 0;
 }
 .selling-sort-btn.active {
     background: var(--em-dark, #0F3D33);
@@ -1767,94 +1871,148 @@
 .selling-items-summary-strip {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
-    gap: 8px;
-    padding: 8px 10px;
-    border-radius: 10px;
-    background: var(--canvas, #F8F6F2);
-    border: 1px solid var(--border, #E2E8F0);
-    margin-bottom: 10px;
+    gap: 10px;
 }
 .selling-summary-metric {
+    background: #FFFFFF;
+    border: 1px solid var(--border, #E2E8F0);
+    border-radius: 14px;
+    padding: 12px 10px;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 2px;
+    gap: 3px;
 }
 .selling-summary-metric span {
     font-size: 10.5px;
-    font-weight: 600;
+    font-weight: 700;
     color: var(--muted, #64748B);
     text-transform: uppercase;
+    letter-spacing: 0.3px;
 }
 .selling-summary-metric strong {
-    font-size: 14px;
+    font-size: 17px;
     font-weight: 800;
     color: var(--em-dark, #0F3D33);
     font-variant-numeric: tabular-nums;
 }
 .selling-items-modal-list {
-    flex: 1;
-    overflow-y: auto;
-    -webkit-overflow-scrolling: touch;
-    padding-right: 2px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
 }
 .selling-item-row {
+    background: #FFFFFF;
+    border: 1px solid var(--border, #E2E8F0);
+    border-radius: 14px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 9px 6px;
-    border-bottom: 1px dashed var(--border, #E2E8F0);
+    gap: 12px;
+    padding: 12px 14px;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 76px;
 }
 .selling-item-left {
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 11px;
     min-width: 0;
     flex: 1;
 }
 .selling-item-meta {
     min-width: 0;
+    flex: 1;
+}
+.selling-item-name-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
 }
 .selling-item-name {
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 700;
     color: var(--ink, #0F172A);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+.selling-item-cat-pill {
+    font-size: 10px;
+    font-weight: 700;
+    color: #334155;
+    background: var(--canvas, #F8F6F2);
+    border: 1px solid var(--border, #E2E8F0);
+    padding: 1px 7px;
+    border-radius: 999px;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
 .selling-item-sub {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--muted, #64748B);
+    margin-top: 2px;
     font-variant-numeric: tabular-nums;
+}
+.selling-share-track {
+    margin-top: 6px;
+    height: 5px;
+    width: 100%;
+    max-width: 240px;
+    background: #EEF2F6;
+    border-radius: 999px;
+    overflow: hidden;
+}
+.selling-share-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #0F3D33, #047857);
+    border-radius: 999px;
 }
 .selling-item-right {
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    gap: 2px;
+    gap: 3px;
     flex-shrink: 0;
     font-variant-numeric: tabular-nums;
 }
 .selling-item-qty-pill {
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 800;
     color: var(--em-dark, #0F3D33);
     background: var(--mint-bg, #E6F4EA);
-    padding: 2px 8px;
+    padding: 3px 10px;
     border-radius: 999px;
 }
 .selling-item-rev {
-    font-size: 12.5px;
+    font-size: 14px;
     font-weight: 800;
     color: var(--ink, #0F172A);
 }
 .selling-items-empty {
+    background: #FFFFFF;
+    border: 1.5px dashed var(--border, #CBD5E1);
+    border-radius: 14px;
     text-align: center;
-    padding: 32px 14px;
-    font-size: 12.5px;
+    padding: 40px 16px;
+    font-size: 13px;
     color: var(--muted, #64748B);
+}
+@media (max-width: 640px) {
+    .selling-items-close-btn,
+    .selling-period-pill,
+    .selling-sort-btn,
+    .selling-filter-select,
+    .selling-filter-input,
+    .selling-items-search-wrap {
+        min-height: 44px;
+    }
+    .selling-items-search-wrap input,
+    .selling-filter-select,
+    .selling-filter-input {
+        font-size: 16px;
+    }
 }
 
 
