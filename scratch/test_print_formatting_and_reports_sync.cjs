@@ -133,7 +133,7 @@ async function itAsync(name, fn) {
     });
 
     it('POS-PRN-03: sendKotToPrinter direct fallback uses GS V cut and pipes instead of unicode bullets', () => {
-        assert.ok(posJs.includes('Server: ${billerName}\\n'), 'sendKotToPrinter must use clean pipe instead of unicode bullet');
+        assert.ok(posJs.includes('Server: ${safeKotField(billerName)}\\n') || posJs.includes('Server: ${billerName}\\n'), 'sendKotToPrinter must use clean pipe instead of unicode bullet');
         assert.ok(posJs.includes('FEED_AND_CUT = \'\\x0A\\x0A\\x0A\\x0A\' + GS + \'V\\x42\\x00\''), 'sendKotToPrinter must use standard GS V cut');
     });
 

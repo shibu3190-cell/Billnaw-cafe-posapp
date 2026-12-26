@@ -198,11 +198,11 @@ it('SEC4-03: sendEscPosToPrinter() HTML path populates invoice title, store addr
 });
 
 it('SEC4-04: sendEscPosToPrinter() ESC/POS thermal text stream outputs Store Name, Address, Phone, FSSAI, GSTIN, and TAX/RETAIL header', () => {
-    assert(posJs.includes("receiptText += ALIGN_CENTER + DOUBLE_SIZE + BOLD_ON + (shopProfile.name || 'billnaw')"), 'ESC/POS store name missing');
-    assert(posJs.includes("if(shopProfile.address) receiptText += shopProfile.address + '\\n'"), 'ESC/POS address missing');
-    assert(posJs.includes("if(shopProfile.phone) receiptText += 'Tel: ' + shopProfile.phone + '\\n'"), 'ESC/POS phone missing');
-    assert(posJs.includes("if(shopProfile.fssai) receiptText += 'FSSAI Lic. No.: ' + shopProfile.fssai + '\\n'"), 'ESC/POS fssai missing');
-    assert(posJs.includes("if(isGstActive && shopProfile.gstin) receiptText += 'GSTIN: ' + shopProfile.gstin + '\\n'"), 'ESC/POS gstin missing');
+    assert(posJs.includes("receiptText += ALIGN_CENTER + DOUBLE_SIZE + BOLD_ON + safeEscField(shopProfile.name || 'billnaw')") || posJs.includes("receiptText += ALIGN_CENTER + DOUBLE_SIZE + BOLD_ON + (shopProfile.name || 'billnaw')"), 'ESC/POS store name missing');
+    assert(posJs.includes("if(shopProfile.address) receiptText += safeEscField(shopProfile.address) + '\\n'") || posJs.includes("if(shopProfile.address) receiptText += shopProfile.address + '\\n'"), 'ESC/POS address missing');
+    assert(posJs.includes("if(shopProfile.phone) receiptText += 'Tel: ' + safeEscField(shopProfile.phone) + '\\n'") || posJs.includes("if(shopProfile.phone) receiptText += 'Tel: ' + shopProfile.phone + '\\n'"), 'ESC/POS phone missing');
+    assert(posJs.includes("if(shopProfile.fssai) receiptText += 'FSSAI Lic. No.: ' + safeEscField(shopProfile.fssai) + '\\n'") || posJs.includes("if(shopProfile.fssai) receiptText += 'FSSAI Lic. No.: ' + shopProfile.fssai + '\\n'"), 'ESC/POS fssai missing');
+    assert(posJs.includes("if(isGstActive && shopProfile.gstin) receiptText += 'GSTIN: ' + safeEscField(shopProfile.gstin) + '\\n'") || posJs.includes("if(isGstActive && shopProfile.gstin) receiptText += 'GSTIN: ' + shopProfile.gstin + '\\n'"), 'ESC/POS gstin missing');
     assert(posJs.includes("(isGstActive ? 'TAX INVOICE' : 'RETAIL INVOICE')"), 'ESC/POS invoice title missing');
 });
 

@@ -611,10 +611,26 @@ window.filterCatalogTable = filterCatalogTable;
 
 let catalogActiveCategoryFilter = 'All';
 
+// --- Menu Inventory Long-Press Multi-Select State ---
+let _menuMultiSelectMode = false;
+const _selectedMenuIds = new Set();
+let _menuLongPressTimer = null;
+let _menuLongPressOrigin = null;
+let _suppressCatalogClickUntil = 0;
+let _catalogPointerListenersBound = false;
+let _lastVisibleCatalogIds = [];
+
 function filterCatalogByCategory(cat) {
     _catalogRenderLimit = _CATALOG_PAGE_SIZE;
     catalogActiveCategoryFilter = cat;
     renderMenuCatalogUI();
+    if (typeof document !== 'undefined') {
+        const chipsContainer = document.getElementById('catalogCategoryChips');
+        const activeChip = chipsContainer ? chipsContainer.querySelector('.catalog-cat-chip.active') : null;
+        if (activeChip && typeof activeChip.scrollIntoView === 'function') {
+            try { activeChip.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' }); } catch (_) {}
+        }
+    }
 }
 window.filterCatalogByCategory = filterCatalogByCategory;
 
@@ -625,6 +641,7 @@ function switchMenuSubTab(subTab) {
     const catBtn = document.getElementById('tabMenuCategoriesBtn');
 
     if (subTab === 'categories') {
+        if (_menuMultiSelectMode) exitMenuMultiSelectMode();
         if (invView) invView.style.display = 'none';
         if (catView) catView.style.display = 'block';
         if (invBtn) invBtn.classList.remove('active');
@@ -639,6 +656,354 @@ function switchMenuSubTab(subTab) {
     }
 }
 window.switchMenuSubTab = switchMenuSubTab;
+
+function _cancelMenuLongPressTimer() {
+    if (_menuLongPressTimer) {
+        clearTimeout(_menuLongPressTimer);
+        _menuLongPressTimer = null;
+    }
+    _menuLongPressOrigin = null;
+}
+
+function syncMenuBulkActionBar() {
+    if (typeof document === 'undefined') return;
+    const bar = document.getElementById('menuBulkActionBar');
+    const countEl = document.getElementById('menuBulkSelectedCount');
+    const selectAllBtn = document.getElementById('btnMenuBulkSelectAll');
+    const toggleBtn = document.getElementById('btnMenuMultiSelectToggle');
+    const listEl = document.getElementById('cleanItemCardsList');
+
+    // Prune any selected IDs that are no longer active
+    const activeIds = new Set(
+        (Array.isArray(menuItems) ? menuItems : [])
+            .filter(i => i && !i.isDeleted && i.isAvailable !== false && i.is_active !== false)
+            .map(i => String(i.id))
+    );
+    for (const id of Array.from(_selectedMenuIds)) {
+        if (!activeIds.has(id)) _selectedMenuIds.delete(id);
+    }
+
+    const selCount = _selectedMenuIds.size;
+    if (bar) bar.style.display = _menuMultiSelectMode ? 'flex' : 'none';
+    if (countEl) countEl.textContent = `${selCount} selected`;
+    if (listEl && listEl.classList) {
+        listEl.classList.toggle('menu-multiselect-active', _menuMultiSelectMode);
+        listEl.querySelectorAll('.clean-item-card[data-catalog-item-id]').forEach(cardEl => {
+            const cid = String(cardEl.getAttribute('data-catalog-item-id') || '');
+            const isSel = _menuMultiSelectMode && _selectedMenuIds.has(cid);
+            cardEl.classList.toggle('is-selected', isSel);
+            cardEl.setAttribute('aria-selected', isSel ? 'true' : 'false');
+        });
+    }
+    if (selectAllBtn) {
+        const allVisibleSelected = _lastVisibleCatalogIds.length > 0 && _lastVisibleCatalogIds.every(id => _selectedMenuIds.has(id));
+        selectAllBtn.textContent = allVisibleSelected ? 'Deselect All' : 'Select All';
+    }
+    if (toggleBtn && toggleBtn.classList) {
+        toggleBtn.classList.toggle('active', _menuMultiSelectMode);
+        const span = toggleBtn.querySelector('span');
+        if (span) span.textContent = _menuMultiSelectMode ? 'Done' : 'Select';
+    }
+    ['btnMenuBulkOutOfStock', 'btnMenuBulkInStock', 'btnMenuBulkDelete'].forEach(btnId => {
+        const b = document.getElementById(btnId);
+        if (b) b.disabled = selCount === 0;
+    });
+}
+window.syncMenuBulkActionBar = syncMenuBulkActionBar;
+
+function enterMenuMultiSelectMode(initialId = null) {
+    _menuMultiSelectMode = true;
+    if (initialId !== null && initialId !== undefined && String(initialId).trim() !== '') {
+        _selectedMenuIds.add(String(initialId));
+    }
+    syncMenuBulkActionBar();
+}
+window.enterMenuMultiSelectMode = enterMenuMultiSelectMode;
+
+function exitMenuMultiSelectMode() {
+    _cancelMenuLongPressTimer();
+    _menuMultiSelectMode = false;
+    _selectedMenuIds.clear();
+    _suppressCatalogClickUntil = 0;
+    syncMenuBulkActionBar();
+}
+window.exitMenuMultiSelectMode = exitMenuMultiSelectMode;
+
+function toggleMenuMultiSelectMode() {
+    if (_menuMultiSelectMode) {
+        exitMenuMultiSelectMode();
+    } else {
+        enterMenuMultiSelectMode(null);
+    }
+}
+window.toggleMenuMultiSelectMode = toggleMenuMultiSelectMode;
+
+function toggleMenuItemSelection(id) {
+    const key = String(id ?? '').trim();
+    if (!key) return;
+    if (!_menuMultiSelectMode) _menuMultiSelectMode = true;
+    if (_selectedMenuIds.has(key)) {
+        _selectedMenuIds.delete(key);
+    } else {
+        _selectedMenuIds.add(key);
+    }
+    syncMenuBulkActionBar();
+}
+window.toggleMenuItemSelection = toggleMenuItemSelection;
+
+function toggleSelectAllVisibleCatalogItems() {
+    if (!_menuMultiSelectMode) _menuMultiSelectMode = true;
+    const allVisibleSelected = _lastVisibleCatalogIds.length > 0 && _lastVisibleCatalogIds.every(id => _selectedMenuIds.has(id));
+    if (allVisibleSelected) {
+        _lastVisibleCatalogIds.forEach(id => _selectedMenuIds.delete(id));
+    } else {
+        _lastVisibleCatalogIds.forEach(id => _selectedMenuIds.add(id));
+    }
+    syncMenuBulkActionBar();
+}
+window.toggleSelectAllVisibleCatalogItems = toggleSelectAllVisibleCatalogItems;
+
+function _bindCatalogLongPressListeners(container) {
+    if (!container || _catalogPointerListenersBound || typeof container.addEventListener !== 'function') return;
+    _catalogPointerListenersBound = true;
+
+    const getCardFromTarget = (target) => {
+        if (!target || typeof target.closest !== 'function') return null;
+        if (target.closest('.action-dropdown, .clean-item-more-btn, button, a, input')) return null;
+        return target.closest('.clean-item-card[data-catalog-item-id]');
+    };
+
+    const startLongPress = (cardEl, x, y) => {
+        if (!cardEl || _menuMultiSelectMode) return;
+        const itemId = cardEl.getAttribute('data-catalog-item-id');
+        if (!itemId) return;
+        _cancelMenuLongPressTimer();
+        _menuLongPressOrigin = { x: Number(x) || 0, y: Number(y) || 0 };
+        _menuLongPressTimer = setTimeout(() => {
+            _menuLongPressTimer = null;
+            _menuLongPressOrigin = null;
+            _suppressCatalogClickUntil = Date.now() + 650;
+            if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+                try { navigator.vibrate(20); } catch (_) {}
+            }
+            enterMenuMultiSelectMode(itemId);
+        }, 500);
+    };
+
+    container.addEventListener('pointerdown', (e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        const cardEl = getCardFromTarget(e.target);
+        if (cardEl) startLongPress(cardEl, e.clientX, e.clientY);
+    });
+
+    container.addEventListener('pointermove', (e) => {
+        if (!_menuLongPressTimer || !_menuLongPressOrigin) return;
+        const dx = Math.abs((Number(e.clientX) || 0) - _menuLongPressOrigin.x);
+        const dy = Math.abs((Number(e.clientY) || 0) - _menuLongPressOrigin.y);
+        if (dx > 10 || dy > 10) _cancelMenuLongPressTimer();
+    });
+
+    container.addEventListener('pointerup', _cancelMenuLongPressTimer);
+    container.addEventListener('pointercancel', _cancelMenuLongPressTimer);
+    container.addEventListener('pointerleave', _cancelMenuLongPressTimer);
+
+    container.addEventListener('contextmenu', (e) => {
+        const cardEl = getCardFromTarget(e.target);
+        if (cardEl && (_menuLongPressTimer || _menuMultiSelectMode)) {
+            e.preventDefault();
+        }
+    });
+
+    container.addEventListener('click', (e) => {
+        if (_suppressCatalogClickUntil > 0) {
+            const nowMs = Date.now();
+            const shouldSuppress = nowMs <= _suppressCatalogClickUntil && Boolean(getCardFromTarget(e.target));
+            _suppressCatalogClickUntil = 0;
+            if (shouldSuppress) {
+                e.preventDefault();
+                e.stopPropagation();
+                return;
+            }
+        }
+        if (!_menuMultiSelectMode) return;
+        const cardEl = getCardFromTarget(e.target);
+        if (!cardEl) return;
+        e.preventDefault();
+        e.stopPropagation();
+        toggleMenuItemSelection(cardEl.getAttribute('data-catalog-item-id'));
+    });
+}
+
+function _canCurrentStaffRunBulkMenuActions() {
+    if (typeof canCurrentStaffManageMenu === 'function' && !canCurrentStaffManageMenu()) {
+        return false;
+    }
+    const rawRole = (typeof window !== 'undefined' && window.currentStaff && window.currentStaff.role)
+        ? String(window.currentStaff.role)
+        : ((typeof currentStaff !== 'undefined' && currentStaff && currentStaff.role) ? String(currentStaff.role) : '');
+    if (!rawRole) return true; // Single-device legacy owner session without staff profile
+    const normRole = rawRole.trim().toLowerCase();
+    return normRole === 'admin' || normRole === 'owner' || normRole === 'superadmin' || normRole === 'manager';
+}
+
+function _executeBulkSetMenuItemsStockStatus(safeMode) {
+    const selectedIds = Array.from(_selectedMenuIds);
+    if (selectedIds.length === 0) return false;
+    const selectedSet = new Set(selectedIds);
+    const nowTs = Date.now();
+    const stockModifiedIds = [];
+    let updatedCount = 0;
+
+    (Array.isArray(menuItems) ? menuItems : []).forEach(item => {
+        if (!item || item.isDeleted || item.isAvailable === false || item.is_active === false) return;
+        if (!selectedSet.has(String(item.id))) return;
+        if (safeMode === 'out') {
+            if (!item.trackStock) {
+                item.wasUnlimitedBeforeOutOfStock = true;
+            } else if (Number(item.stockQty) > 0) {
+                item.prevStockQty = Number(item.stockQty);
+                item.wasUnlimitedBeforeOutOfStock = false;
+            }
+            item.trackStock = true;
+            item.stockQty = 0;
+            item.stock = 0;
+            item.stockUpdatedAt = nowTs;
+            item.updatedAt = nowTs;
+        } else {
+            if (item.wasUnlimitedBeforeOutOfStock) {
+                item.trackStock = false;
+                delete item.wasUnlimitedBeforeOutOfStock;
+            } else {
+                const restoredQty = Math.max(1, Number(item.prevStockQty) || 10);
+                item.trackStock = true;
+                item.stockQty = restoredQty;
+                item.stock = restoredQty;
+                delete item.prevStockQty;
+            }
+            item.stockUpdatedAt = nowTs;
+            item.updatedAt = nowTs;
+        }
+        stockModifiedIds.push(String(item.id));
+        updatedCount++;
+    });
+
+    if (updatedCount === 0) return false;
+    if (typeof markMenuCustomized === 'function') {
+        markMenuCustomized();
+    } else if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('billnaw_menu_customized', 'true');
+    }
+    window.menuItems = menuItems;
+    persistMenu({ stockModifiedIds });
+    exitMenuMultiSelectMode();
+    renderMenuUI();
+    renderMenuCatalogUI();
+    if (typeof showToast === 'function') {
+        showToast(
+            safeMode === 'out'
+                ? `${updatedCount} item${updatedCount === 1 ? '' : 's'} marked Out of Stock.`
+                : `${updatedCount} item${updatedCount === 1 ? '' : 's'} marked Back In Stock.`,
+            'success'
+        );
+    }
+    return true;
+}
+
+function bulkSetMenuItemsStockStatus(mode) {
+    const safeMode = mode === 'in' ? 'in' : 'out';
+    if (_selectedMenuIds.size === 0) {
+        if (typeof showToast === 'function') showToast('Select at least one menu item first.', 'info');
+        return false;
+    }
+    if (!_canCurrentStaffRunBulkMenuActions()) {
+        _requireMenuPermission(
+            safeMode === 'out' ? 'mark selected items out of stock' : 'mark selected items back in stock',
+            () => _executeBulkSetMenuItemsStockStatus(safeMode)
+        );
+        return false;
+    }
+    return _executeBulkSetMenuItemsStockStatus(safeMode);
+}
+window.bulkSetMenuItemsStockStatus = bulkSetMenuItemsStockStatus;
+
+function _executeBulkDeleteSelectedMenuItems() {
+    const selectedIds = Array.from(_selectedMenuIds);
+    if (selectedIds.length === 0) return false;
+    const count = selectedIds.length;
+    if (typeof confirm === 'function' && !confirm(`Delete ${count} selected menu item${count === 1 ? '' : 's'} permanently?`)) {
+        return false;
+    }
+
+    const selectedSet = new Set(selectedIds);
+    const nowIso = new Date().toISOString();
+    const nowTs = Date.now();
+    const openTableReferencedIds = new Set();
+    if (typeof tablesInfo !== 'undefined' && tablesInfo) {
+        Object.values(tablesInfo).forEach(t => {
+            if (t && Array.isArray(t.items)) {
+                t.items.forEach(it => {
+                    if (it && it.id !== undefined) openTableReferencedIds.add(String(it.id));
+                });
+            }
+        });
+    }
+
+    let deletedCount = 0;
+    (Array.isArray(menuItems) ? menuItems : []).forEach(item => {
+        if (!item || item.isDeleted || !selectedSet.has(String(item.id))) return;
+        if (typeof recordDeletedMenuItemId === 'function') recordDeletedMenuItemId(item.id);
+        if (item.name && typeof recordDeletedMenuItemName === 'function') recordDeletedMenuItemName(item.name);
+        item.isDeleted = true;
+        item.isAvailable = false;
+        item.is_active = false;
+        item.deletedAt = nowIso;
+        item.updatedAt = nowTs;
+        deletedCount++;
+    });
+
+    menuItems = (Array.isArray(menuItems) ? menuItems : []).filter(item => {
+        if (!item) return false;
+        if (selectedSet.has(String(item.id))) {
+            return openTableReferencedIds.has(String(item.id));
+        }
+        return true;
+    });
+
+    if (typeof markMenuCustomized === 'function') {
+        markMenuCustomized();
+    } else if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('billnaw_menu_customized', 'true');
+    }
+    window.menuItems = menuItems;
+    persistMenu({ stockModifiedIds: [] });
+    exitMenuMultiSelectMode();
+    renderMenuUI();
+    renderMenuCatalogUI();
+    if (typeof showToast === 'function') {
+        showToast(`Deleted ${deletedCount} menu item${deletedCount === 1 ? '' : 's'}.`, 'success');
+    }
+    return true;
+}
+
+function bulkDeleteSelectedMenuItems() {
+    if (_selectedMenuIds.size === 0) {
+        if (typeof showToast === 'function') showToast('Select at least one menu item first.', 'info');
+        return false;
+    }
+    if (!_canCurrentStaffRunBulkMenuActions()) {
+        _requireMenuPermission('delete selected menu items', () => _executeBulkDeleteSelectedMenuItems());
+        return false;
+    }
+    return _executeBulkDeleteSelectedMenuItems();
+}
+window.bulkDeleteSelectedMenuItems = bulkDeleteSelectedMenuItems;
+
+if (typeof window !== 'undefined') {
+    window._getMenuMultiSelectState = () => ({
+        active: _menuMultiSelectMode,
+        selectedIds: Array.from(_selectedMenuIds)
+    });
+}
 
 function renderMenuCatalogUI() {
     if (typeof window !== 'undefined' && Array.isArray(window.menuItems) && window.menuItems.length > 0 && (!Array.isArray(menuItems) || menuItems.length === 0)) {
@@ -665,19 +1030,22 @@ function renderMenuCatalogUI() {
         refreshAiMenuQuotaPill();
     }
 
-    // 2. Render Category Filter Chips (skip rebuild when unchanged)
+    // 2. Render Horizontally Scrollable Category Filter Chips (skip rebuild when unchanged)
     const chipsContainer = document.getElementById('catalogCategoryChips');
     if (chipsContainer) {
         const catsArr = Array.isArray(menuCategories) ? menuCategories : [];
         const chipsSig = `${catalogActiveCategoryFilter || 'All'}||${catsArr.join('|')}`;
         if (!chipsContainer.dataset || chipsContainer.dataset.renderSig !== chipsSig) {
-            const chipsHtml = catsArr.map(cat => `
-                <button type="button" class="btn btn-outline" data-category="${_menuEsc(cat)}" onclick="filterCatalogByCategory(this.dataset.category)" style="font-size: 11px; padding: 4px 10px; border-radius: 12px; font-weight: 700; ${catalogActiveCategoryFilter === cat ? 'background: #143832; color: #FFFFFF; border-color: #143832;' : 'color: #4B5563; background: #FFFFFF;'}">
+            const chipsHtml = catsArr.map(cat => {
+                const isActive = catalogActiveCategoryFilter === cat;
+                return `
+                <button type="button" class="btn btn-outline catalog-cat-chip${isActive ? ' active' : ''}" data-category="${_menuEsc(cat)}" onclick="filterCatalogByCategory(this.dataset.category)">
                     ${_menuEsc(cat)}
                 </button>
-            `).join('');
+            `;
+            }).join('');
             const addBtnHtml = `
-                <button type="button" class="btn btn-outline" onclick="promptAddNewCategoryFromModal()" title="Add New Category" style="font-size: 11px; padding: 4px 10px; border-radius: 12px; font-weight: 700; color: #143832; background: #E6F4EA; border: 1px dashed #34A853;">
+                <button type="button" class="btn btn-outline catalog-cat-chip catalog-cat-add-chip" onclick="promptAddNewCategoryFromModal()" title="Add New Category">
                     + Category
                 </button>
             `;
@@ -703,7 +1071,9 @@ function renderMenuCatalogUI() {
 
     // 4. Render Clean Item Cards with flicker-free keyed in-place DOM diffing
     if (cleanCardsContainer) {
+        _bindCatalogLongPressListeners(cleanCardsContainer);
         if (!Array.isArray(menuItems) || menuItems.length === 0) {
+            _lastVisibleCatalogIds = [];
             cleanCardsContainer.innerHTML = `
                 <div id="catalogMenuEmptyState" style="text-align: center; padding: 48px 20px; background: #FFFFFF; border: 1.5px dashed #CBD5E1; border-radius: 16px; margin: 12px 0;">
                     <div style="width: 56px; height: 56px; border-radius: 50%; background: #F0FDF4; color: #143832; display: inline-flex; align-items: center; justify-content: center; margin-bottom: 12px; border: 1px solid #BBF7D0;">
@@ -724,6 +1094,7 @@ function renderMenuCatalogUI() {
                 </div>
             `;
         } else if (itemsToRender.length === 0) {
+            _lastVisibleCatalogIds = [];
             cleanCardsContainer.innerHTML = `
                 <div style="text-align: center; padding: 36px 16px; background: #FFFFFF; border: 1.5px dashed #E5E7EB; border-radius: 14px; color: var(--text-muted); font-size: 13px;">
                     No menu items found matching current search.
@@ -741,6 +1112,7 @@ function renderMenuCatalogUI() {
             const isCatalogWindowed = (typeof window === 'undefined' || !window._disableMenuWindowing);
             const shouldWindowCatalog = isCatalogWindowed && totalCatalogMatching > _catalogRenderLimit;
             const visibleCatalogItems = shouldWindowCatalog ? itemsToRender.slice(0, _catalogRenderLimit) : itemsToRender;
+            _lastVisibleCatalogIds = visibleCatalogItems.map(item => String(item.id));
 
             const existingCatalogCards = (cleanCardsContainer.querySelectorAll && typeof cleanCardsContainer.querySelectorAll === 'function')
                 ? cleanCardsContainer.querySelectorAll('.clean-item-card[data-catalog-item-id]')
@@ -791,6 +1163,7 @@ function renderMenuCatalogUI() {
                         }
                     }
                 });
+                syncMenuBulkActionBar();
                 return;
             }
 
@@ -798,9 +1171,13 @@ function renderMenuCatalogUI() {
                 const stockMeta = getCatalogStockMeta(item);
                 const thumbSrc = _resolveStableMenuThumb(item);
                 const safeItemId = _menuEsc(String(item.id));
+                const isSelected = _menuMultiSelectMode && _selectedMenuIds.has(String(item.id));
                 return `
-                <div class="clean-item-card" data-catalog-item-id="${safeItemId}">
+                <div class="clean-item-card${isSelected ? ' is-selected' : ''}" data-catalog-item-id="${safeItemId}" aria-selected="${isSelected ? 'true' : 'false'}">
                     <div class="clean-item-left">
+                        <span class="menu-select-check" aria-hidden="true">
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
+                        </span>
                         <img src="${_menuEsc(thumbSrc)}" data-resolved-src="${_menuEsc(thumbSrc)}" class="clean-item-thumb" alt="${_menuEsc(item.name)}" loading="lazy" decoding="async" data-item-name="${_menuEsc(item.name || '')}" data-item-cat="${_menuEsc(item.category || '')}" onerror="_handleMenuImgError(this)">
                         <div class="clean-item-info">
                             <div class="clean-item-title-row">
@@ -854,6 +1231,7 @@ function renderMenuCatalogUI() {
             }
             cleanCardsContainer.innerHTML = catalogCardsHtml + catalogLoadMoreHtml;
         }
+        syncMenuBulkActionBar();
     }
 }
 window.renderMenuCatalogUI = renderMenuCatalogUI;

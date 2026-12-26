@@ -243,6 +243,7 @@ export function wrapText(text, maxCols, indent = '') {
 export function sanitizeEscPosText(text) {
   if (text === null || text === undefined) return '';
   return String(text)
+    .replace(/\r\n?/g, '\n')
     .replace(/[\u20B9\u20A8]\s*/g, 'Rs. ')
     .replace(/\u00A0/g, ' ')
     .replace(/[\u2022\u25CF\u00B7]/g, '|')
@@ -250,7 +251,8 @@ export function sanitizeEscPosText(text) {
     .replace(/[\u201C\u201D]/g, '"')
     .replace(/[\u2013\u2014]/g, '-')
     .replace(/\u2026/g, '...')
-    .replace(/[^\x00-\x7F]/g, '');
+    .replace(/[\x00-\x09\x0B-\x1F\x7F]/g, '')
+    .replace(/[^\x0A\x20-\x7E]/g, '');
 }
 
 /**
@@ -1171,11 +1173,14 @@ export const ThermalPrinterBridge = {
         parts.push(encodeClean(divider));
       }
 
-      if (data.special_instructions) {
-        const instLines = wrapText(`Note: ${data.special_instructions}`, cols, '  ');
+      const kotNoteText = String(data.special_instructions || data.notes || '').replace(/[\x00-\x1F\x7F]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 200);
+      if (kotNoteText) {
+        parts.push(new Uint8Array([0x1B, 0x45, 0x01])); // Bold On
+        const instLines = wrapText(`NOTE: ${kotNoteText}`, cols, '  ');
         for (const il of instLines) {
           parts.push(encodeClean(`${il}\n`));
         }
+        parts.push(new Uint8Array([0x1B, 0x45, 0x00])); // Bold Off
         parts.push(encodeClean(divider));
       }
 
@@ -1966,6 +1971,7 @@ export async function enqueueCloudKotPrintJob(jobPayload, options = {}) {
   const nowIso = new Date().toISOString();
   const queuedByDeviceId = options.deviceId || jobPayload.queuedByDeviceId || (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_device_id') : null) || `dev_terminal_${Math.random().toString(36).substring(2, 8)}`;
 
+  const relayKotNote = String(jobPayload.special_instructions || jobPayload.notes || '').replace(/[\x00-\x1F\x7F]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 200);
   const jobDoc = {
     jobId,
     jobType: 'KOT',
@@ -1975,6 +1981,8 @@ export async function enqueueCloudKotPrintJob(jobPayload, options = {}) {
     items: Array.isArray(jobPayload.items) ? jobPayload.items : (Array.isArray(jobPayload.rawItems) ? jobPayload.rawItems : []),
     billerName: String(jobPayload.billerName || jobPayload.biller || 'Server'),
     billerRole: String(jobPayload.billerRole || 'Server'),
+    notes: relayKotNote,
+    special_instructions: relayKotNote,
     status: 'queued',
     attempts: 0,
     queuedByDeviceId,

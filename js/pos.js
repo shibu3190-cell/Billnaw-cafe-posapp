@@ -2131,10 +2131,78 @@ function sendToKitchen() {
     document.getElementById('cartDrawer')?.classList.remove('open'); 
     document.getElementById('cartDrawerOverlay')?.classList.remove('show'); 
     document.body?.classList.remove('cart-drawer-from-tables'); 
+    resetKotCommentBox();
     const kotModal = document.getElementById('kotModal');
     if (kotModal) kotModal.style.display = 'flex';
 }
 window.sendToKitchen = sendToKitchen;
+
+function resetKotCommentBox() {
+    if (typeof document === 'undefined') return;
+    const input = document.getElementById('kotCommentInput');
+    const wrap = document.getElementById('kotCommentWrap');
+    const toggleBtn = document.getElementById('kotCommentToggleBtn');
+    if (input) input.value = '';
+    if (wrap) wrap.style.display = 'none';
+    if (toggleBtn) toggleBtn.style.display = 'inline-flex';
+}
+window.resetKotCommentBox = resetKotCommentBox;
+
+function closeKotModal() {
+    resetKotCommentBox();
+    const kotModal = typeof document !== 'undefined' ? document.getElementById('kotModal') : null;
+    if (kotModal) kotModal.style.display = 'none';
+}
+window.closeKotModal = closeKotModal;
+
+function toggleKotCommentBox(forceOpen = true) {
+    if (typeof document === 'undefined') return;
+    const wrap = document.getElementById('kotCommentWrap');
+    const toggleBtn = document.getElementById('kotCommentToggleBtn');
+    const input = document.getElementById('kotCommentInput');
+    if (!wrap) return;
+    const shouldOpen = forceOpen === true ? true : (wrap.style.display === 'none');
+    wrap.style.display = shouldOpen ? 'block' : 'none';
+    if (toggleBtn) toggleBtn.style.display = shouldOpen ? 'none' : 'inline-flex';
+    if (shouldOpen && input && typeof input.focus === 'function') {
+        try { input.focus(); } catch (_) {}
+    }
+}
+window.toggleKotCommentBox = toggleKotCommentBox;
+
+function appendKotCommentChip(chipText) {
+    if (typeof document === 'undefined') return;
+    const cleanChip = String(chipText || '').trim();
+    if (!cleanChip) return;
+    const wrap = document.getElementById('kotCommentWrap');
+    const toggleBtn = document.getElementById('kotCommentToggleBtn');
+    const input = document.getElementById('kotCommentInput');
+    if (wrap) wrap.style.display = 'block';
+    if (toggleBtn) toggleBtn.style.display = 'none';
+    if (!input) return;
+    const existing = String(input.value || '').trim();
+    const existingParts = existing ? existing.split(/\s*,\s*/).map(s => s.toLowerCase()) : [];
+    if (!existingParts.includes(cleanChip.toLowerCase())) {
+        const next = existing ? `${existing}, ${cleanChip}` : cleanChip;
+        input.value = next.slice(0, 200);
+    }
+    if (typeof input.focus === 'function') {
+        try { input.focus(); } catch (_) {}
+    }
+}
+window.appendKotCommentChip = appendKotCommentChip;
+
+function _sanitizeKotNoteText(raw) {
+    return String(raw || '').replace(/[\x00-\x1F\x7F]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 200);
+}
+
+function getKotCommentValue() {
+    if (typeof document === 'undefined') return '';
+    const input = document.getElementById('kotCommentInput');
+    if (!input) return '';
+    return _sanitizeKotNoteText(input.value);
+}
+window.getKotCommentValue = getKotCommentValue;
 
 function selectPayment(mode, context) {
     if(context === 'checkout') { 
@@ -3757,6 +3825,17 @@ function populateKotPrintDom(record) {
         });
         itemsEl.innerHTML = html;
     }
+    const noteBoxEl = document.getElementById('printKotNoteBox');
+    if (noteBoxEl) {
+        const kotNote = _sanitizeKotNoteText(record.special_instructions || record.notes || '');
+        if (kotNote) {
+            setTxt(noteBoxEl, `NOTE: ${kotNote}`);
+            noteBoxEl.style.display = 'block';
+        } else {
+            setTxt(noteBoxEl, '');
+            noteBoxEl.style.display = 'none';
+        }
+    }
 }
 
 async function testPrinterSlot(slotKey = 'printer1') {
@@ -4154,29 +4233,32 @@ async function sendEscPosToPrinter(rawOrder) {
 
     const ESC = '\x1B'; const GS = '\x1D'; const INIT = ESC + '@'; 
     const ALIGN_CENTER = ESC + 'a\x01'; const ALIGN_LEFT = ESC + 'a\x00'; const BOLD_ON = ESC + 'E\x01'; const BOLD_OFF = ESC + 'E\x00'; const DOUBLE_SIZE = GS + '!\x11'; const NORMAL_SIZE = GS + '!\x00';
+    const safeEscField = (v) => (typeof sanitizeEscPosText === 'function')
+        ? sanitizeEscPosText(v)
+        : String(v ?? '').replace(/[\u20B9\u20A8]\s*/g, 'Rs. ').replace(/\u00A0/g, ' ').replace(/[\x00-\x09\x0B-\x1F\x7F]/g, '');
 
     let receiptText = INIT;
-    receiptText += ALIGN_CENTER + DOUBLE_SIZE + BOLD_ON + (shopProfile.name || 'billnaw') + '\n' + NORMAL_SIZE + BOLD_OFF;
-    if(shopProfile.address) receiptText += shopProfile.address + '\n';
-    if(shopProfile.phone) receiptText += 'Tel: ' + shopProfile.phone + '\n';
-    if(shopProfile.fssai) receiptText += 'FSSAI Lic. No.: ' + shopProfile.fssai + '\n';
-    if(isGstActive && shopProfile.gstin) receiptText += 'GSTIN: ' + shopProfile.gstin + '\n';
+    receiptText += ALIGN_CENTER + DOUBLE_SIZE + BOLD_ON + safeEscField(shopProfile.name || 'billnaw') + '\n' + NORMAL_SIZE + BOLD_OFF;
+    if(shopProfile.address) receiptText += safeEscField(shopProfile.address) + '\n';
+    if(shopProfile.phone) receiptText += 'Tel: ' + safeEscField(shopProfile.phone) + '\n';
+    if(shopProfile.fssai) receiptText += 'FSSAI Lic. No.: ' + safeEscField(shopProfile.fssai) + '\n';
+    if(isGstActive && shopProfile.gstin) receiptText += 'GSTIN: ' + safeEscField(shopProfile.gstin) + '\n';
     receiptText += '--------------------------------\n'; 
     receiptText += ALIGN_CENTER + BOLD_ON + (isGstActive ? 'TAX INVOICE' : 'RETAIL INVOICE') + '\n' + BOLD_OFF;
     receiptText += '--------------------------------\n'; 
     receiptText += ALIGN_LEFT;
-    receiptText += BOLD_ON + 'Invoice: #' + (order.billNo || 'TEST') + '\n' + BOLD_OFF;
-    if(order.orderType !== 'Takeaway') receiptText += 'Table: ' + String(order.table).replace('Table ', '') + '\n';
-    receiptText += 'Date: ' + order.date + '\n';
-    receiptText += 'Type: ' + (order.orderType || 'Dine-In') + '\n';
-    receiptText += 'Payment: ' + (order.paymentMode || 'Cash') + '\n';
+    receiptText += BOLD_ON + 'Invoice: #' + safeEscField(order.billNo || 'TEST') + '\n' + BOLD_OFF;
+    if(order.orderType !== 'Takeaway') receiptText += 'Table: ' + safeEscField(String(order.table).replace('Table ', '')) + '\n';
+    receiptText += 'Date: ' + safeEscField(order.date) + '\n';
+    receiptText += 'Type: ' + safeEscField(order.orderType || 'Dine-In') + '\n';
+    receiptText += 'Payment: ' + safeEscField(order.paymentMode || 'Cash') + '\n';
     if (order.paymentMode === 'Khata') receiptText += 'Balance Due: Rs.' + Number(order.amount).toFixed(2) + '\n';
-    if(order.customer) receiptText += 'Customer: ' + order.customer + '\n';
-    if(order.biller) receiptText += 'Staff: ' + order.biller + '\n';
+    if(order.customer) receiptText += 'Customer: ' + safeEscField(order.customer) + '\n';
+    if(order.biller) receiptText += 'Staff: ' + safeEscField(order.biller) + '\n';
     receiptText += '--------------------------------\n';
 
     order.rawItems.forEach(item => {
-        let name = item.name || 'Item';
+        let name = safeEscField(item.name || 'Item').replace(/\n/g, ' ');
         let qty = item.qty || 1;
         let priceStr = (item.price * qty).toFixed(2);
         let qtyName = `${qty}x ${name}`; 
@@ -4212,7 +4294,7 @@ async function sendEscPosToPrinter(rawOrder) {
     receiptText += '--------------------------------\n';
     if (hasDiscount) {
         receiptText += `Gross Amount:`.padEnd(20, ' ') + `Rs.${grossSubtotal.toFixed(2)}`.padStart(12, ' ') + '\n';
-        const dLabel = order.discount && order.discount.type === 'percent' ? `Discount (${order.discount.value}%):` : `Discount:`;
+        const dLabel = order.discount && order.discount.type === 'percent' ? `Discount (${Number(order.discount.value) || 0}%):` : `Discount:`;
         receiptText += dLabel.padEnd(20, ' ') + `-Rs.${discountAmount.toFixed(2)}`.padStart(12, ' ') + '\n';
     }
     if (gstMode === 'exclusive' && totalTax > 0) {
@@ -4257,10 +4339,8 @@ async function sendEscPosToPrinter(rawOrder) {
         }
     }
 
-    const cleanReceiptText = (typeof sanitizeEscPosText === 'function') 
-        ? sanitizeEscPosText(receiptText) 
-        : receiptText.replace(/[\u20B9\u20A8]/g, 'Rs. ').replace(/\u00A0/g, ' ');
-    payloads.push(new TextEncoder().encode(cleanReceiptText));
+    // Intentional ESC/POS bytes remain intact because all user-supplied fields were sanitized above via safeEscField
+    payloads.push(new TextEncoder().encode(receiptText));
 
     if (shopProfile.showQr && shopProfile.upiId) {
         const qrCanvas = qrCodeDiv ? qrCodeDiv.querySelector('canvas') : null;
@@ -4424,6 +4504,7 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
     const isAddon = Boolean(options.isAddon);
     const kotHeader = options.kotHeader || (isAddon ? `ADD-ON / RUNNING ORDER - TABLE ${tableNo} (${kotDisplayNo})` : `KITCHEN ORDER TICKET - TABLE ${tableNo} (${kotDisplayNo})`);
 
+    const kotComment = _sanitizeKotNoteText(options.special_instructions || options.notes || '');
     const kotJobPayload = {
         jobType: 'KOT',
         kotId: kotId,
@@ -4440,6 +4521,8 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
         billerRole: billerRole,
         isAddon: isAddon,
         kotHeader: kotHeader,
+        notes: kotComment,
+        special_instructions: kotComment,
         date: new Date().toLocaleTimeString(),
         created_at: new Date().toISOString()
     };
@@ -4542,25 +4625,32 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
     }
 
     const ESC = '\x1B'; const GS = '\x1D'; const INIT = ESC + '@'; const ALIGN_CENTER = ESC + 'a\x01'; const ALIGN_LEFT = ESC + 'a\x00'; const BOLD_ON = ESC + 'E\x01'; const BOLD_OFF = ESC + 'E\x00'; const DOUBLE_SIZE = GS + '!\x11'; const NORMAL_SIZE = GS + '!\x00'; const FEED_AND_CUT = '\x0A\x0A\x0A\x0A' + GS + 'V\x42\x00'; 
+    const safeKotField = (v) => _sanitizeKotNoteText(
+        (typeof sanitizeEscPosText === 'function')
+            ? sanitizeEscPosText(v)
+            : String(v ?? '').replace(/[\u20B9\u20A8]\s*/g, 'Rs. ').replace(/\u00A0/g, ' ')
+    );
 
     let kotText = INIT; 
     kotText += ALIGN_CENTER + BOLD_ON + (isAddon ? "KITCHEN TICKET (ADD-ON)\n" : "KITCHEN TICKET\n") + BOLD_OFF; 
-    kotText += DOUBLE_SIZE + BOLD_ON + kotDisplayNo + "\n" + NORMAL_SIZE + BOLD_OFF; 
+    kotText += DOUBLE_SIZE + BOLD_ON + safeKotField(kotDisplayNo) + "\n" + NORMAL_SIZE + BOLD_OFF; 
     kotText += "--------------------------------\n"; 
-    kotText += DOUBLE_SIZE + BOLD_ON + `TABLE: ${tableNo}\n` + NORMAL_SIZE + BOLD_OFF; 
-    kotText += `Time: ${new Date().toLocaleTimeString()} | Server: ${billerName}\n`; 
+    kotText += DOUBLE_SIZE + BOLD_ON + `TABLE: ${safeKotField(tableNo)}\n` + NORMAL_SIZE + BOLD_OFF; 
+    kotText += `Time: ${safeKotField(new Date().toLocaleTimeString())} | Server: ${safeKotField(billerName)}\n`; 
     kotText += "--------------------------------\n"; 
     kotText += ALIGN_LEFT;
     items.forEach(item => { 
-        kotText += DOUBLE_SIZE + `${item.qty}x ${item.name}\n` + NORMAL_SIZE; 
+        kotText += DOUBLE_SIZE + `${Number(item.qty || item.quantity || 1) || 1}x ${safeKotField(item.name || 'Item')}\n` + NORMAL_SIZE; 
         kotText += "--------------------------------\n"; 
     });
+    if (kotComment) {
+        kotText += BOLD_ON + `NOTE: ${safeKotField(kotComment)}\n` + BOLD_OFF;
+        kotText += "--------------------------------\n";
+    }
     kotText += ALIGN_CENTER + "*** END OF KOT ***\n" + FEED_AND_CUT;
     const encoder = new TextEncoder(); 
-    const cleanKot = (typeof sanitizeEscPosText === 'function') 
-        ? sanitizeEscPosText(kotText) 
-        : kotText.replace(/[\u20B9\u20A8]/g, 'Rs. ').replace(/\u00A0/g, ' ');
-    const payload = encoder.encode(cleanKot); 
+    // Intentional ESC/POS bytes remain intact because all user-supplied fields were sanitized above via safeKotField
+    const payload = encoder.encode(kotText); 
     const CHUNK_SIZE = 100; 
     try { 
         for (let i = 0; i < payload.length; i += CHUNK_SIZE) { 
@@ -5088,6 +5178,8 @@ async function printKitchenTicket() {
             ? delta.deltaItems.map(it => ({ ...it }))
             : (tInfo?.items || []).map(it => ({ ...it }));
 
+        const kotComment = (typeof getKotCommentValue === 'function') ? getKotCommentValue() : '';
+        const effectiveKotNote = kotComment || _sanitizeKotNoteText(tablesInfo[activeTable]?.notes || '');
         const newKot = {
             kot_id: kotId,
             kotNumber: kotNo,
@@ -5096,6 +5188,8 @@ async function printKitchenTicket() {
             isAddon: Boolean(delta.isAddon),
             table_id: currentTableName,
             tableNo: currentTableName,
+            notes: effectiveKotNote,
+            special_instructions: effectiveKotNote,
             items: kotItemsToDispatch.map(it => ({
                 id: it.id,
                 name: it.name,
@@ -5117,14 +5211,13 @@ async function printKitchenTicket() {
                 currentTableName,
                 newKot,
                 kotNo,
-                notes: (tablesInfo[activeTable]?.notes || '')
+                notes: effectiveKotNote
             }
         };
 
-        const kotSendRes = await sendKotToPrinter(currentTableName, kotItemsToDispatch, { isAddon: delta.isAddon, kotHeader, kotNumber: kotNo, kotNo: kotNo, kotId: kotId, kotDisplayNo: kotDisplayNo });
+        const kotSendRes = await sendKotToPrinter(currentTableName, kotItemsToDispatch, { isAddon: delta.isAddon, kotHeader, kotNumber: kotNo, kotNo: kotNo, kotId: kotId, kotDisplayNo: kotDisplayNo, notes: effectiveKotNote, special_instructions: effectiveKotNote });
         if (kotSendRes && kotSendRes.prompted) {
-            const kotModal = document.getElementById('kotModal');
-            if (kotModal) kotModal.style.display = 'none';
+            closeKotModal();
             return;
         }
         _pendingKotRollbackState = null;
@@ -5133,8 +5226,7 @@ async function printKitchenTicket() {
             if (kotSendRes.data && kotSendRes.data.cancelled && typeof showToast === 'function') {
                 showToast('KOT print cancelled — items remain pending for next KOT.', 'info');
             }
-            const kotModal = document.getElementById('kotModal');
-            if (kotModal) kotModal.style.display = 'none';
+            closeKotModal();
             return;
         }
 
@@ -5143,12 +5235,13 @@ async function printKitchenTicket() {
             targetTable: activeTable,
             newKot,
             currentTableName,
-            notes: (tablesInfo[activeTable]?.notes || ''),
+            notes: effectiveKotNote,
             kotNo
         });
+        resetKotCommentBox();
 
         if (window.kotUIInstance && typeof window.kotUIInstance.handleDispatchKot === 'function') {
-            await window.kotUIInstance.handleDispatchKot(currentTableName, newKot.items, (tablesInfo[activeTable]?.notes || ''), newKot);
+            await window.kotUIInstance.handleDispatchKot(currentTableName, newKot.items, effectiveKotNote, newKot);
         } else {
             window.dispatchEvent(new CustomEvent('billnaw:kot-created', { detail: { kot: newKot } }));
             if (typeof playKdsAudioChime === 'function') playKdsAudioChime();

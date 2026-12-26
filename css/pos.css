@@ -2586,4 +2586,168 @@ body.cart-drawer-from-tables #pos #cartDrawer.open .close-drawer-btn {
   box-shadow: 0 0 0 2px var(--primary, #143832);
 }
 
+/* ==========================================================================
+   MENU INVENTORY SCROLLABLE CATEGORY STRIP & LONG-PRESS MULTI-SELECT
+   ========================================================================== */
+.catalog-toolbar-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+.catalog-category-scroll {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 7px;
+  align-items: center;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  padding: 2px 2px 4px 2px;
+  touch-action: pan-x;
+}
+.catalog-category-scroll::-webkit-scrollbar {
+  display: none;
+}
+.catalog-cat-chip {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  font-size: 11.5px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-weight: 700;
+  color: #4B5563;
+  background: #FFFFFF;
+  border: 1.5px solid var(--border, #E2E8F0);
+  cursor: pointer;
+}
+.catalog-cat-chip.active {
+  background: #143832;
+  color: #FFFFFF;
+  border-color: #143832;
+}
+.catalog-cat-add-chip {
+  color: #143832;
+  background: #E6F4EA;
+  border: 1.5px dashed #34A853;
+}
+
+.menu-bulk-action-bar {
+  position: sticky;
+  top: 4px;
+  z-index: 40;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 14px;
+  background: #0F3D33;
+  color: #FFFFFF;
+  box-shadow: 0 8px 24px rgba(15, 61, 51, 0.24);
+}
+.menu-bulk-left,
+.menu-bulk-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.menu-bulk-count-pill {
+  font-size: 12px;
+  font-weight: 800;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #FFFFFF;
+  font-variant-numeric: tabular-nums;
+}
+.menu-bulk-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 6px 11px;
+  border-radius: 10px;
+  border: none;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.menu-bulk-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.menu-bulk-btn.neutral {
+  background: rgba(255, 255, 255, 0.14);
+  color: #FFFFFF;
+}
+.menu-bulk-btn.warning {
+  background: #FEF3C7;
+  color: #92400E;
+}
+.menu-bulk-btn.success {
+  background: #DCFCE7;
+  color: #166534;
+}
+.menu-bulk-btn.danger {
+  background: #FEE2E2;
+  color: #B91C1C;
+}
+.menu-bulk-btn.ghost {
+  background: transparent;
+  color: rgba(255, 255, 255, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+#btnMenuMultiSelectToggle.active {
+  background: #0F3D33;
+  color: #FFFFFF;
+  border-color: #0F3D33;
+}
+
+.menu-select-check {
+  display: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  border: 2px solid #94A3B8;
+  background: #FFFFFF;
+  color: transparent;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.menu-multiselect-active .menu-select-check {
+  display: inline-flex;
+}
+.menu-multiselect-active .clean-item-card {
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.menu-multiselect-active .clean-item-right {
+  opacity: 0.25;
+  pointer-events: none;
+}
+.clean-item-card.is-selected {
+  border-color: #0F3D33;
+  background: #F0FDF4;
+  box-shadow: 0 0 0 2px rgba(15, 61, 51, 0.2);
+}
+.clean-item-card.is-selected .menu-select-check {
+  background: #0F3D33;
+  border-color: #0F3D33;
+  color: #FFFFFF;
+}
+
+
 

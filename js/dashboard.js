@@ -1185,51 +1185,34 @@ async function renderDashboardAnalytics() {
         setDashboardViewMode(currentDashboardViewMode);
     }
 
-    // 6. Top Selling Items
+    // 6. Selling Items (Top 5 Preview Card -> Click to open full drill-down modal)
     const topListEl = document.getElementById('dashTopSellingList');
     if (topListEl) {
-        let itemFrequency = {};
-        filteredOrders.forEach(o => {
-            if (Array.isArray(o.rawItems)) {
-                o.rawItems.forEach(i => {
-                    if (!itemFrequency[i.name]) itemFrequency[i.name] = { qty: 0, revenue: 0 };
-                    itemFrequency[i.name].qty += (Number(i.qty) || 1);
-                    itemFrequency[i.name].revenue += ((Number(i.price) || 0) * (Number(i.qty) || 1));
-                });
-            } else if (o.items) {
-                const parts = o.items.split(',');
-                parts.forEach(p => {
-                    const match = p.match(/(.+?)\s*\(x(\d+)\)/);
-                    if (match) {
-                        const name = match[1].trim();
-                        const qty = parseInt(match[2]);
-                        if (!itemFrequency[name]) itemFrequency[name] = { qty: 0, revenue: 0 };
-                        itemFrequency[name].qty += qty;
-                    }
-                });
-            }
-        });
-
-        const sortedItems = Object.entries(itemFrequency).sort((a, b) => b[1].qty - a[1].qty).slice(0, 5);
+        const allSoldItems = aggregateSellingItems(filteredOrders, { sortBy: 'qty' });
+        const sortedItems = allSoldItems.slice(0, 5);
 
         if (sortedItems.length === 0) {
-            topListEl.innerHTML = `<div style="text-align: center; color: var(--text-muted); font-size: 12px; padding: 15px;">No item data recorded in this period.</div>`;
+            topListEl.innerHTML = `<div style="text-align: center; color: var(--text-muted); font-size: 12px; padding: 15px;">No selling item data recorded in this period.</div>`;
         } else {
-            const rankEmojis = ['🥇', '🥈', '🥉', '4️⃣', '5️⃣'];
-            topListEl.innerHTML = sortedItems.map(([name, data], idx) => {
+            const rowsHtml = sortedItems.map((item, idx) => {
+                const rankCls = idx === 0 ? 'rank-gold' : (idx === 1 ? 'rank-silver' : (idx === 2 ? 'rank-bronze' : 'rank-plain'));
                 return `
-                    <div style="display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px dashed var(--border-color); font-size: 13px;">
-                        <div style="display: flex; align-items: center; gap: 8px;">
-                            <span>${rankEmojis[idx]}</span>
-                            <span style="font-weight: 600; color: var(--text-dark);">${escapeHtml(name)}</span>
+                    <div style="display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: 1px dashed var(--border-color); font-size: 13px; gap: 8px;">
+                        <div style="display: flex; align-items: center; gap: 8px; min-width: 0;">
+                            <span class="selling-rank-badge ${rankCls}">${idx + 1}</span>
+                            <span style="font-weight: 600; color: var(--text-dark); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(item.name)}</span>
                         </div>
-                        <div style="text-align: right;">
-                            <span style="font-weight: 700; color: var(--primary);">${data.qty} sold</span>
-                            ${data.revenue > 0 ? `<span style="font-size: 11px; color: var(--text-muted); margin-left: 6px;">(₹ ${data.revenue.toFixed(0)})</span>` : ''}
+                        <div style="text-align: right; flex-shrink: 0; font-variant-numeric: tabular-nums;">
+                            <span style="font-weight: 700; color: var(--primary);">${item.qty} sold</span>
+                            ${item.revenue > 0 ? `<span style="font-size: 11px; color: var(--text-muted); margin-left: 6px;">(₹ ${item.revenue.toFixed(0)})</span>` : ''}
                         </div>
                     </div>
                 `;
             }).join('');
+            const moreHint = allSoldItems.length > 5
+                ? `<div style="text-align: center; font-size: 11px; font-weight: 700; color: var(--em-dark); padding-top: 4px;">+${allSoldItems.length - 5} more items — tap to view all</div>`
+                : `<div style="text-align: center; font-size: 11px; font-weight: 600; color: var(--text-muted); padding-top: 4px;">Tap for full breakdown &amp; search</div>`;
+            topListEl.innerHTML = rowsHtml + moreHint;
         }
     }
 
@@ -1239,9 +1222,259 @@ async function renderDashboardAnalytics() {
     if (ordersLogModal && ordersLogModal.style.display !== 'none' && typeof renderOrdersLogModalCards === 'function') {
         renderOrdersLogModalCards();
     }
+    const sellingItemsModalEl = document.getElementById('sellingItemsModal');
+    if (sellingItemsModalEl && sellingItemsModalEl.style.display !== 'none' && typeof renderSellingItemsModal === 'function') {
+        renderSellingItemsModal();
+    }
     await renderDashboardChart(filteredOrders, filteredExpenses, selectedMonth);
 }
 window.renderDashboardAnalytics = renderDashboardAnalytics;
+
+// ============================================================================
+// SELLING ITEMS AGGREGATION & FULL DRILL-DOWN MODAL
+// ============================================================================
+let _sellingItemsModalPeriod = 'today';
+let _sellingItemsModalSort = 'qty';
+let _sellingItemsSearchTimer = null;
+
+function _isOrderVoidedForSelling(o) {
+    return Boolean(
+        o && (
+            String(o.status || '').toUpperCase() === 'VOID' ||
+            o.isVoided === true ||
+            o.voided === true ||
+            (o.void_audit && typeof o.void_audit === 'object') ||
+            (typeof isOrderVoided === 'function' && isOrderVoided(o))
+        )
+    );
+}
+
+function aggregateSellingItems(ordersList, options = {}) {
+    const sortBy = options.sortBy === 'revenue' ? 'revenue' : 'qty';
+    const searchQuery = String(options.query || '').trim().toLowerCase();
+    const catalog = (typeof window !== 'undefined' && Array.isArray(window.menuItems))
+        ? window.menuItems
+        : (typeof menuItems !== 'undefined' && Array.isArray(menuItems) ? menuItems : []);
+    const catalogPriceByName = new Map();
+    for (const m of catalog) {
+        if (m && m.name) {
+            const p = Number(m.price);
+            if (Number.isFinite(p) && p > 0) catalogPriceByName.set(String(m.name).trim().toLowerCase(), p);
+        }
+    }
+
+    const byKey = new Map();
+    const list = Array.isArray(ordersList) ? ordersList : [];
+    for (const o of list) {
+        if (!o || _isOrderVoidedForSelling(o)) continue;
+        if (Array.isArray(o.rawItems) && o.rawItems.length > 0) {
+            for (const it of o.rawItems) {
+                const rawName = String(it?.name || '').trim();
+                if (!rawName) continue;
+                const key = rawName.toLowerCase();
+                const qty = Math.max(0, Number(it?.qty ?? it?.quantity ?? 1) || 0);
+                if (qty <= 0) continue;
+                const hasExplicitPrice = it?.price !== null && it?.price !== undefined && it?.price !== '';
+                const unitP = hasExplicitPrice ? Number(it.price) : NaN;
+                const resolvedUnit = (Number.isFinite(unitP) && unitP >= 0) ? unitP : (catalogPriceByName.get(key) || 0);
+                const prev = byKey.get(key) || { name: rawName, qty: 0, revenue: 0, orderCount: 0 };
+                byKey.set(key, {
+                    name: prev.name,
+                    qty: prev.qty + qty,
+                    revenue: prev.revenue + (resolvedUnit * qty),
+                    orderCount: prev.orderCount + 1
+                });
+            }
+        } else if (typeof o.items === 'string' && o.items.trim()) {
+            const parts = o.items.split(',');
+            for (const p of parts) {
+                const match = p.match(/(.+?)\s*\(x(\d+)\)/i);
+                if (!match) continue;
+                const rawName = match[1].trim();
+                const qty = parseInt(match[2], 10) || 0;
+                if (!rawName || qty <= 0) continue;
+                const key = rawName.toLowerCase();
+                const fallbackUnit = catalogPriceByName.get(key) || 0;
+                const prev = byKey.get(key) || { name: rawName, qty: 0, revenue: 0, orderCount: 0 };
+                byKey.set(key, {
+                    name: prev.name,
+                    qty: prev.qty + qty,
+                    revenue: prev.revenue + (fallbackUnit * qty),
+                    orderCount: prev.orderCount + 1
+                });
+            }
+        }
+    }
+
+    let result = Array.from(byKey.values()).map(entry => ({
+        ...entry,
+        unitPrice: entry.qty > 0 ? (entry.revenue / entry.qty) : 0
+    }));
+
+    if (searchQuery) {
+        result = result.filter(item => item.name.toLowerCase().includes(searchQuery));
+    }
+
+    result.sort((a, b) => {
+        if (sortBy === 'revenue') {
+            if (b.revenue !== a.revenue) return b.revenue - a.revenue;
+            return b.qty - a.qty;
+        }
+        if (b.qty !== a.qty) return b.qty - a.qty;
+        return b.revenue - a.revenue;
+    });
+
+    return result;
+}
+window.aggregateSellingItems = aggregateSellingItems;
+
+function _filterOrdersForSellingPeriod(period) {
+    const cashierOnly = (typeof isCashierTodayOnlyMode === 'function' && isCashierTodayOnlyMode());
+    const safePeriod = cashierOnly ? 'today' : (['today', 'yesterday', 'month'].includes(period) ? period : 'today');
+    const todayISO = (typeof getLocalISODate === 'function') ? getLocalISODate() : new Date().toISOString().slice(0, 10);
+    const yDate = new Date();
+    yDate.setDate(yDate.getDate() - 1);
+    const yesterdayISO = (typeof getLocalISODate === 'function') ? getLocalISODate(yDate) : yDate.toISOString().slice(0, 10);
+    const currentMonthISO = (typeof getLocalISOMonth === 'function') ? getLocalISOMonth() : todayISO.slice(0, 7);
+    const allOrders = Array.isArray(orderHistory) ? orderHistory : [];
+
+    return {
+        period: safePeriod,
+        cashierOnly,
+        orders: allOrders.filter(o => {
+            if (!o || _isOrderVoidedForSelling(o)) return false;
+            const fDate = (typeof getOrderFilterDate === 'function') ? getOrderFilterDate(o) : String(o.date || '').slice(0, 10);
+            if (safePeriod === 'today') return fDate === todayISO;
+            if (safePeriod === 'yesterday') return fDate === yesterdayISO;
+            if (safePeriod === 'month') return fDate.startsWith(currentMonthISO);
+            return false;
+        })
+    };
+}
+
+function openSellingItemsModal(initialPeriod) {
+    const cashierOnly = (typeof isCashierTodayOnlyMode === 'function' && isCashierTodayOnlyMode());
+    const defaultFromDash = (['today', 'yesterday', 'month'].includes(currentDashboardRange)) ? currentDashboardRange : 'today';
+    _sellingItemsModalPeriod = cashierOnly ? 'today' : (initialPeriod || defaultFromDash);
+    _sellingItemsModalSort = 'qty';
+    const searchEl = document.getElementById('sellingItemsSearchInput');
+    if (searchEl) searchEl.value = '';
+    renderSellingItemsModal();
+    const modal = document.getElementById('sellingItemsModal');
+    if (modal) modal.style.display = 'flex';
+}
+window.openSellingItemsModal = openSellingItemsModal;
+
+function closeSellingItemsModal() {
+    const modal = document.getElementById('sellingItemsModal');
+    if (modal) modal.style.display = 'none';
+}
+window.closeSellingItemsModal = closeSellingItemsModal;
+
+function setSellingItemsPeriod(period) {
+    const cashierOnly = (typeof isCashierTodayOnlyMode === 'function' && isCashierTodayOnlyMode());
+    if (cashierOnly && period !== 'today') {
+        if (typeof showToast === 'function') showToast('Cashier view is restricted to Today shift data.', 'info');
+        _sellingItemsModalPeriod = 'today';
+    } else if (['today', 'yesterday', 'month'].includes(period)) {
+        _sellingItemsModalPeriod = period;
+    }
+    renderSellingItemsModal();
+}
+window.setSellingItemsPeriod = setSellingItemsPeriod;
+
+function setSellingItemsSort(sortBy) {
+    _sellingItemsModalSort = (sortBy === 'revenue') ? 'revenue' : 'qty';
+    renderSellingItemsModal();
+}
+window.setSellingItemsSort = setSellingItemsSort;
+
+function debouncedRenderSellingItemsModal() {
+    if (_sellingItemsSearchTimer) clearTimeout(_sellingItemsSearchTimer);
+    _sellingItemsSearchTimer = setTimeout(() => {
+        _sellingItemsSearchTimer = null;
+        renderSellingItemsModal();
+    }, 160);
+}
+window.debouncedRenderSellingItemsModal = debouncedRenderSellingItemsModal;
+
+function renderSellingItemsModal() {
+    if (typeof document === 'undefined') return;
+    const { period, cashierOnly, orders } = _filterOrdersForSellingPeriod(_sellingItemsModalPeriod);
+    _sellingItemsModalPeriod = period;
+
+    // Sync period pills & RBAC state
+    const pillsWrap = document.getElementById('sellingItemsPeriodPills');
+    if (pillsWrap) {
+        pillsWrap.querySelectorAll('.selling-period-pill').forEach(btn => {
+            const p = btn.getAttribute('data-period');
+            const isRestricted = cashierOnly && p !== 'today';
+            btn.style.display = isRestricted ? 'none' : '';
+            btn.classList.toggle('active', p === period);
+            btn.setAttribute('aria-selected', p === period ? 'true' : 'false');
+        });
+    }
+
+    // Sync sort toggle buttons
+    const qtyBtn = document.getElementById('sellingSortQtyBtn');
+    const revBtn = document.getElementById('sellingSortRevBtn');
+    if (qtyBtn) qtyBtn.classList.toggle('active', _sellingItemsModalSort === 'qty');
+    if (revBtn) revBtn.classList.toggle('active', _sellingItemsModalSort === 'revenue');
+
+    const query = (document.getElementById('sellingItemsSearchInput')?.value || '').trim();
+    const items = aggregateSellingItems(orders, { sortBy: _sellingItemsModalSort, query });
+
+    const periodLabels = { today: 'Today', yesterday: 'Yesterday', month: 'This Month' };
+    const subEl = document.getElementById('sellingItemsModalSub');
+    if (subEl) {
+        subEl.textContent = `${periodLabels[period] || 'Today'} — Sorted by ${_sellingItemsModalSort === 'revenue' ? 'Price / Revenue' : 'Sold Quantity'}`;
+    }
+
+    const totalQty = items.reduce((acc, it) => acc + it.qty, 0);
+    const totalRev = items.reduce((acc, it) => acc + it.revenue, 0);
+    const summaryEl = document.getElementById('sellingItemsSummaryStrip');
+    if (summaryEl) {
+        summaryEl.innerHTML = `
+            <div class="selling-summary-metric"><span>Items</span><strong>${items.length}</strong></div>
+            <div class="selling-summary-metric"><span>Qty Sold</span><strong>${totalQty}</strong></div>
+            <div class="selling-summary-metric"><span>Total Sales</span><strong>₹ ${totalRev.toFixed(0)}</strong></div>
+        `;
+    }
+
+    const listEl = document.getElementById('sellingItemsModalList');
+    if (!listEl) return;
+
+    if (items.length === 0) {
+        listEl.innerHTML = `
+            <div class="selling-items-empty">
+                ${query ? `No sold items matching "${escapeHtml(query)}" in ${periodLabels[period] || 'this period'}.` : `No items sold in ${periodLabels[period] || 'this period'}.`}
+            </div>
+        `;
+        return;
+    }
+
+    listEl.innerHTML = items.map((item, idx) => {
+        const rankCls = idx === 0 ? 'rank-gold' : (idx === 1 ? 'rank-silver' : (idx === 2 ? 'rank-bronze' : 'rank-plain'));
+        const unitLabel = item.unitPrice > 0 ? `₹ ${item.unitPrice.toFixed(0)} / unit` : 'Unit price N/A';
+        const revLabel = item.revenue > 0 ? `₹ ${item.revenue.toFixed(2)}` : '—';
+        return `
+            <div class="selling-item-row">
+                <div class="selling-item-left">
+                    <span class="selling-rank-badge ${rankCls}">${idx + 1}</span>
+                    <div class="selling-item-meta">
+                        <div class="selling-item-name">${escapeHtml(item.name)}</div>
+                        <div class="selling-item-sub">${unitLabel}</div>
+                    </div>
+                </div>
+                <div class="selling-item-right">
+                    <span class="selling-item-qty-pill">${item.qty} sold</span>
+                    <span class="selling-item-rev">${revLabel}</span>
+                </div>
+            </div>
+        `;
+    }).join('');
+}
+window.renderSellingItemsModal = renderSellingItemsModal;
 
 async function ensureChartJsLoaded() {
     if (window.Chart) return true;

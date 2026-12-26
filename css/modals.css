@@ -1501,4 +1501,361 @@
     transition: width 0.35s ease;
 }
 
+/* ==========================================================================
+   KOT POPUP COMMENT BOX (UNTOUCHED UNTIL CLICKED)
+   ========================================================================== */
+.kot-comment-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    padding: 8px 12px;
+    border-radius: 10px;
+    border: 1.5px dashed var(--border, #CBD5E1);
+    background: var(--canvas, #F8F6F2);
+    color: var(--em-dark, #0F3D33);
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.kot-comment-toggle-btn:hover {
+    background: var(--mint-bg, #E6F4EA);
+    border-color: var(--em-dark, #0F3D33);
+}
+.kot-comment-wrap {
+    background: #FAF7F4;
+    border: 1px solid #E6DCCD;
+    border-radius: 10px;
+    padding: 10px;
+}
+.kot-comment-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+}
+.kot-comment-label {
+    font-size: 11px;
+    font-weight: 800;
+    color: var(--ink, #0F172A);
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+}
+.kot-comment-clear-btn {
+    background: none;
+    border: none;
+    color: var(--muted, #64748B);
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: 6px;
+}
+.kot-comment-clear-btn:hover {
+    background: rgba(15, 23, 42, 0.06);
+    color: var(--ink, #0F172A);
+}
+.kot-note-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 8px;
+}
+.kot-note-chip {
+    border: 1px solid rgba(15, 61, 51, 0.2);
+    background: #FFFFFF;
+    color: var(--em-dark, #0F3D33);
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+.kot-note-chip:hover {
+    background: var(--em-dark, #0F3D33);
+    color: #FFFFFF;
+}
+.kot-comment-textarea {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1.5px solid var(--border, #CBD5E1);
+    background: #FFFFFF;
+    color: var(--ink, #0F172A);
+    font-size: 12.5px;
+    font-family: inherit;
+    resize: none;
+    outline: none;
+}
+.kot-comment-textarea:focus {
+    border-color: var(--em-dark, #0F3D33);
+}
+
+/* ==========================================================================
+   SELLING ITEMS CARD & FULL DRILL-DOWN MODAL
+   ========================================================================== */
+.dash-selling-items-clickable {
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
+}
+.dash-selling-items-clickable:hover {
+    border-color: var(--em-dark, #0F3D33);
+    box-shadow: 0 6px 20px rgba(15, 61, 51, 0.08);
+}
+.selling-items-view-all-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--em-dark, #0F3D33);
+    background: var(--mint-bg, #E6F4EA);
+    border: 1px solid rgba(15, 61, 51, 0.16);
+    padding: 3px 9px;
+    border-radius: 999px;
+}
+.selling-rank-badge {
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 800;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+}
+.selling-rank-badge.rank-gold {
+    background: #FEF3C7;
+    color: #B45309;
+    border: 1px solid #FDE68A;
+}
+.selling-rank-badge.rank-silver {
+    background: #F1F5F9;
+    color: #475569;
+    border: 1px solid #CBD5E1;
+}
+.selling-rank-badge.rank-bronze {
+    background: #FFEDD5;
+    color: #C2410C;
+    border: 1px solid #FDBA74;
+}
+.selling-rank-badge.rank-plain {
+    background: #F8FAFC;
+    color: #64748B;
+    border: 1px solid #E2E8F0;
+}
+.selling-items-modal-box {
+    max-width: 540px;
+    width: 94%;
+    max-height: 86vh;
+    display: flex;
+    flex-direction: column;
+    padding: 18px 20px;
+    overflow: hidden;
+}
+.selling-items-modal-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border, #E2E8F0);
+}
+.selling-items-close-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    border: 1px solid var(--border, #E2E8F0);
+    background: var(--canvas, #F8F6F2);
+    color: var(--ink, #0F172A);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+.selling-items-close-btn:hover {
+    background: #FEE2E2;
+    color: #DC2626;
+    border-color: #FECACA;
+}
+.selling-items-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 0 10px 0;
+}
+.selling-items-period-pills {
+    display: flex;
+    gap: 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+.selling-items-period-pills::-webkit-scrollbar {
+    display: none;
+}
+.selling-period-pill {
+    flex: 1;
+    min-width: 84px;
+    padding: 7px 12px;
+    border-radius: 10px;
+    border: 1.5px solid var(--border, #E2E8F0);
+    background: #FFFFFF;
+    color: var(--muted, #475569);
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.selling-period-pill.active {
+    background: var(--em-dark, #0F3D33);
+    border-color: var(--em-dark, #0F3D33);
+    color: #FFFFFF;
+}
+.selling-items-toolbar-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.selling-items-search-wrap {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 0 10px;
+    border-radius: 10px;
+    border: 1.5px solid var(--border, #E2E8F0);
+    background: #FFFFFF;
+    color: var(--muted, #64748B);
+}
+.selling-items-search-wrap input {
+    border: none;
+    outline: none;
+    width: 100%;
+    padding: 8px 0;
+    font-size: 12.5px;
+    background: transparent;
+    color: var(--ink, #0F172A);
+}
+.selling-items-sort-group {
+    display: inline-flex;
+    border-radius: 10px;
+    border: 1.5px solid var(--border, #E2E8F0);
+    overflow: hidden;
+    flex-shrink: 0;
+}
+.selling-sort-btn {
+    padding: 7px 11px;
+    border: none;
+    background: #FFFFFF;
+    color: var(--muted, #475569);
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+}
+.selling-sort-btn.active {
+    background: var(--em-dark, #0F3D33);
+    color: #FFFFFF;
+}
+.selling-items-summary-strip {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--canvas, #F8F6F2);
+    border: 1px solid var(--border, #E2E8F0);
+    margin-bottom: 10px;
+}
+.selling-summary-metric {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+}
+.selling-summary-metric span {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--muted, #64748B);
+    text-transform: uppercase;
+}
+.selling-summary-metric strong {
+    font-size: 14px;
+    font-weight: 800;
+    color: var(--em-dark, #0F3D33);
+    font-variant-numeric: tabular-nums;
+}
+.selling-items-modal-list {
+    flex: 1;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-right: 2px;
+}
+.selling-item-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 6px;
+    border-bottom: 1px dashed var(--border, #E2E8F0);
+}
+.selling-item-left {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    flex: 1;
+}
+.selling-item-meta {
+    min-width: 0;
+}
+.selling-item-name {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--ink, #0F172A);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.selling-item-sub {
+    font-size: 11px;
+    color: var(--muted, #64748B);
+    font-variant-numeric: tabular-nums;
+}
+.selling-item-right {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 2px;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+}
+.selling-item-qty-pill {
+    font-size: 11.5px;
+    font-weight: 800;
+    color: var(--em-dark, #0F3D33);
+    background: var(--mint-bg, #E6F4EA);
+    padding: 2px 8px;
+    border-radius: 999px;
+}
+.selling-item-rev {
+    font-size: 12.5px;
+    font-weight: 800;
+    color: var(--ink, #0F172A);
+}
+.selling-items-empty {
+    text-align: center;
+    padding: 32px 14px;
+    font-size: 12.5px;
+    color: var(--muted, #64748B);
+}
+
+
 
