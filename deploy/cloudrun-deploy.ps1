@@ -6,17 +6,18 @@
 #   1. gcloud auth login && gcloud config set project abhi-pro-cafe-pos
 #   2. Create dedicated least-privilege runtime SA (see docs/PRIORITY3_CLOUDRUN_PAGES_RUNBOOK.md):
 #      billnaw-pos-run-sa@abhi-pro-cafe-pos.iam.gserviceaccount.com
-#   3. Create Secret Manager secrets:
+#   3. Create Secret Manager secrets (8 required; RESEND_API_KEY optional if using Gmail SMTP):
 #      JWT_SECRET, DEVICE_TOKEN_SECRET, ORIGIN_PROXY_SECRET, FIREBASE_SERVICE_ACCOUNT_JSON,
-#      GEMINI_API_KEY, SMTP_USER, SMTP_PASS, RESEND_API_KEY, ADMIN_SECRET
+#      GEMINI_API_KEY, SMTP_USER, SMTP_PASS, ADMIN_SECRET
 
 param(
   [string]$ProjectId = "abhi-pro-cafe-pos",
   [string]$ServiceName = "billnaw-pos-api",
   [string]$Region = "asia-southeast1",
   [string]$ServiceAccount = "",
-  [string]$AllowedOrigins = "https://billnawcafepos.pages.dev,https://billnawcafepos.netlify.app",
-  [switch]$EnforceOriginProxySecret
+  [string]$AllowedOrigins = "https://billnawpos.pages.dev,https://billnawcafepos.netlify.app",
+  [switch]$EnforceOriginProxySecret,
+  [switch]$IncludeResendSecret
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,7 +51,7 @@ SMTP_SECURE: 'false'
 ALLOWED_ORIGINS: '$safeOriginsYaml'
 "@
 
-$secrets = @(
+$secretList = @(
   "JWT_SECRET=JWT_SECRET:latest",
   "DEVICE_TOKEN_SECRET=DEVICE_TOKEN_SECRET:latest",
   "ORIGIN_PROXY_SECRET=ORIGIN_PROXY_SECRET:latest",
@@ -58,9 +59,12 @@ $secrets = @(
   "GEMINI_API_KEY=GEMINI_API_KEY:latest",
   "SMTP_USER=SMTP_USER:latest",
   "SMTP_PASS=SMTP_PASS:latest",
-  "RESEND_API_KEY=RESEND_API_KEY:latest",
   "ADMIN_SECRET=ADMIN_SECRET:latest"
-) -join ","
+)
+if ($IncludeResendSecret) {
+  $secretList += "RESEND_API_KEY=RESEND_API_KEY:latest"
+}
+$secrets = $secretList -join ","
 
 try {
   # Write UTF-8 WITHOUT BOM (PowerShell 5.1 Set-Content -Encoding UTF8 prepends a BOM that breaks YAML parsers)

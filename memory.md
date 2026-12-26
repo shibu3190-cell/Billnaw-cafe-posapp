@@ -7,7 +7,7 @@
 ## 1. 📌 Project Identity & Overview
 
 - **Project Name**: Billnaw Cafe POS & Culinary Management Suite
-- **Repository**: `https://github.com/shibu3190-cell/Billnaw-cafe-posapp.git` (Production `main` LIVE at `v4.5.4` / `ASSET_VER = '3016'`, commit `19878d4`; `v4.5.5` / `ASSET_VER = '3017'` staged on `feat/culinary-inventory-ux-zero-load`)
+- **Repository**: `https://github.com/shibu3190-cell/Billnaw-cafe-posapp.git` (Production `main` LIVE at `v4.5.5` / `ASSET_VER = '3017'`, commit `08cd7ad`; Priority 3 Cloud Run `https://billnaw-pos-api-323985422709.asia-southeast1.run.app` + Cloudflare Pages `https://billnawpos.pages.dev` live-deployed on `feat/p3-cloudrun-cloudflare-pages`)
 - **Working Directory**: `c:\Users\abhij\OneDrive\Desktop\Billnaw-cafe-posapp-main`
 - **Default Local Port**: `http://localhost:5000` (Network host: `0.0.0.0:5000`)
 - **Primary Mission**: Deliver a lightning-fast, low-RAM-friendly, multi-device synced Cafe & Restaurant POS with integrated CRM, dual debt Khata ledger, culinary batching inventory telemetry, and AI-powered WhatsApp marketing.
@@ -63,7 +63,7 @@ Any modification to this codebase must strictly preserve the following four syst
 
 ### Invariant 4: 100% Automated Test Suite Pass Rate & Firestore Rules Binary Parity
 - `firestore.rules` == `database/firestore.rules` and `storage.rules` == `database/storage.rules` must remain **100% byte-for-byte identical** (`cmd /c fc /b firestore.rules database\firestore.rules` & `cmd /c fc /b storage.rules database\storage.rules`).
-- Running `npm test` (CSS bundle + all **64** automated regression suites under `scratch/`) must pass with **0 errors**.
+- Running `npm test` (CSS bundle + all **65** automated regression suites under `scratch/`) must pass with **0 errors**.
 - Running `npm run test:refactor` (`test_phase3_core_backbone.cjs`, `test_phase4_features.cjs`, `test_phase5_packaging.cjs`) must pass with **0 errors**.
 
 ---
@@ -561,8 +561,9 @@ Previously, the reports section offered a confusing toggle between cards and tab
 
 ---
 
-## 24. ☁️ Priority 3 Initiated (`feat/p3-cloudrun-cloudflare-pages`) — Cloud Run (`asia-southeast1`) + Cloudflare Pages (`billnawcafepos.pages.dev`) + Staged Netlify Cutover (`2026-12-20`)
-- **Locked `/grill-me` Decisions:** (1) Keep live `netlify.toml` & `_redirects` untouched on branch, stage zero-downtime `301` cutover in `deploy/netlify.cutover.toml` + `scripts/apply-netlify-cutover.cjs`; (2) Cloud Run in `asia-southeast1` (co-located with live Firestore DB) + Cloudflare Pages `billnawcafepos.pages.dev`; (3) Single-container warm scale (`min=0`, `max=1`, `concurrency=80`, `512Mi` RAM, `1 vCPU`, ₹0/mo GCP free tier, zero cross-container cache drift).
+## 24. ☁️ Priority 3 Live-Deployed (`feat/p3-cloudrun-cloudflare-pages`) — Cloud Run (`asia-southeast1`) + Cloudflare Pages (`billnawpos.pages.dev`) + Staged Netlify Cutover (`2026-12-21`)
+- **Locked `/grill-me` Decisions:** (1) Keep live `netlify.toml` & `_redirects` untouched on branch, stage zero-downtime `301` cutover in `deploy/netlify.cutover.toml` + `scripts/apply-netlify-cutover.cjs`; (2) Cloud Run in `asia-southeast1` (`https://billnaw-pos-api-323985422709.asia-southeast1.run.app`, co-located with live Firestore DB) + Cloudflare Pages (`https://billnawpos.pages.dev`); (3) Single-container warm scale (`min=0`, `max=1`, `concurrency=80`, `512Mi` RAM, `1 vCPU`, ₹0/mo GCP free tier, zero cross-container cache drift).
+- **Live Cloud Verification (`2026-12-21`):** Cloud Run (`billnaw-pos-api`, 8 GCP Secret Manager secrets, dedicated least-privilege SA `billnaw-pos-run-sa`) and Cloudflare Pages (`https://billnawpos.pages.dev`) verified live (`2.1x–2.4x` faster than Netlify, `HSTS`/`X-Frame-Options: DENY`/`Cache-Control: no-store`, `/server.js` `403`, `/api/__nonexistent__` `404` JSON, live Netlify `billnawcafepos.netlify.app` 100% untouched for the 5 active shops). Pending operator finalization: add `https://billnawpos.pages.dev` to Cloud Run `ALLOWED_ORIGINS` & Firebase Authorized Domains, merge → `main`, switch Cloudflare Pages to `main`, and trigger Step 5 Netlify cutover.
 - **Cloud Run Backend & Container Hardening (`server.js`, `server/sync-service.js`, `server/auth-service.js`, `server/quota-service.js`, `server/subscription-service.js`, `server/gemini-service.js`, `database/server-functions/device-security.js`, `Dockerfile`, `.dockerignore`):**
   - Added `K_SERVICE`/`K_REVISION` serverless detection + `DATA_DIR=/tmp/billnaw`, gated `@netlify/blobs` strictly to `Boolean(process.env.NETLIFY)`, added `API_ONLY=true` JSON 404 mode, `SIGTERM`/`SIGINT` graceful drain (`8.5s` timeout), fail-closed `validateProductionStartupConfig()` (`JWT_SECRET`, `DEVICE_TOKEN_SECRET`, `ORIGIN_PROXY_SECRET`, `ENABLE_DEMO_ACCOUNT`, `REQUIRE_SIGNED_STAFF_TOKEN`), `sendSafe500()` prod error sanitization, `res.vary('Origin')` fix on `/api/inventory/snapshot`, CORS parity (`PATCH`, `If-None-Match`, `x-client-id`, `ETag`, `Retry-After`), `X-Proxy-Secret` constant-time verified 2-hop client IP resolution (`resolveTrustedClientIp`) across all rate-limited routes, admin-secret-gated `/api/health` details, Cloud Run data-URL parity on `/api/food-images/{save,upload}`, Gemini Cloud Run cascade tier (`18s`/`42s`), and non-root `node:22-slim` `Dockerfile` (minimal explicit `COPY` allowlist).
 - **Cloudflare Pages Build & Same-Origin Proxy (`scripts/build-pages.cjs`, `functions/api/[[path]].js`, `package.json`):**

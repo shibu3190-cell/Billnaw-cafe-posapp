@@ -336,19 +336,32 @@ function httpRequest(port, method, reqPath, headers = {}, body = null) {
       assert.strictEqual(hRes.headers['x-frame-options'], 'DENY');
       assert.ok(String(hRes.headers['permissions-policy'] || '').includes('camera=()'));
 
-      // 2. CORS preflight parity for billnawcafepos.pages.dev
+      // 2. CORS preflight parity for billnawpos.pages.dev (and preview subdomains), rejecting unclaimed subdomains
       const optRes = await httpRequest(port, 'OPTIONS', '/api/inventory/snapshot', {
-        Origin: 'https://billnawcafepos.pages.dev',
+        Origin: 'https://billnawpos.pages.dev',
         'Access-Control-Request-Method': 'GET',
         'Access-Control-Request-Headers': 'If-None-Match, Authorization, x-store-code, x-client-id'
       });
       assert.strictEqual(optRes.status, 204);
-      assert.strictEqual(optRes.headers['access-control-allow-origin'], 'https://billnawcafepos.pages.dev');
+      assert.strictEqual(optRes.headers['access-control-allow-origin'], 'https://billnawpos.pages.dev');
       assert.ok(String(optRes.headers['access-control-allow-methods']).includes('PATCH'));
       assert.ok(String(optRes.headers['access-control-allow-headers']).includes('If-None-Match'));
       assert.ok(String(optRes.headers['access-control-allow-headers']).includes('x-client-id'));
       assert.ok(String(optRes.headers['access-control-expose-headers']).includes('ETag'));
       assert.ok(String(optRes.headers['access-control-expose-headers']).includes('Retry-After'));
+
+      const previewOptRes = await httpRequest(port, 'OPTIONS', '/api/inventory/snapshot', {
+        Origin: 'https://preview.billnawpos.pages.dev',
+        'Access-Control-Request-Method': 'GET'
+      });
+      assert.strictEqual(previewOptRes.status, 204);
+      assert.strictEqual(previewOptRes.headers['access-control-allow-origin'], 'https://preview.billnawpos.pages.dev');
+
+      const unclaimedOptRes = await httpRequest(port, 'OPTIONS', '/api/inventory/snapshot', {
+        Origin: 'https://billnawcafepos.pages.dev',
+        'Access-Control-Request-Method': 'GET'
+      });
+      assert.strictEqual(unclaimedOptRes.status, 403, 'Unclaimed legacy Pages subdomain must not be allowed by default CORS');
 
       // 3. Trusted 2-hop IP resolution: spoofed XFF ignored without valid secret; trusted with valid secret
       const spoofedReq = { ip: '198.51.100.10', headers: { 'x-forwarded-for': '8.8.8.8, 198.51.100.10' }, socket: { remoteAddress: '198.51.100.10' } };
@@ -540,18 +553,17 @@ function httpRequest(port, method, reqPath, headers = {}, body = null) {
     assert.throws(() => validateHttpsOrigin('https://localhost', 'backend'));
 
     const { rendered } = renderCutoverToml({
-      backendUrl: 'https://billnaw-pos-api-abc-as.a.run.app',
-      pagesUrl: 'https://billnawcafepos.pages.dev'
+      backendUrl: 'https://billnaw-pos-api-abc-as.a.run.app'
     });
     assert.ok(rendered.includes('to = "https://billnaw-pos-api-abc-as.a.run.app/api/:splat"'));
-    assert.ok(rendered.includes('to = "https://billnawcafepos.pages.dev/:splat"'));
+    assert.ok(rendered.includes('to = "https://billnawpos.pages.dev/:splat"'));
     assert.ok(rendered.indexOf('from = "/api/*"') < rendered.indexOf('from = "/sw.js"'));
     assert.ok(rendered.indexOf('from = "/sw.js"') < rendered.indexOf('from = "/*"'));
 
     const liveBefore = fs.readFileSync(path.join(ROOT, 'netlify.toml'), 'utf8');
     const dryRes = applyCutover({
       backendUrl: 'https://billnaw-pos-api-abc-as.a.run.app',
-      pagesUrl: 'https://billnawcafepos.pages.dev',
+      pagesUrl: 'https://billnawpos.pages.dev',
       apply: false
     });
     assert.strictEqual(dryRes.applied, false);
@@ -559,8 +571,8 @@ function httpRequest(port, method, reqPath, headers = {}, body = null) {
     assert.ok(fs.existsSync(path.join(ROOT, 'docs', 'PRIORITY3_CLOUDRUN_PAGES_RUNBOOK.md')));
     const ps1 = fs.readFileSync(path.join(ROOT, 'deploy', 'cloudrun-deploy.ps1'), 'utf8');
     const sh = fs.readFileSync(path.join(ROOT, 'deploy', 'cloudrun-deploy.sh'), 'utf8');
-    assert.ok(ps1.includes('--service-account=$ServiceAccount') && ps1.includes('--env-vars-file=$tmpEnvFile'), 'cloudrun-deploy.ps1 must use dedicated SA and YAML env-vars-file');
-    assert.ok(sh.includes('--service-account="${SERVICE_ACCOUNT}"'), 'cloudrun-deploy.sh must use dedicated SA');
+    assert.ok(ps1.includes('--service-account=$ServiceAccount') && ps1.includes('--env-vars-file=$tmpEnvFile') && ps1.includes('IncludeResendSecret'), 'cloudrun-deploy.ps1 must use dedicated SA, YAML env-vars-file, and opt-in Resend secret');
+    assert.ok(sh.includes('--service-account="${SERVICE_ACCOUNT}"') && sh.includes('INCLUDE_RESEND_SECRET'), 'cloudrun-deploy.sh must use dedicated SA and opt-in Resend secret');
   });
 
   console.log(`\n====================================================================`);

@@ -2,7 +2,7 @@
 
 > **Purpose**: Authoritative architectural blueprint for developers, team leads, and AI assistants working on Billnaw Cafe POS. Designed to explain how every layer connects, why specific guardrails exist, and exactly where to make safe feature adjustments without breaking single-device, multi-device, or low-RAM mobile reliability.
 >
-> **Active Branch**: `feat/culinary-inventory-ux-zero-load` (**STAGED `v4.5.5` / `ASSET_VER = '3017'`**; `main` LIVE untouched at `v4.5.4` / `3016`, commit `19878d4`) | **Default Server**: `http://localhost:5000` (`0.0.0.0:5000`)
+> **Active Branch**: `feat/p3-cloudrun-cloudflare-pages` (Priority 3 Cloud Run `https://billnaw-pos-api-323985422709.asia-southeast1.run.app` + Cloudflare Pages `https://billnawpos.pages.dev` live-deployed; `main` LIVE at **`v4.5.5` / `ASSET_VER = '3017'`**, commit `08cd7ad`, Netlify untouched until Step 5 cutover) | **Default Local Server**: `http://localhost:5000` (`0.0.0.0:5000`)
 
 ---
 

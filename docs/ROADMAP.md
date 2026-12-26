@@ -1,6 +1,6 @@
 # BILLNAW CAFE POS — PRODUCTION IMPLEMENTATION ROADMAP
 
-> Execution Strategy: 5 Foundational Blueprint Milestones + Priority 1 & Priority 2 Production Hardening (`v4.5.4` LIVE on `main` at `19878d4`; `v4.5.5` / `ASSET_VER = '3017'` staged on `feat/culinary-inventory-ux-zero-load`)
+> Execution Strategy: 5 Foundational Blueprint Milestones + Priority 1 & Priority 2 & `v4.5.5` Production Hardening (`v4.5.5` / `ASSET_VER = '3017'` LIVE on `main` at `08cd7ad`; Priority 3 Cloud Run + Cloudflare Pages live-deployed on `feat/p3-cloudrun-cloudflare-pages`)
 > See [architecture.md](../architecture.md), [workflow.md](../workflow.md), and [memory.md](../memory.md) for live module inventory, `/grill-me` decisions, and verification suite results.
 
 ---
@@ -41,7 +41,7 @@
 ## MILESTONE 5: PHASE 5 — PWA PACKAGING, SERVICE WORKER & REGRESSION SUITE (COMPLETED IN PRODUCTION)
 - [x] Dual Express (`server.js`) and Netlify Functions (`netlify/functions/api.js`) packaging with automated CSS bundle (`scripts/bundle-css.cjs` -> `style.css`).
 - [x] Auto-updating zero-data-loss Service Worker (`sw.js`, `js/sw-register.js`, `billnaw-pos-shell-v4.5.5`, `ASSET_VER = '3017'`) preserving IndexedDB/OPFS/session storage across updates.
-- [x] Automated verification suite (`npm test` running 64 Node scripts under `scratch/` + CSS bundle, plus `npm run test:refactor`).
+- [x] Automated verification suite (`npm test` running 65 Node scripts under `scratch/` + CSS bundle, plus `npm run test:refactor`).
 - [ ] Optional native Capacitor Android / USB+Bluetooth ESC/POS native bridge (PWA Web Bluetooth/Serial + Android Print/BT active today).
 
 ---
@@ -69,7 +69,7 @@ Locked via `/grill-me` + Multi-Role Business Review (`2026-12-03`), verified & m
 
 ---
 
-## `v4.5.5` — CULINARY INVENTORY UX OVERHAUL, ZERO-LOAD OPT-IN, LOW-RAM OPTIMIZATION & EDIT BILL ADD-ITEM (STAGED ON `feat/culinary-inventory-ux-zero-load`)
+## `v4.5.5` — CULINARY INVENTORY UX OVERHAUL, ZERO-LOAD OPT-IN, LOW-RAM OPTIMIZATION & EDIT BILL ADD-ITEM (MERGED & LIVE ON `main` — `08cd7ad`)
 Locked via 3 `/grill-me` architecture reviews + parallel `/team-builder` (`code-reviewer` + `security-reviewer`) audits (keeping `main` untouched until merge sign-off):
 - [x] **Culinary Inventory UX & Full CRUD (`d09914c`)**: Bundled `GET /api/inventory/snapshot` (replacing 8 parallel `GET`s with 1 request), strict recipe-only deduction (`0` Firestore writes for 0-recipe shops), `PUT`/`DELETE` Raw Materials & Morning Prep (`409` dependency guard), `DELETE` Dish Recipes, Dish Picker -> Portion Yield modal (`#invRecipeDetailModal`), Morning Prep `+` modal (`produceNow=true`), Raw Stock Edit/Delete + Menu `trackStock` Direct Stock section, and context-aware 4 KPI cards.
 - [x] **Opt-In Zero-Load, Version-Stamped Lazy Sync, Low-RAM UI & Batched Offline Flush (`73b4a5e`)**: Auto-detected `culinaryEnabled` opt-in (`0` API calls for existing 0-recipe shops), `culinaryVersion` + tenant-scoped `ETag` / `304` + `Cache-Control: no-store` + `BroadcastChannel` (`0` new Firestore listeners), 25-item progressive pagination + 200ms search debounce + Lite No-Image Dish Picker on low-RAM (`<=2GB` / Slow 3G) devices, and `POST /api/inventory/pos-deduct-batch` (up to 50 offline-queued orders flushed in 1 API call & 1 Firestore write).
@@ -87,7 +87,8 @@ Locked via 4-Agent Audit + `/grill-me` review (`9f0df4b` -> target migration):
    - [x] Harden Express `server.js` & `server/*.js` for Cloud Run (`asia-southeast1`, `min=0`, `max=1`, `concurrency=80`, `512Mi`): `K_SERVICE`/`K_REVISION` `/tmp/billnaw` storage, `@netlify/blobs` gated strictly to `NETLIFY`, `API_ONLY` JSON 404 mode, `SIGTERM`/`SIGINT` graceful drain, `Vary: Origin` fix, `X-Proxy-Secret` verified 2-hop client IP resolution, `sendSafe500()` prod error sanitization, Cloud Run data-URL parity on `/api/food-images/{save,upload}`, fail-closed startup secret checks, non-root `Dockerfile` + `.dockerignore`, and repeatable `deploy/cloudrun-deploy.{ps1,sh}` (dedicated least-privilege SA).
    - [x] Create `dist/` client-only allowlist build (`npm run build:pages` -> `scripts/build-pages.cjs`), Cloudflare `dist/_headers` + `dist/_routes.json`, and hardened same-origin API proxy `functions/api/[[path]].js` -> Cloud Run (`asia-southeast1`).
    - [x] Stage zero-downtime Netlify cutover (`deploy/netlify.cutover.toml` + `scripts/apply-netlify-cutover.cjs` `--dry-run`/`--apply`/`--rollback` + `docs/PRIORITY3_CLOUDRUN_PAGES_RUNBOOK.md`) keeping live `netlify.toml` and `_redirects` untouched until Cloud Run + Cloudflare Pages are deployed & verified.
-   - [ ] Operator Deploy & Cutover: provision GCP Secret Manager + least-privilege SA, deploy Cloud Run (`deploy/cloudrun-deploy.*`), connect Cloudflare Pages (`npm run build:pages` / `dist`), register `billnawcafepos.pages.dev` in Firebase Authorized Domains & GCP API key referrers, smoke-test, then run `scripts/apply-netlify-cutover.cjs --apply` and disable Netlify auto-builds (`0` credits).
+   - [x] Live Cloud Infrastructure Deployed (`2026-12-21`): Google Cloud Run `billnaw-pos-api` LIVE at `https://billnaw-pos-api-323985422709.asia-southeast1.run.app` (dedicated SA `billnaw-pos-run-sa`, 8 GCP Secret Manager secrets) + Cloudflare Pages LIVE at `https://billnawpos.pages.dev` (`2.1x–2.4x` faster than Netlify; live Netlify `billnawcafepos.netlify.app` 100% untouched for the 5 active shops).
+   - [ ] Final Cutover Checklist: update Cloud Run `ALLOWED_ORIGINS` to include `https://billnawpos.pages.dev`, add `billnawpos.pages.dev` to Firebase Auth Authorized Domains, merge `feat/p3-cloudrun-cloudflare-pages` → `main` & switch Cloudflare Pages Production branch to `main`, then run `scripts/apply-netlify-cutover.cjs --apply` and click **Stop Builds** in Netlify (`0` credits).
 2. **Priority 4 — Cloudflare R2 (`*.r2.dev`, `\$0.00` Egress) Media/APK Offload, Low-RAM Lazy Loading & Root Dual-Write Retirement:**
    - [ ] Provision `billnaw-public-media` R2 bucket with CORS (`GET`/`HEAD`) and authenticated server S3 upload (`/api/food-images/upload`, `/save`, store logo) using non-guessable UUID WebP keys—eliminating inline `data:image/` bloat.
    - [ ] Allow `networkResponse.type === 'cors'` in `service-worker.js` for R2 images, lazy-load Admin JS (`culinary_inventory.js`, `dashboard.js`, `marketing_inventory.js`) on Waiter phones, add real-time KDS listener / modal cancel (replacing `prompt()`), and retire root `tables`/`history` dual writes after `v4.5.4+`. *(Chart.js `?v=3016` auto-synced via `scripts/sync-version.cjs`.)*

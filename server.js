@@ -246,7 +246,7 @@ function isAllowedCorsOrigin(origin) {
       return true;
     }
     // Allow official Billnaw hosted Netlify / Cloudflare Pages origins
-    if (parsed.protocol === 'https:' && (host === 'billnawcafepos.netlify.app' || host.endsWith('.billnawcafepos.pages.dev') || host === 'billnawcafepos.pages.dev')) {
+    if (parsed.protocol === 'https:' && (host === 'billnawcafepos.netlify.app' || host.endsWith('.billnawpos.pages.dev') || host === 'billnawpos.pages.dev')) {
       return true;
     }
   } catch (_) {}

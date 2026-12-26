@@ -3,8 +3,8 @@
  * scripts/apply-netlify-cutover.cjs — Safe Staged Cutover & Rollback Tool for Priority 3
  *
  * Usage:
- *   node scripts/apply-netlify-cutover.cjs --backend-url https://billnaw-pos-api-xxxxx-as.a.run.app [--pages-url https://billnawcafepos.pages.dev] [--dry-run]
- *   node scripts/apply-netlify-cutover.cjs --backend-url https://billnaw-pos-api-xxxxx-as.a.run.app [--pages-url https://billnawcafepos.pages.dev] --apply
+ *   node scripts/apply-netlify-cutover.cjs --backend-url https://billnaw-pos-api-323985422709.asia-southeast1.run.app [--pages-url https://billnawpos.pages.dev] [--dry-run]
+ *   node scripts/apply-netlify-cutover.cjs --backend-url https://billnaw-pos-api-323985422709.asia-southeast1.run.app [--pages-url https://billnawpos.pages.dev] --apply
  *   node scripts/apply-netlify-cutover.cjs --rollback
  */
 
@@ -18,7 +18,7 @@ const LIVE_REDIRECTS_PATH = path.join(ROOT, '_redirects');
 const ROLLBACK_TOML_PATH = path.join(ROOT, 'deploy', 'netlify.rollback.toml');
 const ROLLBACK_REDIRECTS_PATH = path.join(ROOT, 'deploy', 'redirects.rollback');
 
-const DEFAULT_PAGES_URL = 'https://billnawcafepos.pages.dev';
+const DEFAULT_PAGES_URL = 'https://billnawpos.pages.dev';
 const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
 
 function validateHttpsOrigin(rawUrl, label) {
