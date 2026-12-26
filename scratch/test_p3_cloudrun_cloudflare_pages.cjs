@@ -104,12 +104,23 @@ function httpRequest(port, method, reqPath, headers = {}, body = null) {
     assert.deepStrictEqual(routes, { version: 1, include: ['/api/*'], exclude: [] });
   });
 
-  await test('P3-02: Live netlify.toml and root _redirects remain untouched for existing shops', () => {
+  await test('P3-02: Live netlify.toml enforces safe Priority 3 cutover ordering with rollback backups intact', () => {
     const liveToml = fs.readFileSync(path.join(ROOT, 'netlify.toml'), 'utf8');
-    const liveRedirects = fs.readFileSync(path.join(ROOT, '_redirects'), 'utf8');
-    assert.ok(liveToml.includes('to = "/.netlify/functions/api"'), 'Live netlify.toml must still route /api/* to Netlify Function');
-    assert.ok(!liveToml.includes('status = 301'), 'Live netlify.toml must NOT have 301 redirect active yet');
-    assert.ok(liveRedirects.includes('/.netlify/functions/api/:splat'), 'Root _redirects must stay intact');
+    const hasRootRedirects = fs.existsSync(path.join(ROOT, '_redirects'));
+    if (liveToml.includes('status = 301')) {
+      // Post-cutover invariants: /api/* -> Cloud Run 200 MUST precede SW 200 and /* -> Pages 301; no shadowing _redirects; rollback backups present
+      assert.ok(liveToml.includes('to = "https://billnaw-pos-api-323985422709.asia-southeast1.run.app/api/:splat"'), 'Cutover netlify.toml must proxy /api/* to Cloud Run');
+      assert.ok(liveToml.includes('to = "https://billnawpos.pages.dev/:splat"'), 'Cutover netlify.toml must redirect /* to billnawpos.pages.dev');
+      assert.ok(liveToml.indexOf('from = "/api/*"') < liveToml.indexOf('from = "/sw.js"'), '/api/* 200 proxy must precede /sw.js');
+      assert.ok(liveToml.indexOf('from = "/sw.js"') < liveToml.indexOf('from = "/*"'), '/sw.js 200 guard must precede /* 301 redirect');
+      assert.strictEqual(hasRootRedirects, false, 'Root _redirects must be removed post-cutover so it cannot shadow netlify.toml');
+      assert.ok(fs.existsSync(path.join(ROOT, 'deploy', 'netlify.rollback.toml')), 'deploy/netlify.rollback.toml backup must exist');
+      assert.ok(fs.existsSync(path.join(ROOT, 'deploy', 'redirects.rollback')), 'deploy/redirects.rollback backup must exist');
+    } else {
+      const liveRedirects = fs.readFileSync(path.join(ROOT, '_redirects'), 'utf8');
+      assert.ok(liveToml.includes('to = "/.netlify/functions/api"'), 'Pre-cutover netlify.toml must route /api/* to Netlify Function');
+      assert.ok(liveRedirects.includes('/.netlify/functions/api/:splat'), 'Pre-cutover root _redirects must stay intact');
+    }
   });
 
   // -------------------------------------------------------------------------

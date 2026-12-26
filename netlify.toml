@@ -1,16 +1,25 @@
-# Netlify Production Deployment Configuration for Billnaw POS PWA
+# STAGED ZERO-DOWNTIME NETLIFY CUTOVER TEMPLATE (DO NOT COPY DIRECTLY — USE scripts/apply-netlify-cutover.cjs)
+# Live netlify.toml stays untouched until Cloud Run (asia-southeast1) and Cloudflare Pages (billnawcafepos.pages.dev)
+# are deployed and smoke-tested. Apply via:
+#   node scripts/apply-netlify-cutover.cjs --backend-url https://<service>-<hash>-as.a.run.app --dry-run
+#   node scripts/apply-netlify-cutover.cjs --backend-url https://<service>-<hash>-as.a.run.app --apply
+#
+# CRITICAL ORDERING:
+#   1. /api/* -> Cloud Run 200 (force = true) MUST remain ABOVE /* -> 301 so cached PWA tabs finish
+#      in-flight POST/PUT/DELETE checkouts, KOTs, and sync payloads without body loss.
+#   2. /sw.js, /service-worker.js, and /version.json stay served 200 (browsers reject 301 on Service Worker fetches).
+#   3. /* -> Cloudflare Pages 301 (force = true) redirects all browser navigations to Cloudflare Pages.
+#   4. Root _redirects MUST be removed during --apply so it cannot shadow these rules.
+
 [build]
   publish = "."
   command = "npm run build"
   functions = "netlify/functions"
-  # Skip Netlify builds on docs/tests-only commits to save build credits
+  # Skip Netlify builds on docs/tests-only commits to save build credits (disable auto-builds in UI post-cutover)
   ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- . ':!*.md' ':!docs/**' ':!scratch/**' ':!.agents/**'"
 
 [build.environment]
   NODE_VERSION = "22"
-  # Set JWT_SECRET & GEMINI_API_KEY in Netlify Site Settings -> Environment Variables (never commit secrets in netlify.toml)
-  # Keep standard Secrets Scanning enabled for JWT_SECRET, GEMINI_API_KEY, SMTP_PASS & SMTP_USER;
-  # omit non-secret config keys ("smtp.gmail.com", port, boolean) and public Firebase Web API key smart-detection false positives.
   SECRETS_SCAN_OMIT_KEYS = "SMTP_HOST,SMTP_PORT,SMTP_SECURE"
   SECRETS_SCAN_SMART_DETECTION_ENABLED = "false"
   SECRETS_SCAN_OMIT_PATHS = "scratch/**,.agents/**,.env.example,memory.md"
@@ -18,18 +27,38 @@
 [functions]
   node_bundler = "esbuild"
 
-# API Serverless Functions Routing
+# 1. Preserve in-flight API POST/PUT/DELETE/GET from cached Netlify PWA tabs via 200 proxy -> Cloud Run
 [[redirects]]
   from = "/api/*"
-  to = "/.netlify/functions/api"
+  to = "https://billnaw-pos-api-323985422709.asia-southeast1.run.app/api/:splat"
   status = 200
   force = true
 
-# SPA Single Page App fallback routing
+# 2. Keep Service Worker scripts & version.json served 200 (browsers forbid 301 redirects on SW scripts)
+[[redirects]]
+  from = "/sw.js"
+  to = "/sw.js"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/service-worker.js"
+  to = "/service-worker.js"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/version.json"
+  to = "/version.json"
+  status = 200
+  force = true
+
+# 3. Redirect all web/PWA page navigations permanently to Cloudflare Pages
 [[redirects]]
   from = "/*"
-  to = "/index.html"
-  status = 200
+  to = "https://billnawpos.pages.dev/:splat"
+  status = 301
+  force = true
 
 # Security and caching headers
 [[headers]]
@@ -40,8 +69,8 @@
     X-Content-Type-Options = "nosniff"
     Referrer-Policy = "strict-origin-when-cross-origin"
     Permissions-Policy = "camera=(), microphone=(), geolocation=()"
+    Strict-Transport-Security = "max-age=31536000; includeSubDomains"
 
-# Never cache Service Worker so updates apply instantly
 [[headers]]
   for = "/sw.js"
   [headers.values]
@@ -52,25 +81,21 @@
   [headers.values]
     Cache-Control = "no-cache, no-store, must-revalidate"
 
-# Never cache static version.json so PWA version checks cost 0 serverless invocations
 [[headers]]
   for = "/version.json"
   [headers.values]
     Cache-Control = "no-cache, no-store, must-revalidate"
 
-# Never cache HTML entrypoint so versioned ?v= asset references always stay fresh
 [[headers]]
   for = "/index.html"
   [headers.values]
     Cache-Control = "no-cache, must-revalidate"
 
-# Cache versioned JS/CSS/app modules aggressively with stale-while-revalidate (eliminates 304 storms on reload)
 [[headers]]
   for = "/js/*"
   [headers.values]
     Cache-Control = "public, max-age=86400, stale-while-revalidate=604800"
 
-# Unversioned ES modules in /src/* must revalidate with origin (SW serves them instantly via SWR)
 [[headers]]
   for = "/src/*"
   [headers.values]
@@ -91,7 +116,6 @@
   [headers.values]
     Cache-Control = "public, max-age=3600, stale-while-revalidate=86400"
 
-# Cache static assets (fonts, icons, audio) for performance
 [[headers]]
   for = "/assets/*"
   [headers.values]

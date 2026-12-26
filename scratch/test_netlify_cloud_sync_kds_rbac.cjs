@@ -56,13 +56,21 @@ async function runSeniorStaffVerification() {
   assert.strictEqual(JSON.parse(aiStatus.body).operational, true);
   pass('NETLIFY-04', 'GET /api/gemini/status delivers operational status with gemini-3.8-flash');
 
-  // 4. Netlify Routing File Checks
-  const redirectsRaw = fs.readFileSync(path.resolve(process.cwd(), '_redirects'), 'utf8');
-  assert.ok(redirectsRaw.includes('/api/*  /.netlify/functions/api/:splat  200'), '_redirects must route /api/* to functions');
-  assert.ok(redirectsRaw.includes('/*      /index.html                     200'), '_redirects must have SPA fallback');
-  pass('NETLIFY-05', '_redirects correctly configures /api/* splat rewrites prior to SPA fallback');
-
+  // 4. Netlify Routing File Checks (supports both pre-cutover _redirects and Priority 3 Cloud Run/Pages cutover)
   const tomlRaw = fs.readFileSync(path.resolve(process.cwd(), 'netlify.toml'), 'utf8');
+  const rootRedirectsPath = path.resolve(process.cwd(), '_redirects');
+  if (fs.existsSync(rootRedirectsPath)) {
+    const redirectsRaw = fs.readFileSync(rootRedirectsPath, 'utf8');
+    assert.ok(redirectsRaw.includes('/api/*  /.netlify/functions/api/:splat  200'), '_redirects must route /api/* to functions');
+    assert.ok(redirectsRaw.includes('/*      /index.html                     200'), '_redirects must have SPA fallback');
+    pass('NETLIFY-05', '_redirects correctly configures /api/* splat rewrites prior to SPA fallback');
+  } else {
+    assert.ok(tomlRaw.includes('from = "/api/*"') && tomlRaw.includes('.run.app/api/:splat'), 'Cutover netlify.toml must proxy /api/* to Cloud Run');
+    assert.ok(tomlRaw.indexOf('from = "/api/*"') < tomlRaw.indexOf('from = "/*"'), 'Cutover /api/* 200 proxy must precede /* 301 redirect');
+    assert.ok(fs.existsSync(path.resolve(process.cwd(), 'deploy/redirects.rollback')), 'Rollback _redirects backup must exist');
+    pass('NETLIFY-05', 'Priority 3 cutover netlify.toml proxies /api/* (200) -> Cloud Run prior to /* (301) -> Cloudflare Pages');
+  }
+
   assert.ok(tomlRaw.includes('functions = "netlify/functions"'), 'netlify.toml must configure functions folder');
   assert.ok(tomlRaw.includes('node_bundler = "esbuild"'), 'netlify.toml must use esbuild bundler');
   pass('NETLIFY-06', 'netlify.toml enforces esbuild bundler & zero-cache headers for sw.js');

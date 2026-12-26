@@ -1,10 +1,11 @@
 # Priority 3 Runbook — Google Cloud Run (`asia-southeast1`) + Cloudflare Pages (`billnawpos.pages.dev`) + Zero-Downtime Netlify Cutover
 
 > **Safety Guarantee:** Live `netlify.toml`, `_redirects`, and `netlify/functions/api.js` remain **100% untouched** until Step 5 (`--apply`). All 5 live shops continue operating normally on `billnawcafepos.netlify.app` throughout Steps 1–4.
-> **Live Deployment Status (2026-12-21):**
-> - **Google Cloud Run (`asia-southeast1`):** LIVE at `https://billnaw-pos-api-323985422709.asia-southeast1.run.app` (`v4.5.5`, 8 active Secret Manager secrets, dedicated SA `billnaw-pos-run-sa@abhi-pro-cafe-pos.iam.gserviceaccount.com`).
-> - **Cloudflare Pages:** LIVE at `https://billnawpos.pages.dev` (currently tracking `feat/p3-cloudrun-cloudflare-pages`; switch to `main` right after merge).
-> - **Pending Pre-Cutover Operator Actions:** (1) Update Cloud Run `ALLOWED_ORIGINS` to include `https://billnawpos.pages.dev`; (2) Add `billnawpos.pages.dev` to Firebase Auth Authorized Domains; (3) Merge branch → `main`, switch Cloudflare Pages Production branch to `main`, and run Step 5 when ready.
+> **Live Deployment Status (2026-12-27):**
+> - **Google Cloud Run (`asia-southeast1`):** LIVE at `https://billnaw-pos-api-323985422709.asia-southeast1.run.app` (`v4.5.5`, all 8 Secret Manager secrets verified live including 100% Netlify `JWT_SECRET` parity, dedicated SA `billnaw-pos-run-sa@abhi-pro-cafe-pos.iam.gserviceaccount.com`).
+> - **Cloudflare Pages:** LIVE at `https://billnawpos.pages.dev` (tracking `main`, CORS & Firebase Authorized Domains active).
+> - **Netlify Zero-Downtime Cutover (Step 5):** APPLIED (`netlify.toml` proxies `/api/*` → Cloud Run `200`, keeps `/sw.js` & `/service-worker.js` `200`, and `301`-redirects `/*` → `https://billnawpos.pages.dev/:splat`; rollback backups stored in `deploy/netlify.rollback.toml` & `deploy/redirects.rollback`).
+> - **Remaining Final Operator Steps:** (1) Click **Stop Builds** in Netlify UI (`0` Netlify credits); (2) After 48–72h when Netlify `/api/*` reaches 0, enable `ENFORCE_ORIGIN_PROXY_SECRET=true` on Cloud Run.
 
 ---
 
