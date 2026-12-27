@@ -544,6 +544,7 @@ let shopProfile = {
     openAiKey: "", 
     upiId: "", 
     showQr: false,
+    qrMode: "dynamic",
     gstMode: "inclusive",
     defaultGstRate: 5,
     discountsEnabled: true,
@@ -3336,11 +3337,12 @@ function handleRemoteFirestoreUpdate(data) {
     }
 
     const incomingProfile = (data.profile && typeof data.profile === 'object') ? data.profile : {};
-    if (data.profile || data.upiId || data.logo || data.name) {
+    if (data.profile || data.upiId || data.logo || data.name || data.qrMode) {
         const existingPinHash = shopProfile?.adminPinHash || localStorage.getItem('billnaw_admin_pin_hash');
         const existingLogo = shopProfile?.logo || localStorage.getItem('billnaw_shop_logo');
         const existingUpi = shopProfile?.upiId || localStorage.getItem('billnaw_shop_upi_id');
         const existingShowQr = (shopProfile?.showQr !== undefined) ? shopProfile.showQr : (localStorage.getItem('billnaw_shop_show_qr') === 'true');
+        const existingQrMode = shopProfile?.qrMode || localStorage.getItem('billnaw_shop_qr_mode') || '';
         const existingName = (shopProfile?.name && shopProfile.name !== 'billnaw' && shopProfile.name !== 'My Cafe') 
             ? shopProfile.name 
             : (localStorage.getItem('billnaw_shop_name') && localStorage.getItem('billnaw_shop_name') !== 'billnaw' && localStorage.getItem('billnaw_shop_name') !== 'My Cafe' ? localStorage.getItem('billnaw_shop_name') : null);
@@ -3372,11 +3374,21 @@ function handleRemoteFirestoreUpdate(data) {
             shopProfile.upiId = data.upiId;
         }
         if (data.showQr !== undefined && shopProfile.showQr === undefined) shopProfile.showQr = Boolean(data.showQr);
+        if (incomingProfile.qrMode !== undefined && incomingProfile.qrMode !== null && incomingProfile.qrMode !== '') {
+            shopProfile.qrMode = (String(incomingProfile.qrMode).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
+        } else if (data.qrMode && !shopProfile.qrMode) {
+            shopProfile.qrMode = (String(data.qrMode).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
+        }
         const resolvedTableCount = incomingTableCount > 0 ? incomingTableCount : (existingTableCount > 0 ? existingTableCount : 5);
         shopProfile.tableCount = Math.max(resolvedTableCount, highestOccupiedTable);
         if (!shopProfile.logo && existingLogo && incomingProfile.clearLogo !== true) shopProfile.logo = existingLogo;
         if (!shopProfile.upiId && existingUpi && incomingProfile.clearUpiId !== true) shopProfile.upiId = existingUpi;
         if (shopProfile.showQr === undefined && existingShowQr !== undefined) shopProfile.showQr = existingShowQr;
+        if (!shopProfile.qrMode) {
+            shopProfile.qrMode = (String(existingQrMode).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
+        } else {
+            shopProfile.qrMode = (String(shopProfile.qrMode).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
+        }
         if (existingName && (!shopProfile.name || shopProfile.name === 'My Cafe' || shopProfile.name === 'billnaw')) {
             shopProfile.name = existingName;
         }
@@ -3408,6 +3420,7 @@ function handleRemoteFirestoreUpdate(data) {
             if (shopProfile.logo && shopProfile.logo.length < 2000000) _setLocalStorageIfChanged('billnaw_shop_logo', shopProfile.logo);
             if (shopProfile.adminPinHash) _setLocalStorageIfChanged('billnaw_admin_pin_hash', shopProfile.adminPinHash);
             _setLocalStorageIfChanged('billnaw_shop_show_qr', shopProfile.showQr ? 'true' : 'false');
+            _setLocalStorageIfChanged('billnaw_shop_qr_mode', shopProfile.qrMode === 'normal' ? 'normal' : 'dynamic');
             _setLocalStorageIfChanged('billnaw_gst_mode', shopProfile.gstMode || 'inclusive');
             _setLocalStorageIfChanged('billnaw_default_gst_rate', String(shopProfile.defaultGstRate || 5));
         } catch(e) {}
@@ -7704,7 +7717,10 @@ function persistCategories() {
 }
 window.persistCategories = persistCategories;
 
+let _profilePersistGeneration = 0;
+
 async function ensureShopProfileHydrated() {
+    const startGen = _profilePersistGeneration;
     if (!shopProfile) shopProfile = {};
     // 0. Supreme Authority: Authenticated session identity
     try {
@@ -7732,6 +7748,7 @@ async function ensureShopProfileHydrated() {
                     if (sp.phone && !shopProfile.phone) shopProfile.phone = sp.phone;
                     if (sp.upiId && !shopProfile.upiId) shopProfile.upiId = sp.upiId;
                     if (sp.showQr !== undefined && shopProfile.showQr === undefined) shopProfile.showQr = Boolean(sp.showQr);
+                    if (sp.qrMode && !shopProfile.qrMode) shopProfile.qrMode = (String(sp.qrMode).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
                     if (sp.fssai && !shopProfile.fssai) shopProfile.fssai = sp.fssai;
                     if (sp.gstin && !shopProfile.gstin) shopProfile.gstin = sp.gstin;
                     if (sp.gstMode && !shopProfile.gstMode) shopProfile.gstMode = sp.gstMode;
@@ -7739,6 +7756,7 @@ async function ensureShopProfileHydrated() {
                 }
                 if (session.shop.upiId && !shopProfile.upiId) shopProfile.upiId = session.shop.upiId;
                 if (session.shop.showQr !== undefined && shopProfile.showQr === undefined) shopProfile.showQr = Boolean(session.shop.showQr);
+                if (session.shop.qrMode && !shopProfile.qrMode) shopProfile.qrMode = (String(session.shop.qrMode).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
                 if (session.shop.fssai && !shopProfile.fssai) shopProfile.fssai = session.shop.fssai;
                 if (session.shop.gstin && !shopProfile.gstin) shopProfile.gstin = session.shop.gstin;
             }
@@ -7761,6 +7779,7 @@ async function ensureShopProfileHydrated() {
                 if (!shopProfile.upiId && parsed.upiId) shopProfile.upiId = parsed.upiId;
                 if (shopProfile.showQr === undefined && parsed.showQr !== undefined) shopProfile.showQr = Boolean(parsed.showQr);
                 else if (!shopProfile.showQr && parsed.showQr === true) shopProfile.showQr = true;
+                if (!shopProfile.qrMode && parsed.qrMode) shopProfile.qrMode = (String(parsed.qrMode).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
                 if (!shopProfile.logo && parsed.logo) shopProfile.logo = parsed.logo;
                 if (!shopProfile.gstMode && parsed.gstMode) shopProfile.gstMode = parsed.gstMode;
                 if ((shopProfile.defaultGstRate === undefined || shopProfile.defaultGstRate === null) && parsed.defaultGstRate !== undefined) {
@@ -7786,6 +7805,8 @@ async function ensureShopProfileHydrated() {
         if (!shopProfile.upiId && dUpi) shopProfile.upiId = dUpi;
         const dQr = localStorage.getItem('billnaw_shop_show_qr');
         if (dQr === 'true') shopProfile.showQr = true;
+        const dQrMode = localStorage.getItem('billnaw_shop_qr_mode');
+        if (!shopProfile.qrMode && (dQrMode === 'normal' || dQrMode === 'dynamic')) shopProfile.qrMode = dQrMode;
         const dLogo = localStorage.getItem('billnaw_shop_logo');
         if (!shopProfile.logo && dLogo) shopProfile.logo = dLogo;
         const dGstMode = localStorage.getItem('billnaw_gst_mode');
@@ -7808,6 +7829,9 @@ async function ensureShopProfileHydrated() {
                 if (idbUpi) shopProfile.upiId = idbUpi;
             }
             const idbProf = await idb.get('cafe_profile');
+            if (_profilePersistGeneration !== startGen) {
+                return shopProfile;
+            }
             if (idbProf && typeof idbProf === 'object') {
                 if ((!shopProfile.name || shopProfile.name === 'billnaw' || shopProfile.name === 'My Cafe') && idbProf.name && idbProf.name !== 'billnaw' && idbProf.name !== 'My Cafe') shopProfile.name = idbProf.name;
                 if (!shopProfile.address && idbProf.address) shopProfile.address = idbProf.address;
@@ -7816,6 +7840,7 @@ async function ensureShopProfileHydrated() {
                 if (!shopProfile.gstin && idbProf.gstin) shopProfile.gstin = idbProf.gstin;
                 if (!shopProfile.upiId && idbProf.upiId) shopProfile.upiId = idbProf.upiId;
                 if (!shopProfile.showQr && idbProf.showQr === true) shopProfile.showQr = true;
+                if (!shopProfile.qrMode && idbProf.qrMode) shopProfile.qrMode = (String(idbProf.qrMode).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
                 if (!shopProfile.logo && idbProf.logo) shopProfile.logo = idbProf.logo;
                 if (!shopProfile.gstMode && idbProf.gstMode) shopProfile.gstMode = idbProf.gstMode;
                 if ((shopProfile.defaultGstRate === undefined || shopProfile.defaultGstRate === null) && idbProf.defaultGstRate !== undefined) {
@@ -7831,6 +7856,7 @@ async function ensureShopProfileHydrated() {
 window.ensureShopProfileHydrated = ensureShopProfileHydrated;
 
 function persistProfile() { 
+    _profilePersistGeneration++;
     if (!shopProfile) shopProfile = {};
     if (!shopProfile.adminPinHash) {
         const savedHash = localStorage.getItem('billnaw_admin_pin_hash');
@@ -7878,6 +7904,7 @@ function persistProfile() {
     try { if (shopProfile.upiId !== undefined) localStorage.setItem('billnaw_shop_upi_id', shopProfile.upiId || ''); } catch(e) {}
     try { if (shopProfile.adminPinHash) localStorage.setItem('billnaw_admin_pin_hash', shopProfile.adminPinHash); } catch(e) {}
     try { localStorage.setItem('billnaw_shop_show_qr', shopProfile.showQr ? 'true' : 'false'); } catch(e) {}
+    try { localStorage.setItem('billnaw_shop_qr_mode', shopProfile.qrMode === 'normal' ? 'normal' : 'dynamic'); } catch(e) {}
     try { localStorage.setItem('billnaw_gst_mode', shopProfile.gstMode || 'inclusive'); } catch(e) {}
     try { localStorage.setItem('billnaw_default_gst_rate', String(shopProfile.defaultGstRate !== undefined && shopProfile.defaultGstRate !== null ? shopProfile.defaultGstRate : 5)); } catch(e) {}
     try {
@@ -9378,7 +9405,7 @@ const TENANT_CACHE_LOCALSTORAGE_KEYS = [
     'billnaw_store_staff', 'billnaw_shop_name', 'billnaw_store_profile',
     'billnaw_shop_phone', 'billnaw_shop_address', 'billnaw_shop_logo',
     'billnaw_shop_fssai', 'billnaw_shop_gstin', 'billnaw_shop_upi_id',
-    'billnaw_shop_show_qr', 'billnaw_shop_email', 'billnaw_shop_owner',
+    'billnaw_shop_show_qr', 'billnaw_shop_qr_mode', 'billnaw_shop_email', 'billnaw_shop_owner',
     'billnaw_shop_code', 'billnaw_gst_mode', 'billnaw_default_gst_rate',
     'billnaw_table_count', 'billnaw_subscription_status', 'billnaw_subscription_record',
     'billnaw_voice_buffer', 'billnaw_voice_history', 'bongbhoj_voice_buffer',
@@ -9475,7 +9502,7 @@ function clearAllTenantLocalData() {
         _lastPersistedTableState = {};
 
         if (typeof shopProfile !== 'undefined') {
-            shopProfile = { name: 'billnaw', address: '', phone: '', fssai: '', gstin: '', upiId: '', showQr: false, gstMode: 'inclusive', defaultGstRate: 5, tableCount: 10, startInvoiceNo: 1001 };
+            shopProfile = { name: 'billnaw', address: '', phone: '', fssai: '', gstin: '', upiId: '', showQr: false, qrMode: 'dynamic', gstMode: 'inclusive', defaultGstRate: 5, tableCount: 10, startInvoiceNo: 1001 };
             if (typeof window !== 'undefined') window.shopProfile = shopProfile;
         }
         if (typeof menuItems !== 'undefined') menuItems = [];
@@ -10652,6 +10679,8 @@ async function initDatabase() {
         if (savedUpi) shopProfile.upiId = savedUpi;
         const savedQr = localStorage.getItem('billnaw_shop_show_qr');
         if (savedQr !== null) shopProfile.showQr = (savedQr === 'true');
+        const savedQrMode = localStorage.getItem('billnaw_shop_qr_mode');
+        if (savedQrMode === 'normal' || savedQrMode === 'dynamic') shopProfile.qrMode = savedQrMode;
         const savedLogo = localStorage.getItem('billnaw_shop_logo');
         if (savedLogo && !shopProfile.logo) shopProfile.logo = savedLogo;
         const savedGstMode = localStorage.getItem('billnaw_gst_mode');
@@ -10748,6 +10777,7 @@ async function initDatabase() {
                             try { if (shopProfile.gstin) localStorage.setItem('billnaw_shop_gstin', shopProfile.gstin); } catch(e) {}
                             try { if (shopProfile.upiId) localStorage.setItem('billnaw_shop_upi_id', shopProfile.upiId); } catch(e) {}
                             try { localStorage.setItem('billnaw_shop_show_qr', shopProfile.showQr ? 'true' : 'false'); } catch(e) {}
+                            try { localStorage.setItem('billnaw_shop_qr_mode', shopProfile.qrMode === 'normal' ? 'normal' : 'dynamic'); } catch(e) {}
                             try { if (shopProfile.gstMode) localStorage.setItem('billnaw_gst_mode', shopProfile.gstMode); } catch(e) {}
                             try { if (shopProfile.defaultGstRate !== undefined) localStorage.setItem('billnaw_default_gst_rate', String(shopProfile.defaultGstRate)); } catch(e) {}
                             try { if (shopProfile.logo && shopProfile.logo.length < 2000000) localStorage.setItem('billnaw_shop_logo', shopProfile.logo); } catch(e) {}

@@ -310,7 +310,8 @@ export const DEFAULT_PRINTERS_CONFIG = {
 function generateEscPosNativeQr(text, moduleSize = 5) {
   if (!text) return new Uint8Array(0);
   const enc = new TextEncoder();
-  const textBytes = enc.encode(text);
+  const textBytes = enc.encode(String(text));
+  if (textBytes.length === 0 || textBytes.length > 2048) return new Uint8Array(0);
   const len = textBytes.length + 3;
   const pL = len & 0xFF;
   const pH = (len >> 8) & 0xFF;
@@ -1498,8 +1499,10 @@ export const ThermalPrinterBridge = {
         parts.push(encodeClean(divider));
       }
 
-      // 2. Dynamic UPI QR Code (if available)
-      const effectiveUpi = profile.upiId || data.shop_upi || data.upiId || (typeof window !== 'undefined' && window.shopProfile && window.shopProfile.upiId) || '';
+      // 2. UPI QR Code (honors authoritative profile qrMode: 'dynamic' | 'normal'; defaults to 'dynamic' for backward compatibility)
+      const rawEffectiveUpi = profile.upiId || (typeof window !== 'undefined' && window.shopProfile && window.shopProfile.upiId) || data.shop_upi || data.upiId || '';
+      const effectiveUpi = String(rawEffectiveUpi).replace(/[\r\n\x00-\x1F\x7F]+/g, '').trim();
+      const effectiveQrMode = String(profile.qrMode || (typeof window !== 'undefined' && window.shopProfile && window.shopProfile.qrMode) || 'dynamic').trim().toLowerCase() === 'normal' ? 'normal' : 'dynamic';
       const shouldShowQr = (profile.showQr !== false) && Boolean(options.qrBytes || profile.showQr || data.showQr || (typeof window !== 'undefined' && window.shopProfile && window.shopProfile.showQr));
 
       if (options.qrBytes && options.qrBytes.length > 0) {
@@ -1511,7 +1514,9 @@ export const ThermalPrinterBridge = {
           parts.push(encodeClean(`UPI: ${effectiveUpi}\n\n`));
         }
       } else if (shouldShowQr && effectiveUpi) {
-        const upiPayString = `upi://pay?pa=${effectiveUpi}&pn=${encodeURIComponent(storeName)}&am=${totalRupees}&cu=INR`;
+        const upiPayString = (effectiveQrMode === 'normal' || effectiveNumericTotal <= 0)
+          ? `upi://pay?pa=${encodeURIComponent(effectiveUpi)}&pn=${encodeURIComponent(storeName)}&cu=INR`
+          : `upi://pay?pa=${encodeURIComponent(effectiveUpi)}&pn=${encodeURIComponent(storeName)}&am=${totalRupees}&cu=INR`;
         const qrCmds = generateEscPosNativeQr(upiPayString, is80mm ? 6 : 4);
         if (qrCmds && qrCmds.length > 0) {
           parts.push(new Uint8Array([0x1B, 0x61, 0x01])); // Center

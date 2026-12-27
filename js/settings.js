@@ -285,6 +285,8 @@ function updateProfileVisuals() {
         if (pUpi && !pUpi.value && shopProfile.upiId) pUpi.value = shopProfile.upiId;
         const pQr = document.getElementById('enableQrCodeInput');
         if (pQr) pQr.checked = Boolean(shopProfile.showQr);
+        const pQrMode = document.getElementById('qrModeSelect');
+        if (pQrMode) pQrMode.value = (String(shopProfile.qrMode || '').trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
     }
     if (!isModalOpen(gstModal)) {
         const gMode = document.getElementById('gstPricingModeInput');
@@ -360,6 +362,20 @@ function generateSettingsQRPreview() {
     const previewText = document.getElementById('settingsQrText');
     const upiInput = document.getElementById('upiIdInput');
     const enableQrInput = document.getElementById('enableQrCodeInput');
+    const qrModeSelect = document.getElementById('qrModeSelect');
+    const qrModeHint = document.getElementById('qrModeHintText');
+
+    const qrMode = (qrModeSelect && qrModeSelect.value === 'normal')
+        ? 'normal'
+        : ((qrModeSelect && qrModeSelect.value === 'dynamic')
+            ? 'dynamic'
+            : (String(shopProfile.qrMode || '').trim().toLowerCase() === 'normal' ? 'normal' : 'dynamic'));
+
+    if (qrModeHint) {
+        qrModeHint.innerText = qrMode === 'normal'
+            ? 'Normal / Static QR encodes only your Shop UPI ID (no amount) — customers enter the ₹ amount manually in their UPI app.'
+            : 'Dynamic QR auto-fills the exact bill amount across checkout screen, thermal/HTML receipts & invoice view.';
+    }
 
     if (!previewContainer) return;
     previewContainer.innerHTML = '';
@@ -374,7 +390,7 @@ function generateSettingsQRPreview() {
     }
 
     try {
-        const upiString = `upi://pay?pa=${upiVal}&pn=${encodeURIComponent(shopProfile.name || 'billnaw')}&cu=INR`;
+        const upiString = `upi://pay?pa=${encodeURIComponent(upiVal)}&pn=${encodeURIComponent(shopProfile.name || 'billnaw')}&cu=INR`;
         if (window.QRCode) {
             new QRCode(previewContainer, {
                 text: upiString,
@@ -384,9 +400,9 @@ function generateSettingsQRPreview() {
                 colorLight: "#ffffff",
                 correctLevel: QRCode.CorrectLevel.M
             });
-            if (previewText) previewText.innerText = 'ACTIVE QR';
+            if (previewText) previewText.innerText = qrMode === 'normal' ? 'NORMAL / STATIC QR ACTIVE' : 'DYNAMIC QR ACTIVE';
         } else {
-            if (previewText) previewText.innerText = 'PREVIEW';
+            if (previewText) previewText.innerText = qrMode === 'normal' ? 'NORMAL QR READY' : 'DYNAMIC QR READY';
             previewContainer.innerHTML = '<span style="font-size: 11px; color: var(--text-muted);">QR Ready</span>';
         }
     } catch (err) {
@@ -396,14 +412,13 @@ function generateSettingsQRPreview() {
 }
 window.generateSettingsQRPreview = generateSettingsQRPreview;
 
+const _VALID_UPI_VPA_RE = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9.-]{2,64}$/;
+
 function saveSettings() {
-    if (checkFloorServerModalBlock('storeProfileModal')) return;
-    if (typeof currentStaff !== 'undefined' && currentStaff && currentStaff.role && typeof normalizeRole === 'function' && normalizeRole(currentStaff.role) !== 'Admin') {
-        if (typeof showToast === 'function') showToast('Permission denied: Only Store Admin can modify store settings.', 'error');
+    if (typeof _requireAdminAccess === 'function') {
+        if (!_requireAdminAccess('modify store settings', 'storeProfileModal')) return;
+    } else if (checkFloorServerModalBlock('storeProfileModal')) {
         return;
-    }
-    if (typeof ensureShopProfileHydrated === 'function') {
-        try { ensureShopProfileHydrated(); } catch (e) {}
     }
 
     const storeModal = document.getElementById('storeProfileModal');
@@ -526,6 +541,15 @@ function saveSettings() {
             upiExplicitlyCleared = true;
         }
     }
+    const candidateUpi = String(shopProfile.upiId || '').replace(/[\r\n\x00-\x1F\x7F]+/g, '').trim();
+    if (candidateUpi && !_VALID_UPI_VPA_RE.test(candidateUpi)) {
+        shopProfile.upiId = prevUpiBeforeSave;
+        if (shopUpiIdInput) shopUpiIdInput.value = shopProfile.upiId || '';
+        if (upiIdInput) upiIdInput.value = shopProfile.upiId || '';
+        if (typeof showToast === 'function') showToast('Please enter a valid UPI ID (e.g. merchant@upi).', 'error');
+        return;
+    }
+    shopProfile.upiId = candidateUpi;
     if (shopProfile.upiId) {
         delete shopProfile.clearUpiId;
     } else if (upiExplicitlyCleared) {
@@ -558,6 +582,16 @@ function saveSettings() {
     }
     if (shopShowQrInput) shopShowQrInput.checked = Boolean(shopProfile.showQr);
     if (enableQrCodeInput) enableQrCodeInput.checked = Boolean(shopProfile.showQr);
+
+    const qrModeSelect = document.getElementById('qrModeSelect');
+    if (qrModeSelect && qrModeSelect.value) {
+        if (payOpen || !anyModalOpen || !shopProfile.qrMode) {
+            shopProfile.qrMode = (String(qrModeSelect.value).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
+        }
+    } else if (!shopProfile.qrMode) {
+        shopProfile.qrMode = 'dynamic';
+    }
+    if (qrModeSelect) qrModeSelect.value = (String(shopProfile.qrMode).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
     
     const gstPricingModeInput = document.getElementById('gstPricingModeInput');
     if (gstPricingModeInput && gstPricingModeInput.value) {
@@ -1411,6 +1445,8 @@ function openPaymentConfigModal() {
         if (upiInp) upiInp.value = shopProfile.upiId || '';
         const qrChk = document.getElementById('enableQrCodeInput');
         if (qrChk) qrChk.checked = Boolean(shopProfile.showQr);
+        const qrModeSel = document.getElementById('qrModeSelect');
+        if (qrModeSel) qrModeSel.value = (String(shopProfile.qrMode || '').trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
         generateSettingsQRPreview();
         el.style.display = 'flex';
     }

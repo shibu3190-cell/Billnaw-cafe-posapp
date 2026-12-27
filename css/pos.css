@@ -520,6 +520,28 @@ svg.nav-icon.active, svg.btn-icon.active {
     border: 1px solid #EAB308;
     font-weight: 800;
 }
+.table-btn.kot-pending {
+    background: #EEF2FF !important;
+    border-color: #6366F1 !important;
+    color: #3730A3 !important;
+}
+.table-btn.kot-pending .table-status-dot {
+    background: #4F46E5 !important;
+    box-shadow: 0 0 6px rgba(79, 70, 229, 0.55);
+}
+.table-btn.kot-pending .table-status-tag,
+.table-btn.kot-pending.selected .table-status-tag {
+    background: #4F46E5 !important;
+    color: #FFFFFF !important;
+    font-weight: 800 !important;
+    letter-spacing: 0.35px;
+}
+.tofb-status-tag.kot-pending {
+    background: #E0E7FF;
+    color: #3730A3;
+    border: 1px solid #818CF8;
+    font-weight: 800;
+}
 
 @keyframes pulseItemAdded {
     0% { box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.65), 0 0 8px rgba(234, 179, 8, 0.35); }

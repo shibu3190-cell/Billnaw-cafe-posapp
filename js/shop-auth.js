@@ -649,6 +649,7 @@
                             if (sp.phone && !shopProfile.phone) shopProfile.phone = sp.phone;
                             if (sp.upiId && !shopProfile.upiId) shopProfile.upiId = sp.upiId;
                             if (sp.showQr !== undefined && shopProfile.showQr === undefined) shopProfile.showQr = Boolean(sp.showQr);
+                            if (sp.qrMode) shopProfile.qrMode = (String(sp.qrMode).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
                             if (sp.fssai && !shopProfile.fssai) shopProfile.fssai = sp.fssai;
                             if (sp.gstin && !shopProfile.gstin) shopProfile.gstin = sp.gstin;
                             if (sp.gstMode && !shopProfile.gstMode) shopProfile.gstMode = sp.gstMode;
@@ -656,6 +657,7 @@
                         }
                         if (data.shop && data.shop.upiId && !shopProfile.upiId) shopProfile.upiId = data.shop.upiId;
                         if (data.shop && data.shop.showQr !== undefined && shopProfile.showQr === undefined) shopProfile.showQr = Boolean(data.shop.showQr);
+                        if (data.shop && data.shop.qrMode && !shopProfile.qrMode) shopProfile.qrMode = (String(data.shop.qrMode).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
                         if (data.shop && data.shop.fssai && !shopProfile.fssai) shopProfile.fssai = data.shop.fssai;
                         if (data.shop && data.shop.gstin && !shopProfile.gstin) shopProfile.gstin = data.shop.gstin;
                         try {
@@ -672,6 +674,7 @@
                             if (shopProfile.gstin) localStorage.setItem('billnaw_shop_gstin', shopProfile.gstin);
                             if (shopProfile.upiId) localStorage.setItem('billnaw_shop_upi_id', shopProfile.upiId);
                             if (shopProfile.showQr !== undefined) localStorage.setItem('billnaw_shop_show_qr', shopProfile.showQr ? 'true' : 'false');
+                            if (shopProfile.qrMode) localStorage.setItem('billnaw_shop_qr_mode', shopProfile.qrMode === 'normal' ? 'normal' : 'dynamic');
                             if (shopProfile.logo) localStorage.setItem('billnaw_shop_logo', shopProfile.logo);
                         } catch(e) {}
                         if (typeof updateProfileVisuals === 'function') updateProfileVisuals();
@@ -987,6 +990,7 @@
                             if (sp.phone && !shopProfile.phone) shopProfile.phone = sp.phone;
                             if (sp.upiId && !shopProfile.upiId) shopProfile.upiId = sp.upiId;
                             if (sp.showQr !== undefined && shopProfile.showQr === undefined) shopProfile.showQr = Boolean(sp.showQr);
+                            if (sp.qrMode) shopProfile.qrMode = (String(sp.qrMode).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
                             if (sp.fssai && !shopProfile.fssai) shopProfile.fssai = sp.fssai;
                             if (sp.gstin && !shopProfile.gstin) shopProfile.gstin = sp.gstin;
                             if (sp.gstMode && !shopProfile.gstMode) shopProfile.gstMode = sp.gstMode;
@@ -994,6 +998,7 @@
                         }
                         if (data.shop && data.shop.upiId && !shopProfile.upiId) shopProfile.upiId = data.shop.upiId;
                         if (data.shop && data.shop.showQr !== undefined && shopProfile.showQr === undefined) shopProfile.showQr = Boolean(data.shop.showQr);
+                        if (data.shop && data.shop.qrMode && !shopProfile.qrMode) shopProfile.qrMode = (String(data.shop.qrMode).trim().toLowerCase() === 'normal') ? 'normal' : 'dynamic';
                         if (data.shop && data.shop.fssai && !shopProfile.fssai) shopProfile.fssai = data.shop.fssai;
                         if (data.shop && data.shop.gstin && !shopProfile.gstin) shopProfile.gstin = data.shop.gstin;
                         try {
@@ -1010,6 +1015,7 @@
                             if (shopProfile.gstin) localStorage.setItem('billnaw_shop_gstin', shopProfile.gstin);
                             if (shopProfile.upiId) localStorage.setItem('billnaw_shop_upi_id', shopProfile.upiId);
                             if (shopProfile.showQr !== undefined) localStorage.setItem('billnaw_shop_show_qr', shopProfile.showQr ? 'true' : 'false');
+                            if (shopProfile.qrMode) localStorage.setItem('billnaw_shop_qr_mode', shopProfile.qrMode === 'normal' ? 'normal' : 'dynamic');
                             if (shopProfile.logo) localStorage.setItem('billnaw_shop_logo', shopProfile.logo);
                         } catch(e) {}
                         if (typeof updateProfileVisuals === 'function') updateProfileVisuals();
@@ -1695,7 +1701,7 @@
                 // Shop profile & legacy keys
                 'billnaw_shop_name', 'billnaw_store_profile', 'billnaw_shop_phone', 'billnaw_shop_address',
                 'billnaw_shop_logo', 'billnaw_admin_pin_hash', 'billnaw_shop_fssai', 'billnaw_shop_gstin',
-                'billnaw_shop_upi_id', 'billnaw_shop_show_qr', 'billnaw_gst_mode', 'billnaw_default_gst_rate',
+                'billnaw_shop_upi_id', 'billnaw_shop_show_qr', 'billnaw_shop_qr_mode', 'billnaw_gst_mode', 'billnaw_default_gst_rate',
                 'billnaw_table_count', 'billnaw_owner_email', 'billnaw_shop_email', 'billnaw_shop_owner',
                 'billnaw_store_staff', 'billnaw_menu', 'billnaw_culinary_materials', 'billnaw_culinary_batches',
                 'billnaw_culinary_recipes', 'billnaw_culinary_subs', 'billnaw_subscription_record',

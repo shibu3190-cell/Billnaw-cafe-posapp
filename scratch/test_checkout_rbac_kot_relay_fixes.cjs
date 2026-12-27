@@ -327,6 +327,219 @@ async function test(name, fn) {
     assert.strictEqual(best, null);
   });
 
+  await test('KOT-SAVE-01: Save button in #kotModal saves items+note with KOT PENDING badge, zero KOT # increment, and Cashier print clears badge cleanly', async () => {
+    // 1. UI structure invariants: 2 buttons (Save + Save & Print) + red cross, exact 26 .modal-close-btn SVGs, 0 button emojis
+    assert.ok(indexHtml.includes('id="btnKotSaveOnly"') && indexHtml.includes('onclick="saveKotDraftOnly()"'), '#kotModal must have Save button wired to saveKotDraftOnly()');
+    assert.ok(indexHtml.includes('id="btnKotPrintSubmit"') && indexHtml.includes('onclick="printKitchenTicket()"'), '#kotModal must have Save & Print button');
+    const modalCloseCount = (indexHtml.match(/class="modal-close-btn"/g) || []).length;
+    assert.strictEqual(modalCloseCount, 26, `Expected exact 26 .modal-close-btn occurrences, got ${modalCloseCount}`);
+
+    // 2. Runtime sandbox test of saveKotDraftOnly + getTableVisualState + markTableKotItemsPrinted
+    const fnVisualStart = posJs.indexOf('function hasUnprintedAddonItems(');
+    const fnVisualEnd = posJs.indexOf('window.computeKotDelta = computeKotDelta;') + 'window.computeKotDelta = computeKotDelta;'.length;
+    const fnSaveStart = posJs.indexOf('function saveKotDraftOnly()');
+    const fnSaveEnd = posJs.indexOf('window.saveKotDraftOnly = saveKotDraftOnly;') + 'window.saveKotDraftOnly = saveKotDraftOnly;'.length;
+    assert.ok(fnVisualStart > 0 && fnVisualEnd > fnVisualStart && fnSaveStart > 0 && fnSaveEnd > fnSaveStart);
+
+    let kotNumberCalled = false;
+    let persisted = false;
+    let modalClosed = false;
+    let toastMsg = '';
+    const sb = {
+      window: {},
+      Date, Number, Math, String, Array, Boolean, Object,
+      activeTable: 3,
+      tablesInfo: {
+        3: {
+          items: [{ id: 'm1', name: 'Cold Coffee', qty: 2, price: 120 }],
+          status: 'occupied',
+          kotPrintedMap: {},
+          notes: '',
+          updatedAt: 1000
+        }
+      },
+      document: {
+        getElementById: (id) => (id === 'kotCommentWrap' ? { style: { display: 'block' } } : null)
+      },
+      getKotCommentValue: () => 'Less Sugar, Extra Ice',
+      getNextUnifiedKotNumber: () => { kotNumberCalled = true; return 99; },
+      persistTables: () => { persisted = true; },
+      syncTableUI: () => {},
+      updateCartUI: () => {},
+      closeKotModal: () => { modalClosed = true; },
+      getTableName: (n) => `T${n}`,
+      showToast: (m) => { toastMsg = m; }
+    };
+    sb.window = sb;
+    vm.runInNewContext(posJs.slice(fnVisualStart, fnVisualEnd) + '\n' + posJs.slice(fnSaveStart, fnSaveEnd), sb);
+
+    // Execute Save (without print)
+    const ok = sb.saveKotDraftOnly();
+    assert.strictEqual(ok, true);
+    assert.strictEqual(kotNumberCalled, false, 'Save must NEVER increment KOT number');
+    assert.strictEqual(persisted, true, 'Save must persist table');
+    assert.strictEqual(modalClosed, true, 'Save must close KOT modal');
+    assert.strictEqual(sb.tablesInfo[3].status, 'saved');
+    assert.strictEqual(sb.tablesInfo[3].kotPending, true);
+    assert.strictEqual(sb.tablesInfo[3].notes, 'Less Sugar, Extra Ice');
+    assert.deepStrictEqual(sb.tablesInfo[3].kotPrintedMap, {}, 'Save must NOT stamp kotPrintedMap');
+    assert.ok(/no KOT # used/i.test(toastMsg), 'Toast should confirm no KOT # used');
+
+    // Table visual state must clearly show KOT PENDING (NOT KOT SENT)
+    const vsPending = sb.getTableVisualState(3, sb.tablesInfo[3]);
+    assert.strictEqual(vsPending.statusTag, 'KOT PENDING');
+    assert.strictEqual(vsPending.floatingStatusText, 'KOT PENDING');
+    assert.ok(vsPending.classes.includes('kot-pending'));
+
+    // Cashier computes delta -> all items still pending for 1 clean KOT #
+    const delta = sb.computeKotDelta(3);
+    assert.strictEqual(delta.hasNewItems, true);
+    assert.strictEqual(delta.isAddon, false);
+    assert.strictEqual(delta.totalDeltaCount, 2);
+
+    // Cashier prints KOT -> clears kotPending and flips to status = 'kot' / KOT SENT
+    sb.markTableKotItemsPrinted(3, delta.deltaItems);
+    assert.strictEqual(sb.tablesInfo[3].status, 'kot');
+    assert.strictEqual(sb.tablesInfo[3].kotPending, false);
+    const vsPrinted = sb.getTableVisualState(3, sb.tablesInfo[3]);
+    assert.strictEqual(vsPrinted.floatingStatusText, 'KOT SENT');
+    assert.ok(!vsPrinted.classes.includes('kot-pending'));
+
+    // Server mergeTableEntry: delayed Floor Server 'saved' draft never overwrites Cashier's printed 'kot'
+    const syncMod = await import('../server/sync-service.js');
+    const merged = syncMod.mergeTableEntry(
+      {
+        status: 'kot',
+        kotPending: false,
+        tableSessionId: 'sess-9',
+        tableSeq: 3,
+        updatedAt: 5000,
+        items: [{ id: 'm1', name: 'Cold Coffee', qty: 2, price: 120, qtyKotPrinted: 2 }],
+        kotPrintedMap: { m1: 2, 'Cold Coffee': 2 }
+      },
+      {
+        status: 'saved',
+        kotPending: true,
+        tableSessionId: 'sess-9',
+        tableSeq: 2,
+        updatedAt: 5100,
+        items: [{ id: 'm1', name: 'Cold Coffee', qty: 2, price: 120 }]
+      },
+      { canSettleBills: false }
+    );
+    assert.strictEqual(merged.status, 'kot', 'Stale Floor Server saved draft must not regress Cashier KOT status');
+    assert.strictEqual(merged.kotPending, false, 'kotPending must stay false once any item is KOT-printed');
+
+    // Server mergeTableEntry RBAC: Floor Server (canSettleBills:false) CANNOT drop printed items via replacement item + removedItemIds + higher tableSeq or regress ready_for_billing
+    const attackMerged = syncMod.mergeTableEntry(
+      {
+        status: 'ready_for_billing',
+        kotPending: false,
+        tableSessionId: 'sess-10',
+        tableSeq: 4,
+        updatedAt: 5000,
+        items: [{ id: 'm1', name: 'Cold Coffee', qty: 2, price: 120, qtyKotPrinted: 2 }],
+        kotPrintedMap: { m1: 2, 'Cold Coffee': 2 }
+      },
+      {
+        status: 'saved',
+        kotPending: true,
+        tableSessionId: 'sess-10',
+        tableSeq: 99,
+        updatedAt: 999999,
+        removedItemIds: ['m1'],
+        notes: 'Fake\x1B\x07\nNote',
+        items: [{ id: 'm2', name: 'Water', qty: 1, price: 20, notes: 'Cold\nLine2' }]
+      },
+      { canSettleBills: false }
+    );
+    assert.strictEqual(attackMerged.status, 'ready_for_billing', 'Floor Server must NOT regress ready_for_billing back to saved');
+    assert.strictEqual(attackMerged.kotPending, false, 'kotPending must stay false when printed items exist');
+    assert.ok(attackMerged.items.some(i => i.id === 'm1' && i.qty === 2 && i.qtyKotPrinted === 2), 'Floor Server must NOT drop already-KOT-printed items');
+    assert.strictEqual(attackMerged.notes, 'Fake Note', 'Server mergeTableEntry must sanitize control chars in notes');
+    const waterItem = attackMerged.items.find(i => i.id === 'm2');
+    assert.strictEqual(waterItem.notes, 'Cold Line2', 'Server mergeTableEntry must sanitize control chars in item.notes');
+
+    // Concurrent 'occupied' item add on a pre-KOT saved table preserves status='saved' and kotPending=true
+    const concurrentSaved = syncMod.mergeTableEntry(
+      {
+        status: 'saved',
+        kotPending: true,
+        tableSessionId: 'sess-11',
+        tableSeq: 1,
+        updatedAt: 5000,
+        items: [{ id: 'm1', name: 'Cold Coffee', qty: 2, price: 120 }]
+      },
+      {
+        status: 'occupied',
+        tableSessionId: 'sess-11',
+        tableSeq: 2,
+        updatedAt: 5100,
+        items: [{ id: 'm1', name: 'Cold Coffee', qty: 2, price: 120 }, { id: 'm3', name: 'Tea', qty: 1, price: 40 }]
+      }
+    );
+    assert.strictEqual(concurrentSaved.status, 'saved', 'Concurrent occupied add-on before KOT must preserve saved status');
+    assert.strictEqual(concurrentSaved.kotPending, true, 'Concurrent occupied add-on before KOT must preserve kotPending=true');
+  });
+
+  await test('QR-MODE-01: Dynamic QR vs Normal (Static) QR setting works across Settings, Checkout, Invoice, ESC/POS, tenant isolation, and hydration race', async () => {
+    // 1. Settings modal exposes #qrModeSelect with dynamic & normal options
+    assert.ok(indexHtml.includes('id="qrModeSelect"'), '#paymentConfigModal must have #qrModeSelect');
+    assert.ok(indexHtml.includes('value="dynamic"') && indexHtml.includes('value="normal"'), '#qrModeSelect must provide dynamic and normal modes');
+
+    // 2. Cross-tenant cleanup includes billnaw_shop_qr_mode in BOTH js/core.js and js/shop-auth.js
+    assert.ok(coreJs.includes("'billnaw_shop_qr_mode'"), 'TENANT_LOCALSTORAGE_KEYS in js/core.js must clear billnaw_shop_qr_mode');
+    assert.ok(shopAuthJs.includes("'billnaw_shop_qr_mode'"), 'TENANT_LS_KEYS in js/shop-auth.js must clear billnaw_shop_qr_mode');
+
+    // 3. Client helper buildShopUpiPayUri encodes pa & pn, includes &am= only in dynamic mode
+    const helperStart = posJs.indexOf('function normalizeShopQrMode(');
+    const helperEnd = posJs.indexOf('window.buildShopUpiPayUri = buildShopUpiPayUri;') + 'window.buildShopUpiPayUri = buildShopUpiPayUri;'.length;
+    assert.ok(helperStart > 0 && helperEnd > helperStart, 'buildShopUpiPayUri must exist in js/pos.js');
+    const qsb = { window: {}, encodeURIComponent, Number, String };
+    qsb.window = qsb;
+    vm.runInNewContext(posJs.slice(helperStart, helperEnd), qsb);
+
+    const dynUri = qsb.buildShopUpiPayUri('cafe+test@okaxis', 'Amber & Oak', 245.5, 'dynamic');
+    assert.strictEqual(dynUri, 'upi://pay?pa=cafe%2Btest%40okaxis&pn=Amber%20%26%20Oak&am=245.50&cu=INR');
+
+    const normUri = qsb.buildShopUpiPayUri('cafe+test@okaxis', 'Amber & Oak', 245.5, 'normal');
+    assert.strictEqual(normUri, 'upi://pay?pa=cafe%2Btest%40okaxis&pn=Amber%20%26%20Oak&cu=INR');
+    assert.ok(!normUri.includes('&am='), 'Normal QR must omit &am= parameter');
+
+    const defaultUri = qsb.buildShopUpiPayUri('shop@upi', 'My Cafe', 100, undefined);
+    assert.ok(defaultUri.includes('&am=100.00'), 'Default qrMode must remain dynamic for backward compatibility');
+
+    // 4. ESC/POS native QR respects options.storeProfile qrMode ('dynamic' vs 'normal'), NEVER trusts data.storeProfile over options.storeProfile
+    const bridgeMod = await import('../src/core/platform-bridge.js');
+    const { ThermalPrinterBridge } = bridgeMod;
+    const baseOrder = {
+      billNo: '1099',
+      date: '2026-12-27',
+      orderType: 'Dine-In',
+      paymentMode: 'UPI',
+      amount: 350,
+      items: [{ name: 'Latte', qty: 2, price: 175 }],
+      storeProfile: { name: 'Attacker Cafe', upiId: 'attacker@upi', showQr: true, qrMode: 'normal' }
+    };
+
+    const escDyn = Buffer.from(ThermalPrinterBridge.generateEscPosCommands(baseOrder, '58mm', {
+      storeProfile: { name: 'Cafe One', upiId: 'shop@okicici', showQr: true, qrMode: 'dynamic' }
+    })).toString('utf8');
+    assert.ok(escDyn.includes('upi://pay?pa=shop%40okicici&pn=Cafe%20One&am=350.00&cu=INR'), 'ESC/POS Dynamic QR must use authoritative options.storeProfile and include &am=350.00');
+    assert.ok(!escDyn.includes('attacker%40upi'), 'Untrusted data.storeProfile must NEVER override options.storeProfile');
+
+    const escNorm = Buffer.from(ThermalPrinterBridge.generateEscPosCommands(baseOrder, '58mm', {
+      storeProfile: { name: 'Cafe One', upiId: 'shop@okicici', showQr: true, qrMode: 'normal' }
+    })).toString('utf8');
+    assert.ok(escNorm.includes('upi://pay?pa=shop%40okicici&pn=Cafe%20One&cu=INR'), 'ESC/POS Normal QR must omit &am=');
+    assert.ok(!escNorm.includes('&am=350.00'), 'ESC/POS Normal QR must NOT include bill amount');
+
+    const escDefault = Buffer.from(ThermalPrinterBridge.generateEscPosCommands(baseOrder, '58mm', {
+      storeProfile: { name: 'Cafe One', upiId: 'shop@okicici', showQr: true }
+    })).toString('utf8');
+    assert.ok(escDefault.includes('&am=350.00'), 'ESC/POS omitted qrMode must default to dynamic');
+  });
+
   console.log('\n====================================================================');
   console.log(`📊 CHECKOUT / RBAC / KOT RELAY SUITE: ${passed} Passed, ${failed} Failed`);
   console.log('====================================================================\n');

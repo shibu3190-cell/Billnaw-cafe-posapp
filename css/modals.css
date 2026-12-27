@@ -1555,6 +1555,23 @@
     color: #92400E;
     border-color: #FDE68A;
 }
+.kot-save-only-btn {
+    flex: 0.9;
+    min-height: 44px;
+    font-size: 13.5px;
+    font-weight: 800;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1.5px solid var(--border, #CBD5E1);
+    background: var(--canvas, #F8F6F2);
+    color: var(--em-dark, #0F3D33);
+}
+.kot-save-only-btn:hover {
+    background: var(--mint-bg, #E6F4EA);
+    border-color: var(--em-dark, #0F3D33);
+}
 .kot-relay-preview-box {
     text-align: left;
     background: #FAF7F4;

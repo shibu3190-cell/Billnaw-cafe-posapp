@@ -87,6 +87,7 @@ function checkAndRolloverStaleTables(options = {}) {
             tInfo.cartDiscount = 0;
             tInfo.customer = null;
             tInfo.kotPrintedMap = {};
+            tInfo.kotPending = false;
             tInfo.addonAddedAt = null;
             tInfo.addonAddedBy = '';
             tInfo.lastAddonItemName = '';
@@ -697,12 +698,13 @@ function bookTable() {
     if (Array.isArray(tInfo.items) && tInfo.items.length > 0) {
         const delta = (typeof computeKotDelta === 'function') ? computeKotDelta(activeTable) : { hasNewItems: true };
         if (delta.hasNewItems) {
-            if (tInfo.status !== 'kot' && tInfo.status !== 'ready_for_billing' && tInfo.status !== 'served') {
-                tInfo.status = 'saved';
-            }
             if (typeof sendToKitchen === 'function') {
                 sendToKitchen();
                 return;
+            }
+            if (tInfo.status !== 'kot' && tInfo.status !== 'ready_for_billing' && tInfo.status !== 'served') {
+                tInfo.status = 'saved';
+                tInfo.kotPending = true;
             }
             persistTables();
             syncTableUI();
@@ -849,6 +851,23 @@ function modifyQty(itemId, delta, event) {
             return;
         }
         if (delta > 0 && menuItem && menuItem.trackStock && (item.qty + delta) > menuItem.stockQty) return showToast(`Only ${menuItem.stockQty} left!`);
+        if (delta < 0) {
+            const printedForItem = Math.max(
+                Number(item.qtyKotPrinted || 0) || 0,
+                (tInfo.kotPrintedMap && tInfo.kotPrintedMap[String(item.id)] !== undefined) ? (Number(tInfo.kotPrintedMap[String(item.id)] || 0) || 0) : 0,
+                (tInfo.kotPrintedMap && item.name && tInfo.kotPrintedMap[item.name] !== undefined) ? (Number(tInfo.kotPrintedMap[item.name] || 0) || 0) : 0
+            );
+            const activeRoleForQty = (typeof currentStaff !== 'undefined' && currentStaff && currentStaff.role)
+                ? (typeof normalizeRole === 'function' ? normalizeRole(currentStaff.role) : String(currentStaff.role))
+                : '';
+            const isFloorServerQty = activeRoleForQty === 'Floor Server' || (typeof isFloorServerRole === 'function' && isFloorServerRole());
+            if (isFloorServerQty && printedForItem > 0 && (item.qty + delta) < printedForItem) {
+                if (typeof showToast === 'function') {
+                    showToast('Cannot reduce or remove already-KOT\'d items. Ask Cashier or Manager.', 'warning');
+                }
+                return;
+            }
+        }
         item.qty += delta; 
         if (typeof item.qtyKotPrinted === 'number' && item.qtyKotPrinted > item.qty) {
             item.qtyKotPrinted = Math.max(0, item.qty);
@@ -892,6 +911,7 @@ function modifyQty(itemId, delta, event) {
             tInfo.savedTime = null; 
             tInfo.lastReminder = null; 
             tInfo.kotPrintedMap = {};
+            tInfo.kotPending = false;
             tInfo.addonAddedAt = null;
             tInfo.addonAddedBy = '';
             tInfo.lastAddonItemName = '';
@@ -1792,10 +1812,31 @@ function getTableVisualState(tableId, tInfo) {
         };
     }
 
+    const hasAnyKotPrinted = Boolean(
+        (tInfo.kotPrintedMap && typeof tInfo.kotPrintedMap === 'object' && Object.values(tInfo.kotPrintedMap).some(q => Number(q || 0) > 0)) ||
+        tInfo.items.some(it => Number(it?.qtyKotPrinted || 0) > 0)
+    );
+
+    if ((tInfo.status === 'saved' || tInfo.kotPending === true) && !hasAnyKotPrinted) {
+        const classes = 'table-btn occupied kot-pending';
+        const unprintedCount = tInfo.items.reduce((s, it) => s + (Number(it?.qty || it?.quantity || 0) || 0), 0);
+        return {
+            classes,
+            cssClasses: classes,
+            statusTag: 'KOT PENDING',
+            floatingStatusText: 'KOT PENDING',
+            floatingTagClass: 'kot-pending',
+            isItemAdded: false,
+            isKotPending: true,
+            unprintedCount,
+            hasItems: true
+        };
+    }
+
     let classes = 'table-btn occupied';
     if (tInfo.status === 'alert') {
         classes += ' alert';
-    } else if (tInfo.status === 'saved' || tInfo.status === 'kot') {
+    } else if (tInfo.status === 'kot' || hasAnyKotPrinted) {
         classes += ' kot';
     }
     const savedTs = Number(tInfo.savedTime);
@@ -1816,7 +1857,7 @@ function getTableVisualState(tableId, tInfo) {
         classes,
         cssClasses: classes,
         statusTag: formattedTimer,
-        floatingStatusText: (tInfo.status === 'saved' || tInfo.status === 'kot') ? 'KOT SENT' : 'OCCUPIED',
+        floatingStatusText: (tInfo.status === 'kot' || hasAnyKotPrinted) ? 'KOT SENT' : 'OCCUPIED',
         floatingTagClass: 'occupied',
         isItemAdded: false,
         unprintedCount: 0,
@@ -1905,6 +1946,7 @@ function markTableKotItemsPrinted(tableId) {
         });
     }
     tInfo.status = 'kot';
+    tInfo.kotPending = false;
     if (typeof hasUnprintedAddonItems !== 'function' || !hasUnprintedAddonItems(tInfo).hasAddon) {
         tInfo.addonAddedAt = null;
         tInfo.addonAddedBy = '';
@@ -2247,9 +2289,6 @@ function sendToKitchen() {
         return;
     }
 
-    if (tInfo.status !== 'kot' && tInfo.status !== 'ready_for_billing' && tInfo.status !== 'served') {
-        tInfo.status = 'saved';
-    }
     syncTableUI(); 
 
     const kTable = document.getElementById('kotTableNoDisplay');
@@ -2296,13 +2335,13 @@ function sendToKitchen() {
         btnSubmit.disabled = false;
         const spanText = btnSubmit.querySelector('.btn-text') || btnSubmit.querySelector('span') || btnSubmit;
         if (delta.isAddon) {
-            spanText.innerText = `Save & Print Add-On (+${delta.totalDeltaCount})`;
+            spanText.innerText = `Save & Print (+${delta.totalDeltaCount})`;
         } else if (localPrinterReady) {
-            spanText.innerText = 'Save & Print KOT';
+            spanText.innerText = 'Save & Print';
         } else if (remoteTarget) {
             spanText.innerText = `Print via ${remoteTarget.roleLabel}`;
         } else {
-            spanText.innerText = 'Save & Send KOT';
+            spanText.innerText = 'Save & Send';
         }
     }
 
@@ -2310,10 +2349,67 @@ function sendToKitchen() {
     document.getElementById('cartDrawerOverlay')?.classList.remove('show'); 
     document.body?.classList.remove('cart-drawer-from-tables'); 
     resetKotCommentBox();
+    const existingSavedNote = _sanitizeKotNoteText(tInfo.notes || '');
+    if (existingSavedNote) {
+        const noteInput = document.getElementById('kotCommentInput');
+        if (noteInput) noteInput.value = existingSavedNote;
+        toggleKotCommentBox(true);
+    }
     const kotModal = document.getElementById('kotModal');
     if (kotModal) kotModal.style.display = 'flex';
 }
 window.sendToKitchen = sendToKitchen;
+
+function saveKotDraftOnly() {
+    if (typeof flushDebouncedTablePersist === 'function') flushDebouncedTablePersist();
+    const tInfo = (typeof tablesInfo !== 'undefined') ? tablesInfo[activeTable] : null;
+    if (!tInfo || !Array.isArray(tInfo.items) || tInfo.items.length === 0) {
+        closeKotModal();
+        if (typeof showToast === 'function') showToast('Nothing to save!', 'info');
+        return false;
+    }
+
+    const commentWrap = (typeof document !== 'undefined') ? document.getElementById('kotCommentWrap') : null;
+    const typedNote = (typeof getKotCommentValue === 'function') ? getKotCommentValue() : '';
+    if (typedNote) {
+        tInfo.notes = typedNote;
+    } else if (commentWrap && commentWrap.style && commentWrap.style.display !== 'none') {
+        tInfo.notes = '';
+    }
+
+    const hasAnyKotPrinted = Boolean(
+        (tInfo.kotPrintedMap && typeof tInfo.kotPrintedMap === 'object' && Object.values(tInfo.kotPrintedMap).some(q => Number(q || 0) > 0)) ||
+        tInfo.items.some(it => Number(it?.qtyKotPrinted || 0) > 0)
+    );
+
+    if (tInfo.status !== 'kot' && tInfo.status !== 'ready_for_billing' && tInfo.status !== 'served') {
+        tInfo.status = 'saved';
+    }
+    tInfo.kotPending = !hasAnyKotPrinted;
+    tInfo.occupied = true;
+    if (!tInfo.savedTime) tInfo.savedTime = Date.now();
+    const prevTs = (typeof _parseClientTableTs === 'function') ? _parseClientTableTs(tInfo.updatedAt) : (Number(tInfo.updatedAt || 0) || 0);
+    tInfo.updatedAt = Math.max(Date.now(), prevTs + 1);
+    tInfo.tableSeq = (Number(tInfo.tableSeq || 0) || 0) + 1;
+
+    if (typeof persistTables === 'function') persistTables();
+    if (typeof syncTableUI === 'function') syncTableUI();
+    if (typeof updateCartUI === 'function') updateCartUI();
+    closeKotModal();
+
+    const currentTableName = (typeof getTableName === 'function') ? getTableName(activeTable) : String(activeTable || 1);
+    const hasUnsentKot = (typeof computeKotDelta === 'function') ? computeKotDelta(activeTable).hasNewItems : !hasAnyKotPrinted;
+    if (typeof showToast === 'function') {
+        const msg = !hasAnyKotPrinted
+            ? `Table ${currentTableName} saved — KOT pending for Cashier/Kitchen (no KOT # used).`
+            : (hasUnsentKot
+                ? `Table ${currentTableName} items & note saved — Add-on KOT pending.`
+                : `Table ${currentTableName} kitchen note saved.`);
+        showToast(msg, 'success');
+    }
+    return true;
+}
+window.saveKotDraftOnly = saveKotDraftOnly;
 
 function resetKotCommentBox() {
     if (typeof document === 'undefined') return;
@@ -2552,10 +2648,29 @@ function onCashTenderedChange(val) {
 }
 window.onCashTenderedChange = onCashTenderedChange;
 
-// 📱 Factor 5: In-Modal Dynamic UPI QR Preview
+function normalizeShopQrMode(mode) {
+    return String(mode || '').trim().toLowerCase() === 'normal' ? 'normal' : 'dynamic';
+}
+window.normalizeShopQrMode = normalizeShopQrMode;
+
+function buildShopUpiPayUri(upiId, shopName, amount, qrMode) {
+    const cleanUpi = String(upiId || '').replace(/[\r\n\x00-\x1F\x7F]+/g, '').trim();
+    if (!cleanUpi) return '';
+    const cleanName = String(shopName || 'billnaw').replace(/[\r\n\x00-\x1F\x7F]+/g, ' ').trim() || 'billnaw';
+    const mode = normalizeShopQrMode(qrMode !== undefined ? qrMode : (typeof shopProfile !== 'undefined' && shopProfile ? shopProfile.qrMode : 'dynamic'));
+    const numAmt = Number(amount);
+    if (mode === 'normal' || !Number.isFinite(numAmt) || numAmt <= 0) {
+        return `upi://pay?pa=${encodeURIComponent(cleanUpi)}&pn=${encodeURIComponent(cleanName)}&cu=INR`;
+    }
+    return `upi://pay?pa=${encodeURIComponent(cleanUpi)}&pn=${encodeURIComponent(cleanName)}&am=${numAmt.toFixed(2)}&cu=INR`;
+}
+window.buildShopUpiPayUri = buildShopUpiPayUri;
+
+// 📱 Factor 5: In-Modal UPI QR Preview (honors shopProfile.qrMode: 'dynamic' | 'normal')
 function renderCheckoutUpiQr(amount) {
     const canvasHolder = document.getElementById('checkoutModalQrCanvas');
     const amtDisplay = document.getElementById('checkoutUpiAmtDisplay');
+    const qrHint = document.getElementById('checkoutUpiQrHint');
     if (amtDisplay) amtDisplay.innerText = amount.toFixed(2);
     if (!canvasHolder) return;
     canvasHolder.innerHTML = '';
@@ -2567,7 +2682,13 @@ function renderCheckoutUpiQr(amount) {
     }
 
     const shopName = shopProfile.name || shopProfile.shopName || 'billnaw';
-    const upiString = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(shopName)}&am=${amount.toFixed(2)}&cu=INR`;
+    const qrMode = normalizeShopQrMode(shopProfile.qrMode);
+    const upiString = buildShopUpiPayUri(upiId, shopName, amount, qrMode);
+    if (qrHint) {
+        qrHint.innerText = qrMode === 'normal'
+            ? `Normal UPI QR — Customer enters ₹ ${Number(amount || 0).toFixed(2)} manually`
+            : 'Scan with Google Pay, PhonePe, Paytm, or BHIM';
+    }
 
     if (window.QRCode) {
         new QRCode(canvasHolder, {
@@ -4318,7 +4439,7 @@ async function sendEscPosToPrinter(rawOrder) {
     if (qrCodeDiv) {
         qrCodeDiv.innerHTML = '';
         if (shopProfile.showQr && shopProfile.upiId && window.QRCode) {
-            const upiString = `upi://pay?pa=${shopProfile.upiId}&pn=${encodeURIComponent(shopProfile.name || 'billnaw')}&am=${Number(order.amount || 0).toFixed(2)}&cu=INR`;
+            const upiString = buildShopUpiPayUri(shopProfile.upiId, shopProfile.name || 'billnaw', Number(order.amount || 0), shopProfile.qrMode);
             new QRCode(qrCodeDiv, { text: upiString, width: 230, height: 230, colorDark : "#000000", colorLight : "#ffffff", correctLevel : QRCode.CorrectLevel.L });
             await new Promise(r => setTimeout(r, 60)); 
         }
@@ -4482,7 +4603,7 @@ async function sendEscPosToPrinter(rawOrder) {
     // Route print job through ThermalPrinterBridge if available
     if (window.ThermalPrinterBridge && typeof window.ThermalPrinterBridge.routePrintJob === 'function') {
         try {
-            const routeResult = await window.ThermalPrinterBridge.routePrintJob(order, { role: 'RECEIPT' });
+            const routeResult = await window.ThermalPrinterBridge.routePrintJob(order, { role: 'RECEIPT', storeProfile: shopProfile });
             if (routeResult && (routeResult.data?.printed || routeResult.data?.cancelled)) {
                 if (routeResult.data?.method === 'BROWSER_DIALOG') {
                     await executeHtmlPrint('print-receipt');
@@ -5667,7 +5788,7 @@ async function printKitchenTicket() {
     } finally { 
         if (btn) {
             btn.disabled = false; 
-            btn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px; vertical-align: middle;"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg><span class="btn-text">Print KOT</span>'; 
+            btn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px; vertical-align: middle;"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg><span class="btn-text">Save &amp; Print</span>'; 
         }
         if (typeof _isKotDispatchInFlight !== 'undefined') _isKotDispatchInFlight = false;
         if (typeof window !== 'undefined') {
@@ -5922,14 +6043,15 @@ function viewOrderInvoiceModal(orderId) {
     const grandTotalEl = document.getElementById('invModalGrandTotal');
     if (grandTotalEl) grandTotalEl.innerText = `₹ ${Number(order.amount).toFixed(2)}`;
 
-    // Dynamic QR Preview inside modal
+    // UPI QR Preview inside modal (honors shopProfile.qrMode: 'dynamic' | 'normal')
     const invQrWrap = document.getElementById('invModalQrWrap');
     const invQrCode = document.getElementById('invModalQrCode');
     const invQrCaption = document.getElementById('invModalQrCaption');
     if (invQrWrap && invQrCode) {
         if (shopProfile.showQr && shopProfile.upiId && window.QRCode) {
             invQrCode.innerHTML = '';
-            const upiString = `upi://pay?pa=${encodeURIComponent(shopProfile.upiId)}&pn=${encodeURIComponent(shopProfile.name || 'billnaw')}&am=${order.amount.toFixed(2)}&cu=INR`;
+            const qrMode = normalizeShopQrMode(shopProfile.qrMode);
+            const upiString = buildShopUpiPayUri(shopProfile.upiId, shopProfile.name || 'billnaw', Number(order.amount || 0), qrMode);
             new QRCode(invQrCode, {
                 text: upiString,
                 width: 117,
@@ -5938,7 +6060,11 @@ function viewOrderInvoiceModal(orderId) {
                 colorLight: "#FFFFFF",
                 correctLevel: QRCode.CorrectLevel.M
             });
-            if (invQrCaption) invQrCaption.innerText = `Scan to Pay ₹ ${order.amount.toFixed(2)} via UPI (${shopProfile.upiId})`;
+            if (invQrCaption) {
+                invQrCaption.innerText = qrMode === 'normal'
+                    ? `Scan to Pay via UPI (Normal QR • ${shopProfile.upiId})`
+                    : `Scan to Pay ₹ ${Number(order.amount || 0).toFixed(2)} via UPI (${shopProfile.upiId})`;
+            }
             invQrWrap.style.display = 'block';
         } else {
             invQrWrap.style.display = 'none';

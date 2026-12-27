@@ -849,9 +849,13 @@
                 </div>
             </div>
             <div class="modal-actions" style="margin-top: 0; display: flex; gap: 8px;">
-                <button type="button" id="btnKotPrintSubmit" class="btn btn-warning" style="flex: 1; min-height: 44px; font-size: 13.5px; font-weight: 800; display: inline-flex; align-items: center; justify-content: center; gap: 6px;" onclick="printKitchenTicket()">
+                <button type="button" id="btnKotSaveOnly" class="btn btn-outline kot-save-only-btn" title="Save items and note without printing KOT or incrementing KOT number" onclick="saveKotDraftOnly()">
+                    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24"><use href="#icon-save"></use></svg>
+                    <span class="btn-text">Save</span>
+                </button>
+                <button type="button" id="btnKotPrintSubmit" class="btn btn-warning" style="flex: 1.5; min-height: 44px; font-size: 13.5px; font-weight: 800; display: inline-flex; align-items: center; justify-content: center; gap: 6px;" onclick="printKitchenTicket()">
                     <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24"><use href="#icon-printer"></use></svg>
-                    <span class="btn-text">Save &amp; Print KOT</span>
+                    <span class="btn-text">Save &amp; Print</span>
                 </button>
             </div>
         </div>
@@ -1406,7 +1410,7 @@
                     <div class="qr-canvas-holder" id="checkoutModalQrCanvas"></div>
                     <div class="qr-info-wrap">
                         <div class="qr-pay-amt">Pay ₹ <span id="checkoutUpiAmtDisplay">0.00</span></div>
-                        <div class="qr-hint">Scan with Google Pay, PhonePe, Paytm, or BHIM</div>
+                        <div class="qr-hint" id="checkoutUpiQrHint">Scan with Google Pay, PhonePe, Paytm, or BHIM</div>
                     </div>
                 </div>
 
@@ -2162,13 +2166,13 @@
 
                 <div class="form-row-dual" style="margin-bottom: 0;">
                     <div class="form-group">
-                        <label>Shop UPI ID (For Dynamic QR)</label>
+                        <label>Shop UPI ID (VPA)</label>
                         <input type="text" id="shopUpiIdInput" placeholder="merchant@upi" style="font-weight: 600;">
                     </div>
                     <div class="form-group" style="display: flex; align-items: flex-end; padding-bottom: 4px;">
                         <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; cursor: pointer; margin: 0;">
                             <input type="checkbox" id="shopShowQrInput" style="width: 18px; height: 18px; accent-color: var(--primary);">
-                            <span>Print Dynamic UPI QR</span>
+                            <span>Print Payment UPI QR</span>
                         </label>
                     </div>
                 </div>
@@ -3332,17 +3336,25 @@
                 <div>
                     <h2 style="display: inline-flex; align-items: center; gap: 8px;">
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
-                        <span>UPI Payment & Dynamic QR</span>
+                        <span>UPI Payment &amp; QR Mode</span>
                     </h2>
-                    <p>Configure shop VPA for receipts and dynamic checkout QR.</p>
+                    <p>Configure shop VPA and choose Dynamic or Normal (Static) QR.</p>
                 </div>
                 <button class="modal-close-btn" aria-label="Close" onclick="closePaymentConfigModal()"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>
             </div>
             <div style="display: grid; gap: 14px;">
-                <div class="form-group"><label>Shop UPI ID (For Dynamic QR)</label><input type="text" id="upiIdInput" placeholder="merchant@upi" onkeyup="generateSettingsQRPreview()"></div>
+                <div class="form-group" style="margin-bottom: 0;"><label for="upiIdInput">Shop UPI ID (VPA)</label><input type="text" id="upiIdInput" placeholder="merchant@upi" onkeyup="generateSettingsQRPreview()"></div>
+                <div class="form-group" style="margin-bottom: 0;">
+                    <label for="qrModeSelect">QR Code Mode</label>
+                    <select id="qrModeSelect" onchange="generateSettingsQRPreview()">
+                        <option value="dynamic">Dynamic QR — Auto-Fill Bill Amount (Default)</option>
+                        <option value="normal">Normal / Static QR — Customer Enters Amount</option>
+                    </select>
+                    <div id="qrModeHintText" style="font-size: 11px; color: var(--text-muted); margin-top: 5px; line-height: 1.4;">Dynamic QR auto-fills the exact bill amount across checkout &amp; printed bills.</div>
+                </div>
                 <div style="display: flex; gap: 12px; align-items: center; background: #FAF7F4; padding: 12px; border-radius: var(--radius-md); border: 1px solid var(--border);">
                     <input type="checkbox" id="enableQrCodeInput" style="width: 18px; height: 18px; accent-color: var(--primary);" onchange="generateSettingsQRPreview()">
-                    <label for="enableQrCodeInput" style="margin:0; font-size: 13px; cursor:pointer; color: var(--text-dark); font-weight: 600;">Print Dynamic Payment QR on Bills</label>
+                    <label for="enableQrCodeInput" style="margin:0; font-size: 13px; cursor:pointer; color: var(--text-dark); font-weight: 600;">Print Payment QR on Bills &amp; Invoices</label>
                 </div>
                 <div style="text-align: center; padding: 14px; background: var(--bg-body); border-radius: var(--radius-md); border: 1px dashed var(--border);">
                     <div id="settingsQrPreview" style="display: flex; justify-content: center; margin-bottom: 6px;"></div>

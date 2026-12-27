@@ -53,6 +53,24 @@ function _isFirestoreApiUrl(rawUrl) {
   }
 }
 
+const VALID_UPI_VPA_RE = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z0-9.-]{2,64}$/;
+function _normalizeQrModeOrNull(val) {
+  if (val === undefined || val === null || val === '') return null;
+  const clean = String(val).trim().toLowerCase();
+  if (clean === 'normal') return 'normal';
+  if (clean === 'dynamic') return 'dynamic';
+  return null;
+}
+function _sanitizeServerNoteText(val, maxLen = 200) {
+  if (val === undefined || val === null) return '';
+  return String(val).replace(/[\x00-\x1F\x7F]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, maxLen);
+}
+function _sanitizeUpiVpa(val, fallback = '') {
+  const clean = String(val || '').replace(/[\x00-\x1F\x7F]+/g, '').trim();
+  if (!clean) return '';
+  return VALID_UPI_VPA_RE.test(clean) ? clean : fallback;
+}
+
 /**
  * Returns { Authorization: 'Bearer <google-oauth2-token>' } for Firestore REST calls
  * when Firebase Service Account credentials are configured, or {} otherwise.
@@ -317,7 +335,8 @@ export async function saveStoreStateToPersistentCache(code, state) {
         if (v !== undefined) {
           if (k === 'profile' && v && typeof v === 'object' && existing.profile && typeof existing.profile === 'object') {
             const resolvedLogo = v.clearLogo === true ? '' : (v.logo || existing.profile.logo);
-            const resolvedUpi = v.clearUpiId === true ? '' : (v.upiId || existing.profile.upiId);
+            const resolvedUpi = v.clearUpiId === true ? '' : (v.upiId ? _sanitizeUpiVpa(v.upiId, existing.profile.upiId || '') : existing.profile.upiId);
+            const resolvedQrMode = _normalizeQrModeOrNull(v.qrMode) ?? _normalizeQrModeOrNull(existing.profile.qrMode);
             mergedState.profile = {
               ...existing.profile,
               ...v,
@@ -326,6 +345,7 @@ export async function saveStoreStateToPersistentCache(code, state) {
               clearLogo: v.clearLogo === true ? true : (v.logo ? false : existing.profile.clearLogo),
               clearUpiId: v.clearUpiId === true ? true : (v.upiId ? false : existing.profile.clearUpiId),
               showQr: v.showQr !== undefined ? v.showQr : existing.profile.showQr,
+              ...(resolvedQrMode ? { qrMode: resolvedQrMode } : {}),
               name: v.name || existing.profile.name
             };
           } else if (k === 'tables' && v && typeof v === 'object' && !Array.isArray(v)) {
@@ -366,6 +386,7 @@ export async function saveStoreStateToPersistentCache(code, state) {
       if (mergedState.profile.clearUpiId === true) mergedState.upiId = '';
       else if (mergedState.profile.upiId) mergedState.upiId = mergedState.profile.upiId;
       if (mergedState.profile.showQr !== undefined) mergedState.showQr = mergedState.profile.showQr;
+      if (mergedState.profile.qrMode !== undefined) mergedState.qrMode = mergedState.profile.qrMode;
     }
     if (state && state.staff === undefined && existing.staff !== undefined) {
       mergedState.staff = existing.staff;
@@ -933,6 +954,7 @@ export function mergeTableEntry(existingTable, incomingTable, options = {}) {
     const prunedMapNullProto = Object.create(null);
 
     const combinedItemsSource = [...baseItems];
+    const callerLacksSettle = Boolean(options && options.canSettleBills === false);
     const timeDiffMs = (existingTs !== null && incomingTs !== null) ? Math.abs(existingTs - incomingTs) : 0;
     const isConcurrentSkewWindow = (existingTs === null || incomingTs === null || timeDiffMs <= TABLE_CLOCK_SKEW_MS);
     if (isConcurrentSkewWindow && existingItems.length > 0 && Array.isArray(otherItems) && otherItems.length > 0) {
@@ -961,6 +983,29 @@ export function mergeTableEntry(existingTable, incomingTable, options = {}) {
       }
     }
 
+    // Authoritative RBAC protection: a caller lacking `settle_bills` (e.g. Floor Server) must NEVER
+    // remove already-KOT-printed items from an active table via replacement items, removedItemIds, or skew.
+    if (callerLacksSettle && existingItems.length > 0) {
+      for (const ei of existingItems) {
+        if (!ei || typeof ei !== 'object') continue;
+        const eiIdStr = (ei.id !== undefined && ei.id !== null) ? String(ei.id) : '';
+        const eiPrinted = Math.max(
+          Number(ei.qtyKotPrinted || 0) || 0,
+          (eiIdStr && isSafeObjectKey(eiIdStr)) ? (Number(existingMap[eiIdStr] || 0) || 0) : 0,
+          (ei.name && isSafeObjectKey(ei.name)) ? (Number(existingMap[ei.name] || 0) || 0) : 0
+        );
+        if (eiPrinted <= 0) continue;
+        const presentInCombined = combinedItemsSource.some((bi) => {
+          if (!bi || typeof bi !== 'object') return false;
+          if (eiIdStr && bi.id !== undefined && bi.id !== null && String(bi.id) === eiIdStr) return true;
+          return Boolean(ei.name && bi.name === ei.name);
+        });
+        if (!presentInCombined) {
+          combinedItemsSource.push({ ...ei, qty: Math.max(Number(ei.qty ?? ei.quantity ?? eiPrinted) || eiPrinted, eiPrinted), qtyKotPrinted: eiPrinted });
+        }
+      }
+    }
+
     const mergedItems = combinedItemsSource.map((item) => {
       if (!item || typeof item !== 'object') return item;
       const itemIdStr = (item.id !== undefined && item.id !== null) ? String(item.id) : '';
@@ -984,14 +1029,24 @@ export function mergeTableEntry(existingTable, incomingTable, options = {}) {
         Number.isFinite(mapById) ? mapById : 0,
         Number.isFinite(mapByName) ? mapByName : 0
       );
+      const existingPrintedFloor = callerLacksSettle
+        ? Math.max(
+            Number.isFinite(prevPrinted) ? prevPrinted : 0,
+            (itemIdStr && isSafeObjectKey(itemIdStr)) ? (Number(existingMap[itemIdStr] ?? 0) || 0) : 0,
+            (item.name && isSafeObjectKey(item.name)) ? (Number(existingMap[item.name] ?? 0) || 0) : 0
+          )
+        : 0;
+      const effectiveQty = existingPrintedFloor > 0 ? Math.max(qty, existingPrintedFloor) : qty;
+      const cleanItemNotes = item.notes !== undefined ? _sanitizeServerNoteText(item.notes, 120) : undefined;
+      const itemBase = cleanItemNotes !== undefined ? { ...item, notes: cleanItemNotes } : { ...item };
 
       if (maxPrinted > 0) {
-        const clamped = Math.min(qty, maxPrinted);
+        const clamped = Math.min(effectiveQty, maxPrinted);
         if (itemIdStr && isSafeObjectKey(itemIdStr)) prunedMapNullProto[itemIdStr] = Math.max(prunedMapNullProto[itemIdStr] || 0, clamped);
         if (item.name && isSafeObjectKey(item.name)) prunedMapNullProto[item.name] = Math.max(prunedMapNullProto[item.name] || 0, clamped);
-        return safePrice !== undefined ? { ...item, qty, price: safePrice, qtyKotPrinted: clamped } : { ...item, qty, qtyKotPrinted: clamped };
+        return safePrice !== undefined ? { ...itemBase, qty: effectiveQty, price: safePrice, qtyKotPrinted: clamped } : { ...itemBase, qty: effectiveQty, qtyKotPrinted: clamped };
       }
-      return safePrice !== undefined ? { ...item, qty, price: safePrice } : { ...item, qty };
+      return safePrice !== undefined ? { ...itemBase, qty: effectiveQty, price: safePrice } : { ...itemBase, qty: effectiveQty };
     });
 
     const prunedMap = Object.assign({}, prunedMapNullProto);
@@ -1004,13 +1059,54 @@ export function mergeTableEntry(existingTable, incomingTable, options = {}) {
     });
     const existingStatus = String(existingTable.status || '').trim().toLowerCase();
     const incomingStatus = String(incomingTable.status || '').trim().toLowerCase();
+    const STATUS_RANK = { empty: 0, occupied: 1, saved: 2, kot: 3, ready_for_billing: 4, served: 5, billed: 6 };
     let finalStatus = baseTable.status ?? otherTable.status;
-    if ((existingStatus === 'kot' || incomingStatus === 'kot') && (!finalStatus || String(finalStatus).toLowerCase() === 'occupied') && anyKotPrinted) {
-      finalStatus = 'kot';
+    let finalStatusLower = String(finalStatus || '').trim().toLowerCase();
+    if (anyKotPrinted) {
+      const protectedStatuses = ['billed', 'served', 'ready_for_billing', 'kot'];
+      const highestProtected = protectedStatuses.find(st => existingStatus === st || incomingStatus === st);
+      const isPreKotDraftStatus = (!finalStatusLower || finalStatusLower === 'occupied' || finalStatusLower === 'saved');
+      const isValidAddonFromReady = (
+        existingStatus === 'ready_for_billing' &&
+        finalStatusLower === 'kot' &&
+        hasUnprintedQty
+      );
+      if (highestProtected && isPreKotDraftStatus) {
+        finalStatus = highestProtected;
+        finalStatusLower = highestProtected;
+      } else if (
+        callerLacksSettle &&
+        highestProtected &&
+        !isValidAddonFromReady &&
+        (STATUS_RANK[finalStatusLower] ?? 0) < (STATUS_RANK[highestProtected] ?? 0)
+      ) {
+        finalStatus = highestProtected;
+        finalStatusLower = highestProtected;
+      }
+    } else {
+      // Preserve saved/KOT-pending state when a concurrent device adds items with status='occupied' before KOT print
+      const eitherSavedOrPending = (
+        existingStatus === 'saved' ||
+        incomingStatus === 'saved' ||
+        existingTable.kotPending === true ||
+        incomingTable.kotPending === true
+      );
+      if (eitherSavedOrPending && (!finalStatusLower || finalStatusLower === 'occupied')) {
+        finalStatus = 'saved';
+        finalStatusLower = 'saved';
+      }
+      if (callerLacksSettle && (existingStatus === 'ready_for_billing' || existingStatus === 'served' || existingStatus === 'billed')) {
+        if ((STATUS_RANK[finalStatusLower] ?? 0) < (STATUS_RANK[existingStatus] ?? 0)) {
+          finalStatus = existingTable.status;
+          finalStatusLower = existingStatus;
+        }
+      }
     }
 
     const normalizedActiveSess = _normalizeSessionId(baseTable.tableSessionId) ?? _normalizeSessionId(otherTable.tableSessionId) ?? null;
     const normalizedOrderId = _normalizeSessionId(baseTable.orderId) ?? _normalizeSessionId(otherTable.orderId) ?? normalizedActiveSess;
+    const rawMergedNote = baseTable.notes !== undefined ? baseTable.notes : otherTable.notes;
+    const sanitizedNotes = rawMergedNote !== undefined ? _sanitizeServerNoteText(rawMergedNote, 200) : undefined;
     const mergedResult = {
       ...otherTable,
       ...baseTable,
@@ -1018,6 +1114,8 @@ export function mergeTableEntry(existingTable, incomingTable, options = {}) {
       occupied: true,
       items: mergedItems,
       kotPrintedMap: prunedMap,
+      kotPending: anyKotPrinted ? false : Boolean(finalStatusLower === 'saved' || baseTable.kotPending === true || otherTable.kotPending === true),
+      ...(sanitizedNotes !== undefined ? { notes: sanitizedNotes } : {}),
       clearedAt: null,
       clearedSessionId: null
     };
@@ -1200,12 +1298,22 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       mergedProfile.upiId = '';
       mergedProfile.clearUpiId = true;
     } else if (payload.profile.upiId) {
+      mergedProfile.upiId = _sanitizeUpiVpa(payload.profile.upiId, existingProfile.upiId || '');
       mergedProfile.clearUpiId = false;
     } else if (existingProfile.upiId) {
       mergedProfile.upiId = existingProfile.upiId;
     }
     if (payload.profile.showQr === undefined && existingProfile.showQr !== undefined) {
       mergedProfile.showQr = existingProfile.showQr;
+    }
+    const normalizedIncomingQrMode = _normalizeQrModeOrNull(payload.profile.qrMode);
+    const normalizedExistingQrMode = _normalizeQrModeOrNull(existingProfile.qrMode);
+    if (normalizedIncomingQrMode) {
+      mergedProfile.qrMode = normalizedIncomingQrMode;
+    } else if (normalizedExistingQrMode) {
+      mergedProfile.qrMode = normalizedExistingQrMode;
+    } else {
+      delete mergedProfile.qrMode;
     }
     if (!payload.profile.name && existingProfile.name) {
       mergedProfile.name = existingProfile.name;
@@ -3014,6 +3122,7 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
     logo: cachedObj.profile?.logo || cachedObj.logo || null,
     upiId: cachedObj.profile?.upiId || cachedObj.upiId || null,
     showQr: cachedObj.profile?.showQr !== undefined ? cachedObj.profile.showQr : (cachedObj.showQr !== undefined ? cachedObj.showQr : null),
+    qrMode: _normalizeQrModeOrNull(cachedObj.profile?.qrMode ?? cachedObj.qrMode),
     staff: Array.isArray(cachedObj.staff) ? cachedObj.staff : [],
     deletedStaffIds: cachedObj.deletedStaffIds || [],
     menu: cachedObj.menu || [],
@@ -3120,6 +3229,7 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
       logo: profileObj?.logo || null,
       upiId: profileObj?.upiId || null,
       showQr: profileObj?.showQr !== undefined ? profileObj.showQr : (profileObj ? true : null),
+      qrMode: _normalizeQrModeOrNull(profileObj?.qrMode),
       staff: fields.staff ? firestoreValueToJson(fields.staff) : [],
       deletedStaffIds: fields.deletedStaffIds ? firestoreValueToJson(fields.deletedStaffIds) : [],
       menu: parsedMenu,
@@ -3159,7 +3269,10 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
               ...cached.profile,
               logo: cached.profile.logo || baseResult.profile?.logo,
               upiId: cached.profile.upiId || baseResult.profile?.upiId,
-              showQr: cached.profile.showQr !== undefined ? cached.profile.showQr : baseResult.profile?.showQr
+              showQr: cached.profile.showQr !== undefined ? cached.profile.showQr : baseResult.profile?.showQr,
+              ...((_normalizeQrModeOrNull(cached.profile.qrMode) ?? _normalizeQrModeOrNull(baseResult.profile?.qrMode))
+                ? { qrMode: _normalizeQrModeOrNull(cached.profile.qrMode) ?? _normalizeQrModeOrNull(baseResult.profile?.qrMode) }
+                : {})
             }
           : baseResult.profile,
         logo: (cached.profile?.logo || cached.logo) || baseResult.logo,
@@ -3167,6 +3280,9 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
         showQr: (cached.profile?.showQr !== undefined ? cached.profile.showQr : cached.showQr) !== undefined
           ? (cached.profile?.showQr !== undefined ? cached.profile.showQr : cached.showQr)
           : baseResult.showQr,
+        qrMode: cTime > fTime
+          ? (_normalizeQrModeOrNull(cached.profile?.qrMode ?? cached.qrMode) ?? baseResult.qrMode)
+          : baseResult.qrMode,
         staff: (Array.isArray(cached.staff) && cTime > fTime) ? cached.staff : baseResult.staff,
         deletedStaffIds: (Array.isArray(cached.deletedStaffIds) && cTime > fTime) ? cached.deletedStaffIds : baseResult.deletedStaffIds,
         menu: (Array.isArray(cached.menu) && cTime > fTime) ? cached.menu : baseResult.menu,
