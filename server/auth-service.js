@@ -172,7 +172,14 @@ export function normalizeBackendRole(role) {
   if (clean === 'superadmin') return 'SuperAdmin';
   if (clean === 'manager') return 'Manager';
   if (clean === 'cashier') return 'Cashier';
-  if (clean === 'floor server' || clean === 'server' || clean === 'waiter' || clean === 'waiters' || clean === 'floor_server') return 'Floor Server';
+  if (
+    clean === 'floor server' || clean === 'server' || clean === 'servers' ||
+    clean === 'waiter' || clean === 'waiters' || clean === 'floor_server' ||
+    clean === 'floor-server' || clean === 'floorserver' || clean === 'floor staff' ||
+    clean === 'floor_staff' || clean === 'floor-staff' || clean === 'steward' ||
+    clean === 'runner' || clean === 'table server' || clean === 'captain' ||
+    clean === 'waitstaff' || clean === 'dining server' || clean === 'staff'
+  ) return 'Floor Server';
   if (clean === 'kitchen chef' || clean === 'chef' || clean === 'kitchen') return 'Kitchen Chef';
   return 'Cashier';
 }

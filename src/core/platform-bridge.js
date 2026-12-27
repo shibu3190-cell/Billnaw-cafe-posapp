@@ -136,17 +136,30 @@ export async function discoverWritableGattCharacteristic(server, knownUuids = BL
  * @param {BluetoothRemoteGATTCharacteristic} characteristic
  * @param {Uint8Array} bytes
  */
+function _raceWithTimeout(promise, ms, label = 'Printer transport') {
+  let timerId = null;
+  const timeout = new Promise((_, reject) => {
+    timerId = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => {
+    if (timerId) clearTimeout(timerId);
+  });
+}
+
 export async function writeBleEscPosChunks(characteristic, bytes) {
   if (!characteristic || !bytes || bytes.length === 0) return;
+  if (characteristic.service?.device?.gatt && characteristic.service.device.gatt.connected === false) {
+    throw new Error('Bluetooth GATT server disconnected');
+  }
   const CHUNK_SIZE = 100;
   for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
     const chunk = bytes.slice(i, i + CHUNK_SIZE);
     if (typeof characteristic.writeValueWithoutResponse === 'function' && characteristic.properties && characteristic.properties.writeWithoutResponse) {
-      await characteristic.writeValueWithoutResponse(chunk);
+      await _raceWithTimeout(characteristic.writeValueWithoutResponse(chunk), 2500, 'BLE write');
     } else if (typeof characteristic.writeValue === 'function') {
-      await characteristic.writeValue(chunk);
+      await _raceWithTimeout(characteristic.writeValue(chunk), 2500, 'BLE write');
     } else if (typeof characteristic.writeValueWithResponse === 'function') {
-      await characteristic.writeValueWithResponse(chunk);
+      await _raceWithTimeout(characteristic.writeValueWithResponse(chunk), 2500, 'BLE write');
     }
     if (i + CHUNK_SIZE < bytes.length) {
       await new Promise(resolve => setTimeout(resolve, 25));
@@ -794,23 +807,29 @@ export const ThermalPrinterBridge = {
    */
   async printToNetwork(host, port = 9100, bytes) {
     const dataArray = Array.from(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+    try {
+      const response = await fetch('/api/print/network', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: ctrl ? ctrl.signal : undefined,
+        body: JSON.stringify({
+          host,
+          port: Number(port) || 9100,
+          data: dataArray
+        })
+      });
 
-    const response = await fetch('/api/print/network', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        host,
-        port: Number(port) || 9100,
-        data: dataArray
-      })
-    });
+      const result = await response.json();
+      if (!response.ok || !result.success) {
+        throw new Error(result.error || `HTTP ${response.status}: Network print failed`);
+      }
 
-    const result = await response.json();
-    if (!response.ok || !result.success) {
-      throw new Error(result.error || `HTTP ${response.status}: Network print failed`);
+      return result;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-
-    return result;
   },
 
   /**
@@ -888,7 +907,7 @@ export const ThermalPrinterBridge = {
     const writer = serialPort.writable.getWriter();
     try {
       const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-      await writer.write(data);
+      await _raceWithTimeout(writer.write(data), 3500, 'Web Serial print');
     } finally {
       writer.releaseLock();
     }
@@ -1120,12 +1139,13 @@ export const ThermalPrinterBridge = {
     };
 
     if (isKot) {
+      const cleanKotLine = (v, maxLen = 80) => String(v ?? '').replace(/[\x00-\x1F\x7F]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, maxLen);
       // ----------------- KOT FORMATTING -----------------
       // GS ! 0x11 (Double Size) + ESC E 1 (Bold On)
       parts.push(new Uint8Array([0x1D, 0x21, 0x11, 0x1B, 0x45, 0x01]));
       const kotTitle = data.isAddon ? 'ADD-ON KOT' : 'KITCHEN TICKET';
       parts.push(encodeClean(`\n${kotTitle}\n`));
-      const kotBadgeStr = data.kotDisplayNo || (data.kotNo ? `KOT #${data.kotNo}` : '');
+      const kotBadgeStr = cleanKotLine(data.kotDisplayNo || (data.kotNo ? `KOT #${data.kotNo}` : ''), 32);
       if (kotBadgeStr) {
         parts.push(encodeClean(`${kotBadgeStr}\n`));
       }
@@ -1134,7 +1154,7 @@ export const ThermalPrinterBridge = {
       parts.push(encodeClean(divider));
 
       // Table (wrapped at dCols so double-width never wraps awkwardly)
-      const tableStr = `TABLE: ${data.table || data.table_id || data.tableNo || 'T1'}`;
+      const tableStr = `TABLE: ${cleanKotLine(data.table || data.table_id || data.tableNo || 'T1', 32)}`;
       parts.push(new Uint8Array([0x1D, 0x21, 0x11, 0x1B, 0x45, 0x01]));
       const tableLines = wrapText(tableStr, dCols);
       for (const tl of tableLines) {
@@ -1142,8 +1162,8 @@ export const ThermalPrinterBridge = {
       }
       parts.push(new Uint8Array([0x1D, 0x21, 0x00, 0x1B, 0x45, 0x00]));
 
-      const timeStr = data.date || (data.created_at ? new Date(data.created_at).toLocaleTimeString() : new Date().toLocaleTimeString());
-      const staffStr = data.biller || data.server_staff_id || 'Staff';
+      const timeStr = cleanKotLine(data.date || (data.created_at ? new Date(data.created_at).toLocaleTimeString() : new Date().toLocaleTimeString()), 32);
+      const staffStr = cleanKotLine(data.biller || data.billerName || data.server_staff_id || 'Staff', 40);
       const metaLines = wrapText(`Time: ${timeStr} | Server: ${staffStr}`, cols);
       for (const ml of metaLines) {
         parts.push(encodeClean(`${ml}\n`));
@@ -1153,10 +1173,10 @@ export const ThermalPrinterBridge = {
       // Left Align
       parts.push(new Uint8Array([0x1B, 0x61, 0x00]));
       const _kotRaw = data.rawItems || data.items || [];
-      const items = resolveStructuredItems(data);
+      const items = resolveStructuredItems({ ...data, rawItems: _kotRaw }).slice(0, 80);
       for (const item of items) {
-        const qty = item.quantity || item.qty || item.count || 1;
-        const name = item.name || item.item_name || item.menuItemName || item.title || 'Item';
+        const qty = Math.max(1, Math.min(999, Number(item.quantity || item.qty || item.count || 1) || 1));
+        const name = cleanKotLine(item.name || item.item_name || item.menuItemName || item.title || 'Item', 80) || 'Item';
         // Double size item line wrapped cleanly at dCols (16 for 58mm, 24 for 80mm) so text never overflows thermal paper
         parts.push(new Uint8Array([0x1D, 0x21, 0x11]));
         const itemLines = wrapText(`${qty}x ${name}`, dCols, '  ');
@@ -1164,8 +1184,9 @@ export const ThermalPrinterBridge = {
           parts.push(encodeClean(`${il}\n`));
         }
         parts.push(new Uint8Array([0x1D, 0x21, 0x00]));
-        if (item.notes) {
-          const noteLines = wrapText(`>> Note: ${item.notes}`, cols, '  ');
+        const cleanItemNote = cleanKotLine(item.notes || '', 120);
+        if (cleanItemNote) {
+          const noteLines = wrapText(`>> Note: ${cleanItemNote}`, cols, '  ');
           for (const nl of noteLines) {
             parts.push(encodeClean(`${nl}\n`));
           }
@@ -1647,14 +1668,14 @@ export const ThermalPrinterBridge = {
         const ep = printer.endpointNumber || this.activeUsbEndpoint || 1;
         const CHUNK_SIZE = 4096;
         if (bytes.length <= CHUNK_SIZE) {
-          const result = await printer.device.transferOut(ep, bytes);
+          const result = await _raceWithTimeout(printer.device.transferOut(ep, bytes), 3500, 'WebUSB print');
           if (result && result.status && result.status !== 'ok') {
             throw new Error(`USB transfer failed: ${result.status}`);
           }
         } else {
           for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
             const chunk = bytes.slice(i, i + CHUNK_SIZE);
-            const result = await printer.device.transferOut(ep, chunk);
+            const result = await _raceWithTimeout(printer.device.transferOut(ep, chunk), 3500, 'WebUSB chunk print');
             if (result && result.status && result.status !== 'ok') {
               throw new Error(`USB transfer chunk failed: ${result.status}`);
             }
@@ -1691,7 +1712,7 @@ export const ThermalPrinterBridge = {
       // 7. Legacy WebUSB fallback if activeUsbDevice is set and slot is printer1
       if (slotKey === 'printer1' && printer.transport === 'USB' && this.activeUsbDevice) {
         const ep = this.activeUsbEndpoint || 1;
-        await this.activeUsbDevice.transferOut(ep, bytes);
+        await _raceWithTimeout(this.activeUsbDevice.transferOut(ep, bytes), 3500, 'Legacy WebUSB print');
         return successResult({ printed: true, method: 'WEBUSB_ESC_POS', slot: slotKey });
       }
 
@@ -1958,7 +1979,7 @@ export async function enqueueCloudKotPrintJob(jobPayload, options = {}) {
     'billNo', 'bill_no', 'amount', 'invoice', 'invoice_id', 'invoiceNo', 'invoice_no',
     'final_payable_paise', 'final_total_paise', 'grandTotal', 'grand_total',
     'paymentMode', 'payment_mode', 'subtotal', 'grossSubtotal', 'totalTax',
-    'tax', 'total', 'discount', 'discountAmount'
+    'tax', 'total', 'discount', 'discountAmount', 'upiId', 'qrPayload'
   ];
   for (const field of forbiddenBillingFields) {
     if (jobPayload[field] !== undefined && jobPayload[field] !== null) {
@@ -1966,21 +1987,55 @@ export async function enqueueCloudKotPrintJob(jobPayload, options = {}) {
     }
   }
 
-  const jobId = jobPayload.jobId || `kot_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const shopId = options.shopId || jobPayload.shopId || (typeof localStorage !== 'undefined' ? (localStorage.getItem('billnaw_active_store_id') || localStorage.getItem('billnaw_store_code') || localStorage.getItem('storeId')) : null) || 'default_shop';
+  const cleanRelayText = (v, maxLen = 80) => String(v ?? '').replace(/[\x00-\x1F\x7F]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, maxLen);
+  const rawJobId = jobPayload.jobId ? String(jobPayload.jobId).trim() : '';
+  const jobId = /^[A-Za-z0-9_-]{1,80}$/.test(rawJobId) ? rawJobId : `kot_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  const shopId = options.shopId || jobPayload.shopId || (typeof window !== 'undefined' && typeof window.getActiveStoreIdentifier === 'function' ? window.getActiveStoreIdentifier() : null) || (typeof localStorage !== 'undefined' ? (localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_active_store_id') || localStorage.getItem('storeId')) : null);
+  if (!shopId) {
+    throw new Error('Cannot enqueue KOT print relay job: active shop ID is missing.');
+  }
   const nowIso = new Date().toISOString();
-  const queuedByDeviceId = options.deviceId || jobPayload.queuedByDeviceId || (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_device_id') : null) || `dev_terminal_${Math.random().toString(36).substring(2, 8)}`;
+  const queuedByDeviceId = cleanRelayText(
+    options.deviceId || jobPayload.queuedByDeviceId || (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_device_id') : null) || `dev_terminal_${Math.random().toString(36).substring(2, 8)}`,
+    64
+  );
 
-  const relayKotNote = String(jobPayload.special_instructions || jobPayload.notes || '').replace(/[\x00-\x1F\x7F]+/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 200);
+  const relayKotNote = cleanRelayText(jobPayload.special_instructions || jobPayload.notes || '', 200);
+  const rawItemsList = Array.isArray(jobPayload.items) ? jobPayload.items : (Array.isArray(jobPayload.rawItems) ? jobPayload.rawItems : []);
+  // Strip raw cart metadata (base64 dish images, price, rate, gstRate) to protect Firestore 1 MiB limit & KOT billing isolation
+  const sanitizedItems = rawItemsList.slice(0, 80).map(it => {
+    const qty = Math.max(1, Math.min(999, Number(it?.qty ?? it?.quantity ?? 1) || 1));
+    return {
+      id: it?.id !== undefined && it?.id !== null ? cleanRelayText(String(it.id), 64) : '',
+      name: cleanRelayText(it?.name || it?.item_name || it?.title || 'Item', 80) || 'Item',
+      qty,
+      quantity: qty,
+      notes: cleanRelayText(it?.notes || '', 120),
+      isAddon: Boolean(it?.isAddon || jobPayload.isAddon)
+    };
+  });
+
+  const parsedKotNo = Number(jobPayload.kotNo ?? jobPayload.kotNumber);
+  const kotNoVal = (Number.isInteger(parsedKotNo) && parsedKotNo > 0 && parsedKotNo <= 9999999) ? parsedKotNo : null;
+  const kotIdStr = cleanRelayText(jobPayload.kotId || jobPayload.kot_id || `KOT-${Date.now()}`, 48);
+  const kotDisplayNoStr = cleanRelayText(jobPayload.kotDisplayNo || (kotNoVal ? `KOT #${kotNoVal}` : kotIdStr), 32);
+  const safeCreatedAt = cleanRelayText(jobPayload.created_at || jobPayload.createdAt || nowIso, 40) || nowIso;
   const jobDoc = {
     jobId,
     jobType: 'KOT',
     targetPrinterRole: 'kitchen',
-    tableNo: String(jobPayload.tableNo || jobPayload.table || 'T1'),
-    kotId: String(jobPayload.kotId || jobPayload.kot_id || `KOT-${Date.now()}`),
-    items: Array.isArray(jobPayload.items) ? jobPayload.items : (Array.isArray(jobPayload.rawItems) ? jobPayload.rawItems : []),
-    billerName: String(jobPayload.billerName || jobPayload.biller || 'Server'),
-    billerRole: String(jobPayload.billerRole || 'Server'),
+    targetDeviceId: jobPayload.targetDeviceId ? cleanRelayText(jobPayload.targetDeviceId, 64) : null,
+    targetRoleLabel: jobPayload.targetRoleLabel ? cleanRelayText(jobPayload.targetRoleLabel, 48) : null,
+    tableNo: cleanRelayText(jobPayload.tableNo || jobPayload.table || 'T1', 32) || 'T1',
+    kotId: kotIdStr,
+    kotNo: kotNoVal,
+    kotNumber: kotNoVal,
+    kotDisplayNo: kotDisplayNoStr,
+    isAddon: Boolean(jobPayload.isAddon),
+    kotHeader: jobPayload.kotHeader ? cleanRelayText(jobPayload.kotHeader, 96) : '',
+    items: sanitizedItems,
+    billerName: cleanRelayText(jobPayload.billerName || jobPayload.biller || 'Server', 48) || 'Server',
+    billerRole: cleanRelayText(jobPayload.billerRole || 'Server', 32) || 'Server',
     notes: relayKotNote,
     special_instructions: relayKotNote,
     status: 'queued',
@@ -1990,19 +2045,23 @@ export async function enqueueCloudKotPrintJob(jobPayload, options = {}) {
     leasedAt: null,
     printedAt: null,
     error: null,
-    createdAt: jobPayload.createdAt || nowIso,
+    date: cleanRelayText(jobPayload.date || new Date().toLocaleTimeString(), 32),
+    created_at: safeCreatedAt,
+    createdAt: safeCreatedAt,
     updatedAt: nowIso
   };
 
-  const db = options.db || (typeof window !== 'undefined' ? window.firestoreDB : null);
+  const db = options.db || (typeof window !== 'undefined' ? (window.firestoreDB || window.firebaseDB) : null);
 
   if (typeof options.setDoc === 'function') {
     await options.setDoc(jobDoc);
-  } else if (typeof window !== 'undefined' && window.firestoreSetDoc && window.firestoreDoc) {
+  } else if (typeof window !== 'undefined' && db && window.firestoreSetDoc && window.firestoreDoc) {
     const docRef = window.firestoreDoc(db, _getTenantPrintCollection(shopId), shopId, 'print_queue', jobId);
     await window.firestoreSetDoc(docRef, jobDoc);
   } else if (db && typeof db.collection === 'function') {
     await db.collection(_getTenantPrintCollection(shopId)).doc(shopId).collection('print_queue').doc(jobId).set(jobDoc);
+  } else {
+    throw new Error('Cloud print relay unavailable: Firestore client is not initialized yet.');
   }
 
   return {
@@ -2116,6 +2175,74 @@ export async function completePrintJob(db, shopId, jobId, success, error = null,
   }
 
   const nowIso = new Date().toISOString();
+  const workerId = options.workerDeviceId ? String(options.workerDeviceId) : null;
+
+  const readLatestDocData = async () => {
+    try {
+      let snap = null;
+      if (typeof options.getDoc === 'function') {
+        snap = await options.getDoc(jobRef);
+      } else if (typeof window !== 'undefined' && window.firestoreGetDoc) {
+        snap = await window.firestoreGetDoc(jobRef);
+      } else if (jobRef && typeof jobRef.get === 'function') {
+        snap = await jobRef.get();
+      }
+      if (!snap) return null;
+      return typeof snap.data === 'function' ? snap.data() : snap.data;
+    } catch (_) {
+      return null;
+    }
+  };
+
+  // Atomic transactional lease fencing when runTransaction is available and workerDeviceId is supplied
+  const hasTxnRunner = Boolean(
+    workerId && (
+      typeof options.runTransaction === 'function' ||
+      (typeof window !== 'undefined' && typeof window.firestoreRunTransaction === 'function' && targetDb) ||
+      (targetDb && typeof targetDb.runTransaction === 'function')
+    )
+  );
+  if (hasTxnRunner && !options.updateDoc) {
+    const runTxn = async (cb) => {
+      if (typeof options.runTransaction === 'function') {
+        return options.runTransaction.length >= 2 ? options.runTransaction(targetDb, cb) : options.runTransaction(cb);
+      }
+      if (typeof window !== 'undefined' && typeof window.firestoreRunTransaction === 'function') {
+        return window.firestoreRunTransaction(targetDb, cb);
+      }
+      return targetDb.runTransaction(cb);
+    };
+    return await runTxn(async (txn) => {
+      const snap = await txn.get(jobRef);
+      const exists = typeof snap?.exists === 'function' ? snap.exists() : Boolean(snap?.exists);
+      if (!snap || !exists) {
+        return { success: false, status: 'missing', jobId, error: 'Job not found' };
+      }
+      const data = typeof snap.data === 'function' ? snap.data() : snap.data;
+      if (data?.leasedBy && String(data.leasedBy) !== workerId) {
+        return { success: false, status: data.status || 'processing', attempts: data.attempts || 1, error: 'Lease superseded by another hub', jobId };
+      }
+      if (success) {
+        txn.update(jobRef, { status: 'printed', printedAt: nowIso, updatedAt: nowIso, error: null });
+        return { success: true, status: 'printed', jobId };
+      }
+      const attempts = options.attempts !== undefined ? Number(options.attempts) : (Number(data?.attempts) || 1);
+      const errMsg = (error && error.message) ? error.message : (String(error) || 'Print attempt failed');
+      const finalStatus = (attempts < 3) ? 'queued' : 'failed';
+      txn.update(jobRef, { status: finalStatus, error: errMsg, updatedAt: nowIso });
+      return { success: false, status: finalStatus, attempts, error: errMsg, jobId };
+    });
+  }
+
+  // Fallback non-transactional fencing (for custom updateDoc/getDoc mocks or SDKs without runTransaction):
+  // Always verify leasedBy whenever workerDeviceId is provided, on BOTH success === true and success === false!
+  let latestData = null;
+  if (workerId || (!success && options.attempts === undefined)) {
+    latestData = await readLatestDocData();
+    if (workerId && latestData && latestData.leasedBy && String(latestData.leasedBy) !== workerId) {
+      return { success: false, status: latestData.status || 'processing', attempts: latestData.attempts || 1, error: 'Lease superseded by another hub', jobId };
+    }
+  }
 
   if (success) {
     const updateData = {
@@ -2135,25 +2262,9 @@ export async function completePrintJob(db, shopId, jobId, success, error = null,
 
     return { success: true, status: 'printed', jobId };
   } else {
-    let attempts = options.attempts;
-    if (attempts === undefined) {
-      try {
-        let snap = null;
-        if (typeof options.getDoc === 'function') {
-          snap = await options.getDoc(jobRef);
-        } else if (typeof window !== 'undefined' && window.firestoreGetDoc) {
-          snap = await window.firestoreGetDoc(jobRef);
-        } else if (jobRef && typeof jobRef.get === 'function') {
-          snap = await jobRef.get();
-        }
-        if (snap) {
-          const data = typeof snap.data === 'function' ? snap.data() : snap.data;
-          attempts = data?.attempts || 1;
-        }
-      } catch (_) {
-        attempts = 1;
-      }
-    }
+    const attempts = options.attempts !== undefined
+      ? Number(options.attempts)
+      : (Number(latestData?.attempts) || 1);
 
     const errMsg = (error && error.message) ? error.message : (String(error) || 'Print attempt failed');
     const finalStatus = (attempts < 3) ? 'queued' : 'failed';

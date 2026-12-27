@@ -67,7 +67,7 @@ function dismissTopModal() {
         window.closeMoreHub();
         return true;
     }
-    const closeBtn = topModal.querySelector('.modal-close-btn, .selling-items-close-btn, .tbl-close-btn, .session-close-btn, .rtr_close_btn, .upload_choice_close_btn, .close-drawer-btn, .close-btn, [aria-label*="Close" i]');
+    const closeBtn = topModal.querySelector('.modal-close-btn, .kot-close-btn, .selling-items-close-btn, .tbl-close-btn, .session-close-btn, .rtr_close_btn, .upload_choice_close_btn, .close-drawer-btn, .close-btn, [aria-label*="Close" i]');
     if (closeBtn && typeof closeBtn.click === 'function') {
         closeBtn.click();
     } else {

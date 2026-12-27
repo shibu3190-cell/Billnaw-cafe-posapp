@@ -113,7 +113,14 @@ function normalizeRole(roleInput) {
     if (clean === 'manager') return ROLES.MANAGER;
     if (clean === 'cashier') return ROLES.CASHIER;
     if (clean === 'kitchen' || clean === 'kitchen chef' || clean === 'chef') return ROLES.CHEF;
-    if (clean === 'waiter' || clean === 'server' || clean === 'floor server' || clean === 'waiters' || clean === 'floor_server') return ROLES.SERVER;
+    if (
+        clean === 'waiter' || clean === 'server' || clean === 'servers' ||
+        clean === 'floor server' || clean === 'waiters' || clean === 'floor_server' ||
+        clean === 'floor-server' || clean === 'floorserver' || clean === 'floor staff' ||
+        clean === 'floor_staff' || clean === 'floor-staff' || clean === 'steward' ||
+        clean === 'runner' || clean === 'table server' || clean === 'captain' ||
+        clean === 'waitstaff' || clean === 'dining server' || clean === 'staff'
+    ) return ROLES.SERVER;
     return ROLES.CASHIER;
 }
 window.normalizeRole = normalizeRole;
@@ -920,6 +927,12 @@ function unlockTerminal(staff, showWelcomeToast = true, options = {}) {
     if (typeof applyStationProfileRestrictions === 'function') {
         applyStationProfileRestrictions();
     }
+    if (typeof evaluateKitchenStationConsumer === 'function') {
+        try { evaluateKitchenStationConsumer(); } catch (_) {}
+    }
+    if (typeof publishDevicePrinterCapability === 'function') {
+        try { publishDevicePrinterCapability(true); } catch (_) {}
+    }
     if (typeof checkAndRolloverStaleTables === 'function') {
         checkAndRolloverStaleTables({ force: true });
     }
@@ -962,6 +975,9 @@ function lockTerminal(notify = true) {
             'devicePairingOverlay', 'deviceRevokedOverlay', 'deviceLockedOverlay',
             'subscriptionRevokedOverlay', 'activationOverlay'
         ]);
+        if (typeof closePrinterSelectModal === 'function') {
+            try { closePrinterSelectModal(null); } catch (_) {}
+        }
         document.querySelectorAll('.modal-overlay').forEach(m => {
             if (m && !preservedAuthIds.has(m.id)) {
                 m.style.display = 'none';

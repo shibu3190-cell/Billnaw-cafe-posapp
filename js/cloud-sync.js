@@ -53,6 +53,9 @@ function hideCloudSyncOverlay(immediate = false) {
         _cloudSyncHideTimer = null;
     }
     const finalizeOverlayHide = () => {
+        if (typeof window !== 'undefined' && typeof window.applyStationProfileRestrictions === 'function') {
+            try { window.applyStationProfileRestrictions(); } catch (_) {}
+        }
         if (typeof window !== 'undefined' && typeof window.enforcePostCloudSyncStaffLock === 'function') {
             try { window.enforcePostCloudSyncStaffLock(); } catch (_) {}
         }

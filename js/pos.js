@@ -881,7 +881,12 @@ function modifyQty(itemId, delta, event) {
         tInfo.updatedAt = nowTs;
         tInfo.tableSeq = (Number(tInfo.tableSeq || 0) || 0) + 1;
         if(tInfo.items.length === 0 && tInfo.status !== 'booked') { 
-            const emptiedSessionId = tInfo.tableSessionId || tInfo.orderId || tInfo.clearedSessionId || null;
+            const hadPrintedKot = Boolean(
+                tInfo.status === 'kot' ||
+                tInfo.status === 'ready_for_billing' ||
+                (tInfo.kotPrintedMap && Object.keys(tInfo.kotPrintedMap).some(k => Number(tInfo.kotPrintedMap[k] || 0) > 0))
+            );
+            const emptiedSessionId = hadPrintedKot ? (tInfo.tableSessionId || tInfo.orderId || tInfo.clearedSessionId || null) : null;
             tInfo.status = 'empty'; 
             tInfo.occupied = false;
             tInfo.savedTime = null; 
@@ -895,7 +900,7 @@ function modifyQty(itemId, delta, event) {
             tInfo.tableSessionId = null;
             tInfo.orderId = null;
             tInfo.clearedSessionId = emptiedSessionId;
-            tInfo.clearedAt = nowTs;
+            if (hadPrintedKot) tInfo.clearedAt = nowTs;
         } else if (tInfo.items.length > 0) {
             if (!tInfo.savedTime) {
                 tInfo.savedTime = nowTs;
@@ -1586,6 +1591,13 @@ function updateCartUI() {
             desktopBtn.disabled = true;
             if (desktopBtnSub) desktopBtnSub.innerText = `(Empty)`;
         }
+        // Self-healing RBAC guard: ensure Floor Server never sees CHECKOUT after reload/update
+        if (typeof isFloorServerRole === 'function' && isFloorServerRole() && typeof applyStationProfileRestrictions === 'function') {
+            const btnTxt = String(desktopBtn.textContent || '').toUpperCase();
+            if (btnTxt.includes('CHECKOUT')) {
+                applyStationProfileRestrictions();
+            }
+        }
     }
     
     if (fc) {
@@ -1964,6 +1976,11 @@ function _commitDispatchedKotState({ targetTable, newKot, currentTableName, note
     if (typeof getNextUnifiedKotNumber === 'function' && Number.isFinite(Number(kotNo))) {
         getNextUnifiedKotNumber(Number(kotNo));
     }
+    const cleanNote = _sanitizeKotNoteText(notes || newKot?.notes || newKot?.special_instructions || '');
+    if (cleanNote && typeof tablesInfo !== 'undefined' && tablesInfo && tablesInfo[targetTable]) {
+        tablesInfo[targetTable].notes = cleanNote;
+        tablesInfo[targetTable].updatedAt = Math.max(Date.now(), Number(tablesInfo[targetTable].updatedAt || 0) + 1);
+    }
     try {
         const raw = localStorage.getItem('billnaw_active_kots');
         const list = raw ? JSON.parse(raw) : [];
@@ -1984,10 +2001,142 @@ function _commitDispatchedKotState({ targetTable, newKot, currentTableName, note
     if (typeof updateCartUI === 'function') updateCartUI();
 }
 
+let _lastPublishedPrinterCapabilitySig = '';
+function _getLocalHardwarePrinterSummary() {
+    const bridge = (typeof window !== 'undefined') ? window.ThermalPrinterBridge : null;
+    const isSingle = Boolean(bridge?.routing?.singlePrinterMode || (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_single_printer_mode') === 'true'));
+    const p1 = bridge?.printers?.printer1 || window.posPrinters?.printer1 || null;
+    const p2 = bridge?.printers?.printer2 || window.posPrinters?.printer2 || null;
+    const checkSlot = (s) => {
+        if (!s) return null;
+        if (s.characteristic && (!s.device?.gatt || s.device.gatt.connected !== false)) return s.transport || 'BLUETOOTH';
+        if (s.device && (!s.device.gatt || s.device.gatt.connected !== false)) return s.transport || 'USB';
+        if (s.serialPort) return 'SERIAL';
+        if (s.transport === 'NETWORK' && s.host) return 'NETWORK';
+        if (s.transport === 'SYSTEM_DIALOG') return 'SYSTEM_DIALOG';
+        return null;
+    };
+    const t2 = !isSingle ? checkSlot(p2) : null;
+    const t1 = checkSlot(p1);
+    const legacyBle = (typeof printCharacteristic !== 'undefined' && printCharacteristic) || (typeof window !== 'undefined' && window.printCharacteristic);
+    const transport = t2 || t1 || (legacyBle ? 'BLUETOOTH' : null);
+    const connected = Boolean(transport);
+    const isMasterHub = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_master_print_hub') === 'true');
+    const staffRole = (typeof currentStaff !== 'undefined' && currentStaff?.role)
+        ? (typeof normalizeRole === 'function' ? normalizeRole(currentStaff.role) : String(currentStaff.role))
+        : '';
+    return { connected, transport, isMasterHub, staffRole };
+}
+
+function publishDevicePrinterCapability(force = false) {
+    try {
+        if (typeof window === 'undefined' || !window.firestoreDB || !window.firestoreDoc || !window.firestoreSetDoc) return;
+        // Guard: NEVER create a skeleton /devices/{devId} doc before device pairing/authorization finishes!
+        const devStatus = (typeof localStorage !== 'undefined') ? localStorage.getItem('billnaw_device_status') : null;
+        if (devStatus !== 'AUTHORIZED') return;
+        const shopId = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : null;
+        const devId = (typeof getOrCreateDeviceId === 'function')
+            ? getOrCreateDeviceId()
+            : (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_device_id') : null);
+        if (!shopId || !devId) return;
+        const summary = _getLocalHardwarePrinterSummary();
+        // Floor Servers are order-takers, not counter relay hosts (unless explicitly checked as Master Hub)
+        const canServeAsRelayHost = summary.connected && (summary.isMasterHub || summary.staffRole !== 'Floor Server');
+        const sig = `${shopId}|${devId}|${canServeAsRelayHost}|${summary.transport || ''}|${summary.isMasterHub}|${summary.staffRole}`;
+        if (!force && sig === _lastPublishedPrinterCapabilitySig) return;
+        _lastPublishedPrinterCapabilitySig = sig;
+        const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
+        const devRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'devices', devId);
+        window.firestoreSetDoc(devRef, {
+            printerConnected: canServeAsRelayHost,
+            printerTransport: canServeAsRelayHost ? summary.transport : null,
+            isPrintHub: Boolean(summary.isMasterHub && canServeAsRelayHost),
+            printerStaffRole: summary.staffRole || 'Counter',
+            printerUpdatedAt: new Date().toISOString()
+        }, { merge: true }).catch(() => {});
+    } catch (_) {}
+}
+window.publishDevicePrinterCapability = publishDevicePrinterCapability;
+
+function resolveBestRemoteKotPrinterTarget() {
+    const list = (typeof window !== 'undefined' && Array.isArray(window.authorizedDevices)) ? window.authorizedDevices : [];
+    if (list.length === 0) return null;
+    const myDevId = (typeof getOrCreateDeviceId === 'function')
+        ? getOrCreateDeviceId()
+        : (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_device_id') : null);
+    const MAX_PRINTER_STALE_MS = 12 * 60 * 60 * 1000;
+    const now = Date.now();
+    const candidates = list.filter(d => {
+        if (!d || !d.deviceId || (myDevId && String(d.deviceId) === String(myDevId))) return false;
+        const st = String(d.status || '').toUpperCase();
+        // Strict allowlist: only AUTHORIZED devices may serve as remote KOT print hubs (never PENDING/REVOKED)
+        if (st !== 'AUTHORIZED') return false;
+        if (d.printerConnected !== true) return false;
+        const updatedMs = d.printerUpdatedAt ? Date.parse(d.printerUpdatedAt) : (d.lastActive ? Date.parse(d.lastActive) : 0);
+        if (updatedMs > 0 && (now - updatedMs) > MAX_PRINTER_STALE_MS && d.printerTransport !== 'NETWORK') return false;
+        return true;
+    });
+    if (candidates.length === 0) return null;
+    const rankDevice = (d) => {
+        if (d.isPrintHub === true) return 0;
+        const normRole = typeof normalizeRole === 'function' ? normalizeRole(d.printerStaffRole || d.role || '') : String(d.printerStaffRole || d.role || '');
+        if (normRole === 'Cashier') return 1;
+        if (normRole === 'Admin' || normRole === 'Manager') return 2;
+        return 3;
+    };
+    candidates.sort((a, b) => {
+        const ra = rankDevice(a);
+        const rb = rankDevice(b);
+        if (ra !== rb) return ra - rb;
+        return (Date.parse(b.printerUpdatedAt || b.lastActive || 0) || 0) - (Date.parse(a.printerUpdatedAt || a.lastActive || 0) || 0);
+    });
+    const best = candidates[0];
+    const normBestRole = typeof normalizeRole === 'function' ? normalizeRole(best.printerStaffRole || best.role || '') : String(best.printerStaffRole || best.role || '');
+    const roleLabel = best.isPrintHub
+        ? 'Master Print Hub'
+        : (normBestRole === 'Admin' || normBestRole === 'Manager' ? 'Admin Printer' : (normBestRole === 'Cashier' ? 'Cashier Printer' : 'Counter Printer'));
+    return {
+        deviceId: String(best.deviceId),
+        deviceName: String(best.deviceName || best.name || roleLabel),
+        roleLabel,
+        transport: best.printerTransport || 'BLUETOOTH'
+    };
+}
+window.resolveBestRemoteKotPrinterTarget = resolveBestRemoteKotPrinterTarget;
+
+function _hasDirectLocalKotPrinter() {
+    const summary = _getLocalHardwarePrinterSummary();
+    if (!summary.connected) return false;
+    // Floor Server phones default to no local thermal printer unless BLE/USB/Serial/Network is actively paired
+    if (summary.transport === 'SYSTEM_DIALOG' && typeof isFloorServerRole === 'function' && isFloorServerRole()) {
+        return false;
+    }
+    return true;
+}
+
 function promptKotRelayFallback(kotPayload) {
     _pendingKotRelayPayload = kotPayload;
     const modal = document.getElementById('kotRelayFallbackModal');
     if (modal) {
+        const target = resolveBestRemoteKotPrinterTarget();
+        const targetTextEl = document.getElementById('kotRelayTargetText');
+        const btnTextEl = document.getElementById('btnConfirmKotRelayText');
+        if (targetTextEl) {
+            targetTextEl.textContent = target
+                ? `No local printer connected on this device. Send KOT to ${target.roleLabel} (${target.deviceName})?`
+                : 'No local printer connected on this device. Send KOT to connected Cashier / Admin printer?';
+        }
+        if (btnTextEl) {
+            btnTextEl.textContent = target ? `Print via ${target.roleLabel}` : 'Print via Cashier / Admin';
+        }
+        const previewEl = document.getElementById('kotRelayPreviewBox');
+        if (previewEl && kotPayload) {
+            const itemCount = Array.isArray(kotPayload.items) ? kotPayload.items.reduce((a, it) => a + (Number(it.qty || it.quantity || 1) || 1), 0) : 0;
+            const noteText = _sanitizeKotNoteText(kotPayload.special_instructions || kotPayload.notes || '');
+            previewEl.innerHTML = `<div><strong>${escapeHtml(kotPayload.kotDisplayNo || 'KOT')}</strong> · Table ${escapeHtml(String(kotPayload.tableNo || kotPayload.table || ''))} (${itemCount} items)</div>` +
+                (noteText ? `<div style="margin-top:4px; color:#92400E; font-weight:700;">Note: ${escapeHtml(noteText)}</div>` : '');
+            previewEl.style.display = 'block';
+        }
         modal.style.display = 'flex';
         if (!modal.dataset.backdropBound) {
             modal.dataset.backdropBound = '1';
@@ -2034,11 +2183,16 @@ async function confirmKotRelayFallback() {
         return;
     }
     try {
-        const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (window.shopProfile && window.shopProfile.id) || 'default_shop';
-        await cloudEnqueue(payload, { shopId });
+        const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (window.shopProfile && window.shopProfile.id) || '';
+        const target = resolveBestRemoteKotPrinterTarget();
+        const relayPayload = target
+            ? { ...payload, targetDeviceId: target.deviceId, targetRoleLabel: target.roleLabel }
+            : payload;
+        await _withPrintTimeout(cloudEnqueue(relayPayload, { shopId }), 4500, 'KOT relay enqueue');
         if (typeof showToast === 'function') {
-            showToast("KOT queued to Cashier device!", 'success');
+            showToast(target ? `KOT sent to ${target.roleLabel}!` : "KOT queued to Counter Printer!", 'success');
         }
+        resetKotCommentBox();
         if (rollbackSnap && rollbackSnap.deferredDispatch) {
             const d = rollbackSnap.deferredDispatch;
             _commitDispatchedKotState({
@@ -2062,7 +2216,7 @@ async function confirmKotRelayFallback() {
     } catch (err) {
         console.error("Cloud print relay enqueue failed:", err);
         _restorePendingKotRollback(rollbackSnap, null);
-        if (typeof showToast === 'function') showToast("Failed to queue KOT to Cashier — items kept pending for retry.", 'error');
+        if (typeof showToast === 'function') showToast("Failed to send KOT to counter printer — comment & items kept for retry.", 'error');
     }
 }
 
@@ -2070,6 +2224,7 @@ function cancelKotRelayFallback() {
     _pendingKotRelayPayload = null;
     const modal = document.getElementById('kotRelayFallbackModal');
     if (modal) modal.style.display = 'none';
+    resetKotCommentBox();
     if (_pendingKotRollbackState) {
         const snap = _pendingKotRollbackState;
         _pendingKotRollbackState = null;
@@ -2119,12 +2274,35 @@ function sendToKitchen() {
     }
 
     const btnSubmit = document.getElementById('btnKotPrintSubmit') || document.querySelector('#kotModal .btn-warning');
+    const localPrinterReady = _hasDirectLocalKotPrinter();
+    const remoteTarget = !localPrinterReady ? resolveBestRemoteKotPrinterTarget() : null;
+    const routeBadge = document.getElementById('kotPrintRouteBadge');
+    if (routeBadge) {
+        if (localPrinterReady) {
+            routeBadge.textContent = 'Local Printer';
+            routeBadge.classList.remove('is-kds-only');
+            routeBadge.style.display = 'inline-flex';
+        } else if (remoteTarget) {
+            routeBadge.textContent = `Via ${remoteTarget.roleLabel}`;
+            routeBadge.classList.remove('is-kds-only');
+            routeBadge.style.display = 'inline-flex';
+        } else {
+            routeBadge.textContent = 'KDS Only (No Printer Online)';
+            routeBadge.classList.add('is-kds-only');
+            routeBadge.style.display = 'inline-flex';
+        }
+    }
     if (btnSubmit) {
+        btnSubmit.disabled = false;
         const spanText = btnSubmit.querySelector('.btn-text') || btnSubmit.querySelector('span') || btnSubmit;
         if (delta.isAddon) {
-            spanText.innerText = `Print New KOT (+${delta.totalDeltaCount} items)`;
+            spanText.innerText = `Save & Print Add-On (+${delta.totalDeltaCount})`;
+        } else if (localPrinterReady) {
+            spanText.innerText = 'Save & Print KOT';
+        } else if (remoteTarget) {
+            spanText.innerText = `Print via ${remoteTarget.roleLabel}`;
         } else {
-            spanText.innerText = 'Print KOT';
+            spanText.innerText = 'Save & Send KOT';
         }
     }
 
@@ -2420,7 +2598,32 @@ function isBluetoothPrinterConnected() {
 }
 window.isBluetoothPrinterConnected = isBluetoothPrinterConnected;
 
+const _DEFAULT_PAY_BTN_HTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px; vertical-align: middle;"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg><span class="btn-text">Pay &amp; Print</span>';
+
+function _resetCheckoutPayButton(btnEl) {
+    const target = btnEl || (typeof document !== 'undefined' ? document.querySelector('#checkoutModal .btn-success') : null);
+    if (!target) return;
+    target.disabled = false;
+    if (typeof target.removeAttribute === 'function') {
+        target.removeAttribute('data-action-locked');
+        target.removeAttribute('data-action-locked-at');
+    }
+    target.innerHTML = _DEFAULT_PAY_BTN_HTML;
+}
+window._resetCheckoutPayButton = _resetCheckoutPayButton;
+
+function _withPrintTimeout(promise, ms, label = 'Print operation') {
+    let timerId = null;
+    const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    });
+    return Promise.race([Promise.resolve(promise), timeoutPromise]).finally(() => {
+        if (timerId) clearTimeout(timerId);
+    });
+}
+
 function openCheckoutModal(bypassRoleCheck = false) {
+    _resetCheckoutPayButton();
     if (typeof canAccessStoreData === 'function' && !canAccessStoreData()) {
         if (typeof showToast === 'function') showToast("Transaction blocked: device pending authorization or revoked.");
         return;
@@ -2443,7 +2646,9 @@ function openCheckoutModal(bypassRoleCheck = false) {
             }
             return;
         }
-        const canSettle = (typeof hasPermission === 'function' ? hasPermission(activeStaff, 'can_settle_bills') : (normRole !== 'Kitchen Chef'));
+        const canSettle = (typeof hasPermission === 'function'
+            ? hasPermission(activeStaff, 'can_settle_bills')
+            : ['Admin', 'Manager', 'Cashier'].includes(normRole));
         if (!canSettle) {
             if (typeof requestManagerOverride === 'function') {
                 requestManagerOverride({
@@ -2767,11 +2972,38 @@ function executeHtmlPrint(divId) {
         }
 
         // Failsafe deadline guarantees Promise settlement even if mobile WebView throttles/blocks print()
-        failsafeTimerId = setTimeout(finishPrint, 2500);
+        let didInvokePrint = false;
+        const finishPrintWithResult = (printedFlag, reason = null) => {
+            if (settled) return;
+            settled = true;
+            if (printTimerId) {
+                clearTimeout(printTimerId);
+                printTimerId = null;
+            }
+            if (failsafeTimerId) {
+                clearTimeout(failsafeTimerId);
+                failsafeTimerId = null;
+            }
+            try {
+                if (typeof document !== 'undefined' && document.body && document.body.classList) {
+                    document.body.classList.remove('printing-kot', 'printing');
+                }
+            } catch (_) {}
+            try {
+                if (typeof window !== 'undefined' && typeof window.focus === 'function') {
+                    window.focus();
+                }
+            } catch (_) {}
+            resolve({ printed: Boolean(printedFlag), reason });
+        };
+        failsafeTimerId = setTimeout(() => finishPrintWithResult(didInvokePrint, didInvokePrint ? null : 'TIMEOUT'), 2500);
         printTimerId = setTimeout(() => {
+            let skipReason = null;
             try {
                 const isBg = typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
-                if (!isBg && iframe && iframe.contentWindow) {
+                if (isBg) {
+                    skipReason = 'TAB_HIDDEN';
+                } else if (iframe && iframe.contentWindow) {
                     try {
                         if (typeof iframe.contentWindow.focus === 'function') {
                             iframe.contentWindow.focus();
@@ -2780,16 +3012,18 @@ function executeHtmlPrint(divId) {
                     try {
                         if (typeof iframe.contentWindow.print === 'function') {
                             iframe.contentWindow.print();
+                            didInvokePrint = true;
                         }
                     } catch (printErr) {
-                        console.warn('[Print] System print dialog warning:', printErr?.message || printErr);
+                        skipReason = printErr?.message || 'PRINT_DIALOG_ERROR';
+                        console.warn('[Print] System print dialog warning:', skipReason);
                     }
                     try {
                         if (typeof iframe.blur === 'function') iframe.blur();
                     } catch (_) {}
                 }
             } finally {
-                finishPrint();
+                finishPrintWithResult(didInvokePrint, skipReason);
             }
         }, 500);
     });
@@ -2843,7 +3077,9 @@ async function confirmCheckout() {
     }
     const settleNormRole = typeof normalizeRole === 'function' ? normalizeRole(activeStaffSettlement.role) : activeStaffSettlement.role;
     const isFloorServerSettle = (settleNormRole === 'Floor Server' || settleNormRole === 'Server' || settleNormRole === 'Waiter');
-    const isPermittedToSettle = !isFloorServerSettle && (typeof hasPermission === 'function' ? hasPermission(activeStaffSettlement, 'can_settle_bills') : (settleNormRole !== 'Kitchen Chef'));
+    const isPermittedToSettle = !isFloorServerSettle && (typeof hasPermission === 'function'
+        ? hasPermission(activeStaffSettlement, 'can_settle_bills')
+        : ['Admin', 'Manager', 'Cashier'].includes(settleNormRole));
     if (!isPermittedToSettle && !window._spotCheckoutOverrideActive) {
         if (isFloorServerSettle && typeof handleReadyForBilling === 'function') {
             handleReadyForBilling();
@@ -2893,7 +3129,11 @@ async function confirmCheckout() {
     didAttemptExecution = true;
     payBtn = document.querySelector('#checkoutModal .btn-success');
     if (payBtn) {
-        payBtn.disabled = true; 
+        payBtn.disabled = true;
+        if (typeof payBtn.setAttribute === 'function') {
+            payBtn.setAttribute('data-action-locked', 'true');
+            payBtn.setAttribute('data-action-locked-at', String(Date.now()));
+        }
         payBtn.innerHTML = printCharacteristic 
             ? '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px; vertical-align: middle;"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg><span>Printing Receipt...</span>' 
             : '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px; vertical-align: middle;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg><span>Generating Receipt...</span>';
@@ -3143,7 +3383,7 @@ async function confirmCheckout() {
                 mItem.updatedAt = stockUpdatedAt;
                 const idKey = String(mItem.id);
                 stockUpdates[idKey] = newStock;
-                stockDeltas[idKey] = { delta: -qtySold, fallbackQty: newStock };
+                stockDeltas[idKey] = { delta: -qtySold, fallbackQty: newStock, orderId: String(newOrder.id) };
                 stockModified = true;
             }
         });
@@ -3279,7 +3519,17 @@ async function confirmCheckout() {
             ))
         );
         if (!waOpenedOnCheckout || hasActiveHardwareOrSystemPrinter) {
-            await sendEscPosToPrinter(newOrder);
+            try {
+                await _withPrintTimeout(sendEscPosToPrinter(newOrder), 6000, 'Receipt print');
+            } catch (printTimeoutErr) {
+                console.warn('[POS PRINT] Receipt print did not complete within 6s failsafe:', printTimeoutErr?.message || printTimeoutErr);
+                if (typeof closePrinterSelectModal === 'function') {
+                    try { closePrinterSelectModal(null); } catch (_) {}
+                }
+                if (typeof showToast === 'function') {
+                    showToast(`Bill #${generatedBillNo} saved! Printer timed out — use Reprint in Reports if needed.`, 'warning');
+                }
+            }
         }
 
     } catch (e) { 
@@ -3290,11 +3540,7 @@ async function confirmCheckout() {
         showToast("❌ Error processing checkout."); 
     } 
     finally { 
-        const btnToReset = payBtn || (typeof document !== 'undefined' ? document.querySelector('#checkoutModal .btn-success') : null);
-        if (btnToReset) {
-            btnToReset.disabled = false; 
-            btnToReset.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 6px; vertical-align: middle;"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg><span class="btn-text">Pay &amp; Print</span>'; 
-        }
+        _resetCheckoutPayButton(payBtn);
         if (!didAttemptExecution) {
             if (typeof _isCheckoutInFlight !== 'undefined') _isCheckoutInFlight = false;
             if (typeof window !== 'undefined') {
@@ -3334,49 +3580,71 @@ window.posPrinters = window.posPrinters || {
 };
 
 async function getLogoBytes(base64Image, customMaxWidth = 240) {
+    if (!base64Image || typeof Image === 'undefined') return null;
     return new Promise((resolve) => {
+        let settled = false;
+        const finish = (val) => {
+            if (settled) return;
+            settled = true;
+            if (timeoutId) clearTimeout(timeoutId);
+            resolve(val);
+        };
+        const timeoutId = setTimeout(() => finish(null), 2500);
         const img = new Image();
         img.onload = () => {
-            const canvas = document.createElement('canvas'); 
-            const ctx = canvas.getContext('2d');
-            const maxWidth = customMaxWidth; 
-            let width = img.width; 
-            let height = img.height;
-            if (width > maxWidth) { 
-                const ratio = maxWidth / width; 
-                width = maxWidth; 
-                height = height * ratio; 
-            }
-            width = Math.floor(width / 8) * 8; 
-            height = Math.floor(height);
-            canvas.width = width; 
-            canvas.height = height;
-            ctx.fillStyle = 'white'; 
-            ctx.fillRect(0, 0, width, height); 
-            ctx.imageSmoothingEnabled = false; 
-            ctx.drawImage(img, 0, 0, width, height);
-            const imgData = ctx.getImageData(0, 0, width, height).data; 
-            const widthBytes = width / 8;
-            const data = new Uint8Array(8 + (widthBytes * height));
-            data[0] = 0x1D; data[1] = 0x76; data[2] = 0x30; data[3] = 0x00;
-            data[4] = widthBytes & 0xFF; data[5] = (widthBytes >> 8) & 0xFF;
-            data[6] = height & 0xFF; data[7] = (height >> 8) & 0xFF;
-            let offset = 8;
-            for (let y = 0; y < height; y++) {
-                for (let x = 0; x < width; x += 8) {
-                    let byte = 0;
-                    for (let b = 0; b < 8; b++) {
-                        const idx = ((y * width) + x + b) * 4;
-                        const brightness = (imgData[idx] * 0.299 + imgData[idx + 1] * 0.587 + imgData[idx + 2] * 0.114);
-                        if (brightness < 128) byte |= (1 << (7 - b)); 
-                    }
-                    data[offset++] = byte;
+            try {
+                const canvas = document.createElement('canvas'); 
+                const ctx = canvas.getContext('2d');
+                if (!ctx) return finish(null);
+                const maxWidth = customMaxWidth; 
+                let width = img.width; 
+                let height = img.height;
+                if (!width || !height) return finish(null);
+                if (width > maxWidth) { 
+                    const ratio = maxWidth / width; 
+                    width = maxWidth; 
+                    height = height * ratio; 
                 }
+                width = Math.floor(width / 8) * 8; 
+                height = Math.floor(height);
+                if (width <= 0 || height <= 0) return finish(null);
+                canvas.width = width; 
+                canvas.height = height;
+                ctx.fillStyle = 'white'; 
+                ctx.fillRect(0, 0, width, height); 
+                ctx.imageSmoothingEnabled = false; 
+                ctx.drawImage(img, 0, 0, width, height);
+                const imgData = ctx.getImageData(0, 0, width, height).data; 
+                const widthBytes = width / 8;
+                const data = new Uint8Array(8 + (widthBytes * height));
+                data[0] = 0x1D; data[1] = 0x76; data[2] = 0x30; data[3] = 0x00;
+                data[4] = widthBytes & 0xFF; data[5] = (widthBytes >> 8) & 0xFF;
+                data[6] = height & 0xFF; data[7] = (height >> 8) & 0xFF;
+                let offset = 8;
+                for (let y = 0; y < height; y++) {
+                    for (let x = 0; x < width; x += 8) {
+                        let byte = 0;
+                        for (let b = 0; b < 8; b++) {
+                            const idx = ((y * width) + x + b) * 4;
+                            const brightness = (imgData[idx] * 0.299 + imgData[idx + 1] * 0.587 + imgData[idx + 2] * 0.114);
+                            if (brightness < 128) byte |= (1 << (7 - b)); 
+                        }
+                        data[offset++] = byte;
+                    }
+                }
+                finish(data);
+            } catch (err) {
+                console.warn('[POS PRINT] Logo raster conversion skipped:', err?.message || err);
+                finish(null);
             }
-            resolve(data);
         };
-        img.onerror = () => resolve(null); 
-        img.src = base64Image;
+        img.onerror = () => finish(null);
+        img.onabort = () => finish(null);
+        try {
+            img.src = base64Image;
+        } catch (_) {
+            finish(null);
+        }
     });
 }
 window.getLogoBytes = getLogoBytes;
@@ -4006,7 +4274,7 @@ async function sendEscPosToPrinter(rawOrder) {
         document.body.classList.remove('printing-kot');
     }
     if (typeof ensureShopProfileHydrated === 'function') {
-        try { await ensureShopProfileHydrated(); } catch (e) {
+        try { await _withPrintTimeout(ensureShopProfileHydrated(), 1500, 'Shop profile hydration'); } catch (e) {
             console.warn('[POS PRINT] Shop profile hydration warning before printing:', e);
         }
     }
@@ -4368,13 +4636,18 @@ async function sendEscPosToPrinter(rawOrder) {
     const targetChar = window.posPrinters?.printer1?.characteristic || printCharacteristic;
     const CHUNK_SIZE = 100; 
     try { 
+        if (targetChar && targetChar.service?.device?.gatt && targetChar.service.device.gatt.connected === false) {
+            throw new Error('Bluetooth printer disconnected before receipt write');
+        }
         for (let i = 0; i < finalPayload.length; i += CHUNK_SIZE) { 
             const chunk = finalPayload.slice(i, i + CHUNK_SIZE); 
             if (targetChar) {
                 if (typeof targetChar.writeValueWithoutResponse === 'function' && targetChar.properties && targetChar.properties.writeWithoutResponse) {
-                    await targetChar.writeValueWithoutResponse(chunk);
+                    await _withPrintTimeout(targetChar.writeValueWithoutResponse(chunk), 2500, 'BLE chunk write');
                 } else if (typeof targetChar.writeValue === 'function') {
-                    await targetChar.writeValue(chunk);
+                    await _withPrintTimeout(targetChar.writeValue(chunk), 2500, 'BLE chunk write');
+                } else if (typeof targetChar.writeValueWithResponse === 'function') {
+                    await _withPrintTimeout(targetChar.writeValueWithResponse(chunk), 2500, 'BLE chunk write');
                 }
             }
             await new Promise(resolve => setTimeout(resolve, 25)); 
@@ -4505,6 +4778,17 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
     const kotHeader = options.kotHeader || (isAddon ? `ADD-ON / RUNNING ORDER - TABLE ${tableNo} (${kotDisplayNo})` : `KITCHEN ORDER TICKET - TABLE ${tableNo} (${kotDisplayNo})`);
 
     const kotComment = _sanitizeKotNoteText(options.special_instructions || options.notes || '');
+    const cleanKotItems = (Array.isArray(items) ? items : []).slice(0, 80).map(it => {
+        const q = Math.max(1, Math.min(999, Number(it?.qty ?? it?.quantity ?? 1) || 1));
+        return {
+            id: it?.id !== undefined && it?.id !== null ? String(it.id) : '',
+            name: _sanitizeKotNoteText(it?.name || it?.item_name || 'Item').slice(0, 80) || 'Item',
+            qty: q,
+            quantity: q,
+            notes: _sanitizeKotNoteText(it?.notes || '').slice(0, 120),
+            isAddon: Boolean(it?.isAddon || isAddon)
+        };
+    });
     const kotJobPayload = {
         jobType: 'KOT',
         kotId: kotId,
@@ -4513,8 +4797,8 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
         kotDisplayNo: kotDisplayNo,
         table: tableNo,
         tableNo: tableNo,
-        items: items,
-        rawItems: items,
+        items: cleanKotItems,
+        rawItems: cleanKotItems,
         biller: billerName,
         server_staff_id: billerName,
         billerName: billerName,
@@ -4527,18 +4811,48 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
         created_at: new Date().toISOString()
     };
 
-    // 1. Route KOT print job through ThermalPrinterBridge if available
+    // 1. Direct 1-tap Floor Server & RELAY-mode smart routing (Local -> Master Hub -> Cashier -> Admin -> Safe KDS Save)
     populateKotPrintDom(kotJobPayload);
+    const relayModePref = _resolveKotRelayMode();
+    const isFloorServerUser = (typeof isFloorServerRole === 'function' && isFloorServerRole());
+    const localHardwareReady = _hasDirectLocalKotPrinter();
+    const cloudEnqueueFn = window.enqueueCloudKotPrintJob || (window.ThermalPrinterBridge && window.ThermalPrinterBridge.enqueueCloudKotPrintJob);
+
+    if ((relayModePref === 'RELAY' || (isFloorServerUser && !localHardwareReady && relayModePref !== 'LOCAL_ONLY')) && typeof cloudEnqueueFn === 'function') {
+        const remoteTarget = resolveBestRemoteKotPrinterTarget();
+        if (remoteTarget) {
+            try {
+                const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || shopProfile?.id || '';
+                const targetedPayload = {
+                    ...kotJobPayload,
+                    targetDeviceId: remoteTarget.deviceId,
+                    targetRoleLabel: remoteTarget.roleLabel
+                };
+                const enqueueRes = await _withPrintTimeout(cloudEnqueueFn(targetedPayload, { shopId }), 4500, 'KOT relay enqueue');
+                if (typeof document !== 'undefined' && document.body && document.body.classList) document.body.classList.remove('printing-kot');
+                return { success: true, queuedToCloud: true, jobId: enqueueRes.jobId, targetRoleLabel: remoteTarget.roleLabel };
+            } catch (directRelayErr) {
+                console.error('[POS KOT] Direct auto-relay to connected counter printer failed:', directRelayErr);
+                if (isFloorServerUser) {
+                    if (typeof document !== 'undefined' && document.body && document.body.classList) document.body.classList.remove('printing-kot');
+                    return { success: true, savedOnly: true, relayError: directRelayErr?.message || 'Relay failed' };
+                }
+            }
+        } else if (isFloorServerUser) {
+            // Zero printers online: save KOT + comment cleanly to Table/KDS without blocking Floor Server or showing fake Cashier toast
+            if (typeof document !== 'undefined' && document.body && document.body.classList) document.body.classList.remove('printing-kot');
+            return { success: true, savedOnly: true, noPrinterOnline: true };
+        }
+    }
 
     if (typeof document !== 'undefined' && document.body && document.body.classList) {
         document.body.classList.add('printing-kot');
     }
     if (window.ThermalPrinterBridge && typeof window.ThermalPrinterBridge.routePrintJob === 'function') {
         try {
-            const relayModePref = _resolveKotRelayMode();
             const canUseCloudRelay = Boolean(
                 relayModePref !== 'LOCAL_ONLY' &&
-                (typeof promptKotRelayFallback === 'function' || typeof window.enqueueCloudKotPrintJob === 'function' || typeof window.ThermalPrinterBridge.enqueueCloudKotPrintJob === 'function')
+                (typeof promptKotRelayFallback === 'function' || typeof cloudEnqueueFn === 'function')
             );
             const routeResult = await window.ThermalPrinterBridge.routePrintJob(kotJobPayload, { role: 'KOT', skipBrowserFallback: canUseCloudRelay });
             if (routeResult && (routeResult.data?.printed || routeResult.data?.cancelled)) {
@@ -4554,21 +4868,32 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
             // If routeResult indicates failure to print (e.g. printer disconnected or out of range)
             if (routeResult && (routeResult.error || routeResult.success === false || !routeResult.data?.printed)) {
                 const relayMode = _resolveKotRelayMode();
+                const remoteTarget = resolveBestRemoteKotPrinterTarget();
+                if (relayMode !== 'LOCAL_ONLY' && remoteTarget && typeof cloudEnqueueFn === 'function') {
+                    try {
+                        const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || shopProfile?.id || '';
+                        const enqueueRes = await _withPrintTimeout(
+                            cloudEnqueueFn({ ...kotJobPayload, targetDeviceId: remoteTarget.deviceId, targetRoleLabel: remoteTarget.roleLabel }, { shopId }),
+                            4500,
+                            'KOT relay enqueue'
+                        );
+                        if (typeof document !== 'undefined' && document.body && document.body.classList) document.body.classList.remove('printing-kot');
+                        return { success: true, queuedToCloud: true, jobId: enqueueRes.jobId, targetRoleLabel: remoteTarget.roleLabel };
+                    } catch (autoErr) {
+                        console.warn('[POS KOT] Auto-relay fallback error, falling back to prompt:', autoErr?.message || autoErr);
+                    }
+                }
                 if (relayMode === 'ASK_ON_FAILURE' && typeof promptKotRelayFallback === 'function') {
                     if (typeof document !== 'undefined' && document.body && document.body.classList) document.body.classList.remove('printing-kot');
                     promptKotRelayFallback(kotJobPayload);
                     return { success: true, queuedToCloud: false, prompted: true };
                 }
 
-                const cloudEnqueue = window.enqueueCloudKotPrintJob || (window.ThermalPrinterBridge && window.ThermalPrinterBridge.enqueueCloudKotPrintJob);
-                if (relayMode !== 'LOCAL_ONLY' && typeof cloudEnqueue === 'function') {
+                if (relayMode !== 'LOCAL_ONLY' && typeof cloudEnqueueFn === 'function') {
                     try {
-                        const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || shopProfile?.id || 'default_shop';
-                        const enqueueRes = await cloudEnqueue(kotJobPayload, { shopId });
+                        const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || shopProfile?.id || '';
+                        const enqueueRes = await _withPrintTimeout(cloudEnqueueFn(kotJobPayload, { shopId }), 4500, 'KOT relay enqueue');
                         if (typeof document !== 'undefined' && document.body && document.body.classList) document.body.classList.remove('printing-kot');
-                        if (typeof showToast === 'function') {
-                            showToast("Kitchen printer out of range. KOT queued to Cloud Print Relay!", 'success');
-                        }
                         return { success: true, queuedToCloud: true, jobId: enqueueRes.jobId };
                     } catch (cloudErr) {
                         console.error("Cloud print relay enqueue fallback failed:", cloudErr);
@@ -4605,11 +4930,11 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
         const cloudEnqueue = window.enqueueCloudKotPrintJob || (window.ThermalPrinterBridge && window.ThermalPrinterBridge.enqueueCloudKotPrintJob);
         if (relayMode !== 'LOCAL_ONLY' && typeof cloudEnqueue === 'function') {
             try {
-                const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || shopProfile?.id || 'default_shop';
-                const enqueueRes = await cloudEnqueue(kotJobPayload, { shopId });
+                const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || shopProfile?.id || '';
+                const enqueueRes = await _withPrintTimeout(cloudEnqueue(kotJobPayload, { shopId }), 4500, 'KOT relay enqueue');
                 if (typeof document !== 'undefined' && document.body && document.body.classList) document.body.classList.remove('printing-kot');
                 if (typeof showToast === 'function') {
-                    showToast("Kitchen printer out of range. KOT queued to Cloud Print Relay!", 'success');
+                    showToast("Kitchen printer out of range. KOT queued to Counter Printer!", 'success');
                 }
                 return { success: true, queuedToCloud: true, jobId: enqueueRes.jobId };
             } catch (cloudErr) {
@@ -4653,27 +4978,33 @@ async function sendKotToPrinter(tableNo, items, options = {}) {
     const payload = encoder.encode(kotText); 
     const CHUNK_SIZE = 100; 
     try { 
+        if (targetKotChar && targetKotChar.service?.device?.gatt && targetKotChar.service.device.gatt.connected === false) {
+            throw new Error('Bluetooth kitchen printer disconnected before write');
+        }
         for (let i = 0; i < payload.length; i += CHUNK_SIZE) { 
             const chunk = payload.slice(i, i + CHUNK_SIZE); 
             if (targetKotChar) {
                 if (typeof targetKotChar.writeValueWithoutResponse === 'function' && targetKotChar.properties && targetKotChar.properties.writeWithoutResponse) {
-                    await targetKotChar.writeValueWithoutResponse(chunk);
+                    await _withPrintTimeout(targetKotChar.writeValueWithoutResponse(chunk), 2500, 'KOT BLE write');
                 } else if (typeof targetKotChar.writeValue === 'function') {
-                    await targetKotChar.writeValue(chunk);
+                    await _withPrintTimeout(targetKotChar.writeValue(chunk), 2500, 'KOT BLE write');
+                } else if (typeof targetKotChar.writeValueWithResponse === 'function') {
+                    await _withPrintTimeout(targetKotChar.writeValueWithResponse(chunk), 2500, 'KOT BLE write');
                 }
             }
             await new Promise(resolve => setTimeout(resolve, 25)); 
         } 
     } catch(e) { 
         console.error("KOT direct print error:", e); 
-        // Fallback to Cloud Print Relay if direct Bluetooth transmission fails
+        // Fallback to Cloud Print Relay if direct Bluetooth transmission fails (respecting LOCAL_ONLY)
+        const relayModeErr = _resolveKotRelayMode();
         const cloudEnqueue = window.enqueueCloudKotPrintJob || (window.ThermalPrinterBridge && window.ThermalPrinterBridge.enqueueCloudKotPrintJob);
-        if (typeof cloudEnqueue === 'function') {
+        if (relayModeErr !== 'LOCAL_ONLY' && typeof cloudEnqueue === 'function') {
             try {
-                const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || shopProfile?.id || 'default_shop';
-                const enqueueRes = await cloudEnqueue(kotJobPayload, { shopId });
+                const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || shopProfile?.id || '';
+                const enqueueRes = await _withPrintTimeout(cloudEnqueue(kotJobPayload, { shopId }), 4500, 'KOT relay enqueue');
                 if (typeof showToast === 'function') {
-                    showToast("Kitchen printer out of range. KOT queued to Cloud Print Relay!", 'success');
+                    showToast("Kitchen printer out of range. KOT queued to Counter Printer!", 'success');
                 }
                 return { success: true, queuedToCloud: true, jobId: enqueueRes.jobId };
             } catch (cloudErr) {
@@ -4746,7 +5077,12 @@ window.isKitchenPrinterConnected = isKitchenPrinterConnected;
 async function processCloudKotJob(job, shopId, options = {}) {
     if (!job || (!job.id && !job.jobId)) return { success: false, error: 'Invalid job' };
     const jobId = job.id || job.jobId;
-    const FORBIDDEN_BILLING_KEYS = ['billNo', 'bill_no', 'invoice', 'invoice_id', 'final_payable_paise', 'final_total_paise', 'amount', 'total', 'upiId', 'qrPayload'];
+    const FORBIDDEN_BILLING_KEYS = [
+        'billNo', 'bill_no', 'amount', 'invoice', 'invoice_id', 'invoiceNo', 'invoice_no',
+        'final_payable_paise', 'final_total_paise', 'grandTotal', 'grand_total',
+        'paymentMode', 'payment_mode', 'subtotal', 'grossSubtotal', 'totalTax',
+        'tax', 'total', 'discount', 'discountAmount', 'upiId', 'qrPayload'
+    ];
     const isForbiddenNonKotPayload = (rec) => {
         if (!rec || typeof rec !== 'object') return false;
         if (rec.jobType && String(rec.jobType).toUpperCase() !== 'KOT') return true;
@@ -4772,7 +5108,11 @@ async function processCloudKotJob(job, shopId, options = {}) {
                            (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) ||
                            (typeof shopProfile !== 'undefined' && shopProfile?.id) ||
                            (typeof localStorage !== 'undefined' ? (localStorage.getItem('billnaw_store_code') || localStorage.getItem('storeId')) : null) ||
-                           'default_shop';
+                           null;
+    if (!resolvedShopId) {
+        _kotJobProcessingSet.delete(jobId);
+        return { success: false, jobId, error: 'Active shopId missing' };
+    }
 
     const bridge = window.ThermalPrinterBridge;
     const claimFn = (bridge && typeof bridge.claimPrintJob === 'function')
@@ -4829,6 +5169,25 @@ async function processCloudKotJob(job, shopId, options = {}) {
         } catch (_) {}
         return null;
     };
+
+    // Priority target grace window (single-shot): if job explicitly targets a specific hub/Cashier/Admin device,
+    // wait once up to 4s (clock-skew safe) before a secondary backup device claims it, and cancel timer if consumer stops.
+    if (!options.force && !options._deferredOnce && job.targetDeviceId && String(job.targetDeviceId) !== String(workerDeviceId)) {
+        const jobAgeMs = jobCreatedAtPre > 0 ? (Date.now() - jobCreatedAtPre) : 0;
+        if (jobAgeMs < 4000) {
+            _kotJobProcessingSet.delete(jobId);
+            const waitMs = Math.min(4100, Math.max(500, 4100 - Math.max(0, jobAgeMs)));
+            const timerRef = setTimeout(() => {
+                _kotDeferredRetryTimers.delete(timerRef);
+                if (!_kotQueueUnsubscribe || _currentKotConsumerShopId !== resolvedShopId) return;
+                if (typeof processCloudKotJob === 'function') {
+                    processCloudKotJob(job, resolvedShopId, { ...options, _deferredOnce: true }).catch(() => {});
+                }
+            }, waitMs);
+            _kotDeferredRetryTimers.add(timerRef);
+            return { success: false, jobId, status: 'deferred_to_target', error: 'Deferred to target printer hub' };
+        }
+    }
 
     let claimedRecord = null;
     try {
@@ -4935,10 +5294,16 @@ async function processCloudKotJob(job, shopId, options = {}) {
             if (printSuccess && dispatchRes?.data?.method === 'BROWSER_DIALOG') {
                 populateKotPrintDom({ ...job, ...claimedRecord });
                 if (typeof executeHtmlPrint === 'function') {
-                    await executeHtmlPrint('print-kot');
+                    const htmlRes = await executeHtmlPrint('print-kot');
+                    if (htmlRes && htmlRes.printed === false) {
+                        printSuccess = false;
+                        printError = htmlRes.reason === 'TAB_HIDDEN'
+                            ? 'Counter tab is hidden — browser print skipped'
+                            : (htmlRes.reason || 'Browser print dialog did not run');
+                    }
                 }
             }
-            if (!printSuccess) {
+            if (!printSuccess && !printError) {
                 printError = dispatchRes?.error?.message || dispatchRes?.error || 'Dispatch returned failure';
             }
         } else {
@@ -4971,10 +5336,14 @@ async function processCloudKotJob(job, shopId, options = {}) {
         console.error(`[CloudKotConsumer] Physical printing error for job ${jobId}:`, err);
     }
 
-    // Complete job status in Firestore
+    // Complete job status in Firestore (fenced with workerDeviceId + claimed attempts count)
     let completeRes = null;
     try {
-        completeRes = await completeFn(targetDb, resolvedShopId, jobId, printSuccess, printError, options);
+        completeRes = await completeFn(targetDb, resolvedShopId, jobId, printSuccess, printError, {
+            ...options,
+            workerDeviceId,
+            attempts: Number(claimedRecord.attempts || 1)
+        });
         if (printSuccess) {
             if (typeof showToast === 'function') {
                 showToast(`🖨️ Remote KOT (Table ${claimedRecord.tableNo || ''}) printed at kitchen!`, 'success');
@@ -5064,7 +5433,10 @@ window.startCloudKotQueueConsumer = startCloudKotQueueConsumer;
 /**
  * Stops the active print queue consumer and releases the Firestore snapshot subscription.
  */
+const _kotDeferredRetryTimers = new Set();
 function stopCloudKotQueueConsumer() {
+    _kotDeferredRetryTimers.forEach(t => clearTimeout(t));
+    _kotDeferredRetryTimers.clear();
     if (_kotQueueUnsubscribe) {
         try {
             _kotQueueUnsubscribe();
@@ -5086,13 +5458,18 @@ function evaluateKitchenStationConsumer() {
     const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) ||
                    (typeof shopProfile !== 'undefined' && shopProfile?.id) ||
                    (typeof localStorage !== 'undefined' ? (localStorage.getItem('billnaw_store_code') || localStorage.getItem('storeId')) : null) ||
-                   'default_shop';
+                   null;
 
-    if (isKitchenPrinterConnected()) {
+    const isExplicitMasterHub = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_master_print_hub') === 'true');
+    const isFloorServerHere = (typeof isFloorServerRole === 'function' && isFloorServerRole());
+    const shouldConsume = Boolean(shopId) && (isExplicitMasterHub || (!isFloorServerHere && isKitchenPrinterConnected()));
+
+    if (shouldConsume) {
         startCloudKotQueueConsumer(shopId);
     } else {
         stopCloudKotQueueConsumer();
     }
+    publishDevicePrinterCapability();
 }
 window.evaluateKitchenStationConsumer = evaluateKitchenStationConsumer;
 
@@ -5215,9 +5592,21 @@ async function printKitchenTicket() {
             }
         };
 
-        const kotSendRes = await sendKotToPrinter(currentTableName, kotItemsToDispatch, { isAddon: delta.isAddon, kotHeader, kotNumber: kotNo, kotNo: kotNo, kotId: kotId, kotDisplayNo: kotDisplayNo, notes: effectiveKotNote, special_instructions: effectiveKotNote });
+        let kotSendRes = null;
+        try {
+            kotSendRes = await _withPrintTimeout(
+                sendKotToPrinter(currentTableName, kotItemsToDispatch, { isAddon: delta.isAddon, kotHeader, kotNumber: kotNo, kotNo: kotNo, kotId: kotId, kotDisplayNo: kotDisplayNo, notes: effectiveKotNote, special_instructions: effectiveKotNote }),
+                6500,
+                'KOT print'
+            );
+        } catch (kotTimeoutErr) {
+            console.warn('[POS KOT] KOT print timed out after 6.5s failsafe:', kotTimeoutErr?.message || kotTimeoutErr);
+            kotSendRes = { success: true, savedOnly: true, timedOut: true };
+        }
         if (kotSendRes && kotSendRes.prompted) {
-            closeKotModal();
+            // Keep typed comment intact while #kotRelayFallbackModal is open (do NOT wipe until confirmed or cancelled!)
+            const kotModalEl = document.getElementById('kotModal');
+            if (kotModalEl) kotModalEl.style.display = 'none';
             return;
         }
         _pendingKotRollbackState = null;
@@ -5230,7 +5619,7 @@ async function printKitchenTicket() {
             return;
         }
 
-        // Confirmed print / dispatch: now persist billnaw_active_kots & stamp qtyKotPrinted / kotPrintedMap
+        // Confirmed print / dispatch / KDS save: now persist billnaw_active_kots, table notes & stamp qtyKotPrinted
         _commitDispatchedKotState({
             targetTable: activeTable,
             newKot,
@@ -5256,8 +5645,22 @@ async function printKitchenTicket() {
         }
 
         const kotModal = document.getElementById('kotModal');
-        if (kotModal) kotModal.style.display = 'none'; 
-        showToast(`Table ${currentTableName} KOT sent to Kitchen!`, 'success'); 
+        if (kotModal) kotModal.style.display = 'none';
+        if (kotSendRes && kotSendRes.queuedToCloud) {
+            const viaLabel = kotSendRes.targetRoleLabel || 'Counter Printer';
+            showToast(`Table ${currentTableName} KOT${effectiveKotNote ? ' & note' : ''} sent to ${viaLabel}!`, 'success');
+        } else if (kotSendRes && kotSendRes.savedOnly) {
+            showToast(
+                kotSendRes.timedOut
+                    ? `Table ${currentTableName} KOT saved to Kitchen/KDS (printer timed out).`
+                    : (kotSendRes.relayError
+                        ? `Counter printer relay failed — Table ${currentTableName} KOT${effectiveKotNote ? ' & note' : ''} saved to Kitchen/KDS.`
+                        : `No printer connected — Table ${currentTableName} KOT${effectiveKotNote ? ' & note' : ''} saved to Kitchen/KDS.`),
+                kotSendRes.relayError || kotSendRes.timedOut ? 'warning' : 'info'
+            );
+        } else {
+            showToast(`Table ${currentTableName} KOT sent to Kitchen!`, 'success');
+        }
     } catch(e) { 
         console.error(e); 
         showToast("Error processing KOT."); 

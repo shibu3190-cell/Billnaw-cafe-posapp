@@ -66,7 +66,8 @@ export async function createKOT(kotData) {
         isAddon: Boolean(it.isAddon || kotData.isAddon),
         station: it.station || 'KITCHEN'
       })),
-      special_instructions: kotData.special_instructions || '',
+      notes: kotData.notes || kotData.special_instructions || '',
+      special_instructions: kotData.special_instructions || kotData.notes || '',
       created_at: now,
       updated_at: now
     };

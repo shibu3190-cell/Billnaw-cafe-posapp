@@ -752,7 +752,7 @@ function _buildNormalizedClearedTable(existingTable, incomingTable) {
   };
 }
 
-export function mergeTableEntry(existingTable, incomingTable) {
+export function mergeTableEntry(existingTable, incomingTable, options = {}) {
   if (!incomingTable || typeof incomingTable !== 'object' || Array.isArray(incomingTable)) {
     return existingTable ?? incomingTable;
   }
@@ -771,6 +771,30 @@ export function mergeTableEntry(existingTable, incomingTable) {
   const existingItems = Array.isArray(existingTable.items) ? existingTable.items : [];
 
   if (isExplicitTableReset(incomingTable)) {
+    // Authoritative server-side RBAC guard: when caller lacks `settle_bills` (e.g. Floor Server),
+    // inspect ONLY the authoritative server-side `existingTable` (NEVER client-supplied flags) and
+    // block wiping any table that already has printed KOTs or settlement/billing status.
+    if (options && options.canSettleBills === false) {
+      const existingStatusLower = String(existingTable.status || '').trim().toLowerCase();
+      const existingHasPrintedMap = Boolean(
+        existingTable.kotPrintedMap &&
+        typeof existingTable.kotPrintedMap === 'object' &&
+        Object.keys(existingTable.kotPrintedMap).some(k => Number(existingTable.kotPrintedMap[k] || 0) > 0)
+      );
+      const existingHasPrintedItem = existingItems.some(it => Number(it?.qtyKotPrinted || 0) > 0);
+      const isProtectedActiveTable = (
+        existingStatusLower === 'kot' ||
+        existingStatusLower === 'ready_for_billing' ||
+        existingStatusLower === 'served' ||
+        existingStatusLower === 'billed' ||
+        existingHasPrintedMap ||
+        existingHasPrintedItem ||
+        Boolean(existingTable.lastOrderId)
+      );
+      if (isProtectedActiveTable) {
+        return { ...existingTable };
+      }
+    }
     const incomingStatusLower = String(incomingTable.status || '').trim().toLowerCase();
     const existingSess = _normalizeSessionId(existingTable.tableSessionId) ?? _normalizeSessionId(existingTable.orderId);
     const incomingClearedSess = _normalizeSessionId(incomingTable.clearedSessionId);
@@ -1484,10 +1508,11 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
         }
       }
       mergedTables = {};
+      const canSettleBillsOpt = options.canSettleBills !== false;
       for (const tId of incomingTableKeys) {
         const tData = payload.tables[tId];
         mergedTables[tId] = (tData && typeof tData === 'object')
-          ? mergeTableEntry(subdocExistingMap[tId] || null, tData)
+          ? mergeTableEntry(subdocExistingMap[tId] || null, tData, { canSettleBills: canSettleBillsOpt })
           : tData;
       }
       usePerTableDotMask = true;
@@ -1506,9 +1531,10 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
           if (isSafeTableId(eKey)) mergedTables[eKey] = eVal;
         }
       }
+      const canSettleBillsOpt = options.canSettleBills !== false;
       for (const tId of incomingTableKeys) {
         const tData = payload.tables[tId];
-        mergedTables[tId] = mergeTableEntry(mergedTables[tId], tData);
+        mergedTables[tId] = mergeTableEntry(mergedTables[tId], tData, { canSettleBills: canSettleBillsOpt });
       }
       // P1 Concurrency: For targeted 1-5 table updates on warm containers (when not flushing quota fallback),
       // patch ONLY the touched table dot-paths so concurrent waiters on different tables never overwrite each other!
@@ -1987,9 +2013,9 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   const FORBIDDEN_STOCK_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']);
   const _recordCleanStock = (rawId, rawQty, { isExplicitOverride = false } = {}) => {
     const safeId = String(rawId || '').trim();
-    if (!safeId || FORBIDDEN_STOCK_KEYS.has(safeId) || !/^[A-Za-z0-9_.:-]{1,64}$/.test(safeId)) return;
-    if (!stockMaskIdSet.has(safeId) && acceptedStockKeys >= 100) return;
-    if (typeof rawQty !== 'number' && (typeof rawQty !== 'string' || rawQty.trim() === '')) return;
+    if (!safeId || FORBIDDEN_STOCK_KEYS.has(safeId) || !/^[A-Za-z0-9_.:-]{1,64}$/.test(safeId)) return false;
+    if (!stockMaskIdSet.has(safeId) && acceptedStockKeys >= 100) return false;
+    if (typeof rawQty !== 'number' && (typeof rawQty !== 'string' || rawQty.trim() === '')) return false;
     const numQty = Number(rawQty);
     if (Number.isFinite(numQty) && numQty >= 0) {
       if (!stockMaskIdSet.has(safeId)) {
@@ -2001,7 +2027,9 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       if (isExplicitOverride) explicitStockOverrideIds.add(safeId);
       cleanStockLevels[safeId] = numQty;
       cleanItemTimestamps[safeId] = nowStockMs;
+      return true;
     }
+    return false;
   };
 
   const carriedStockLevels = (cachedStore && cachedStore._stockLevels && typeof cachedStore._stockLevels === 'object')
@@ -2047,14 +2075,42 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   const canRestoreStock = options.canRestoreStock !== undefined
     ? Boolean(options.canRestoreStock)
     : (payload.allowVoidAndEdit === true || (canEditStock && payload.allowVoidAndEdit !== false));
-  const _applyStockDeltasAgainstDoc = (stockDocForBase, { ignoreAlreadyRecorded = false } = {}) => {
+  const VALID_ORDER_ID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
+  const committedCacheOrderIds = Array.isArray(cachedStore?._appliedStockOrderIds)
+    ? cachedStore._appliedStockOrderIds.filter(x => typeof x === 'string' && x.length > 0 && x.length <= 150)
+    : [];
+  let appliedStockOrderIds = [];
+  const _mergeAppliedOrderIds = (docForIds, { includeLocalCache = true } = {}) => {
+    const fromDoc = docForIds?.fields?.appliedOrderIds ? firestoreValueToJson(docForIds.fields.appliedOrderIds) : [];
+    const combined = new Set();
+    if (Array.isArray(fromDoc)) {
+      fromDoc.forEach(x => {
+        if (typeof x === 'string' && x.length > 0 && x.length <= 150) combined.add(x);
+      });
+    }
+    if (includeLocalCache) {
+      committedCacheOrderIds.forEach(x => combined.add(x));
+    }
+    return combined;
+  };
+  const _applyStockDeltasAgainstDoc = (stockDocForBase, { ignoreAlreadyRecorded = false, includeLocalCache = true } = {}) => {
     if (!hasStockDeltas) return;
+    // Pure local calculation per attempt — NEVER mutate cachedStore._appliedStockOrderIds before PATCH succeeds!
+    const existingAppliedSet = _mergeAppliedOrderIds(stockDocForBase, { includeLocalCache });
     const existingDocLevels = stockDocForBase?.fields?.levels ? firestoreValueToJson(stockDocForBase.fields.levels) : null;
     const existingRootMenuForStock = existingRootFields?.menu ? firestoreValueToJson(existingRootFields.menu) : (Array.isArray(cachedStore?.menu) ? cachedStore.menu : []);
+    const newlyAppliedIds = new Set();
     for (const [itemId, rawDelta] of Object.entries(payload.stockDeltas)) {
       const safeId = String(itemId || '').trim();
       if (!safeId || FORBIDDEN_STOCK_KEYS.has(safeId)) continue;
       if (!ignoreAlreadyRecorded && canEditStock && explicitStockOverrideIds.has(safeId)) continue;
+      const rawOrderId = (rawDelta && typeof rawDelta === 'object' && rawDelta.orderId) ? String(rawDelta.orderId).trim() : '';
+      const deltaOrderId = (rawOrderId && VALID_ORDER_ID_RE.test(rawOrderId)) ? rawOrderId : '';
+      const idempotencyTag = deltaOrderId ? `${deltaOrderId}:${safeId}` : '';
+      if (idempotencyTag && existingAppliedSet.has(idempotencyTag)) {
+        // Idempotent retry guard: this order's stock delta was already committed
+        continue;
+      }
       const deltaNum = (rawDelta && typeof rawDelta === 'object') ? Number(rawDelta.delta) : Number(rawDelta);
       if (!Number.isFinite(deltaNum) || deltaNum === 0 || Math.abs(deltaNum) > 10000) continue;
       // Only supervisors (Owner/Admin/Manager) may submit positive stock restorations; Cashiers may only submit bounded negative deductions from sales
@@ -2077,7 +2133,14 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       const nextQty = (knownBase !== null)
         ? Math.max(0, Math.round((knownBase + deltaNum) * 1000) / 1000)
         : (validFallbackQty !== null ? Math.round(validFallbackQty * 1000) / 1000 : Math.max(0, Math.round(deltaNum * 1000) / 1000));
-      _recordCleanStock(safeId, nextQty);
+      const recorded = _recordCleanStock(safeId, nextQty);
+      if (recorded && idempotencyTag) newlyAppliedIds.add(idempotencyTag);
+    }
+    if (newlyAppliedIds.size > 0) {
+      newlyAppliedIds.forEach(t => existingAppliedSet.add(t));
+      appliedStockOrderIds = Array.from(existingAppliedSet).slice(-200);
+    } else {
+      appliedStockOrderIds = [];
     }
   };
   _applyStockDeltasAgainstDoc(existingStockDoc);
@@ -2598,25 +2661,36 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     const _patchStockDocWithCas = async () => {
       let currentDocForCas = existingStockDoc;
       for (let attempt = 0; attempt < 3; attempt++) {
-        const maskParts = [...stockMaskPaths, 'storeCode', 'updatedAt']
+        if (acceptedStockKeys === 0 || Object.keys(cleanStockLevels).length === 0) return;
+        const maskParts = [...stockMaskPaths, ...(appliedStockOrderIds.length > 0 ? ['appliedOrderIds'] : []), 'storeCode', 'updatedAt']
           .map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`);
         if (currentDocForCas && typeof currentDocForCas.updateTime === 'string' && currentDocForCas.updateTime.trim()) {
           maskParts.push(`currentDocument.updateTime=${encodeURIComponent(currentDocForCas.updateTime.trim())}`);
         }
         const stockDocUrl = `${base}/${collection}/${encodeURIComponent(code)}/inventory_stock/levels?${maskParts.join('&')}`;
+        const stockPatchPayload = {
+          levels: { ...cleanStockLevels },
+          itemTimestamps: { ...cleanItemTimestamps },
+          storeCode: code,
+          updatedAt: timestamp
+        };
+        if (appliedStockOrderIds.length > 0) {
+          stockPatchPayload.appliedOrderIds = appliedStockOrderIds;
+        }
         const patchRes = await fetchWithTimeout(stockDocUrl, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            fields: jsonToFirestoreFields({
-              levels: { ...cleanStockLevels },
-              itemTimestamps: { ...cleanItemTimestamps },
-              storeCode: code,
-              updatedAt: timestamp
-            })
+            fields: jsonToFirestoreFields(stockPatchPayload)
           })
         });
-        if (!patchRes || patchRes.ok) return;
+        if (!patchRes || patchRes.ok) {
+          // Commit appliedOrderIds to in-memory cache strictly AFTER Firestore PATCH succeeds
+          if (appliedStockOrderIds.length > 0 && cachedStore) {
+            cachedStore._appliedStockOrderIds = appliedStockOrderIds;
+          }
+          return;
+        }
         const st = Number(patchRes.status || 0);
         if ((st === 409 || st === 412) && hasStockDeltas && attempt < 2) {
           try {
@@ -2626,7 +2700,14 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
               for (const kDel of Object.keys(cleanStockLevels)) {
                 delete cleanStockLevels[kDel];
               }
-              _applyStockDeltasAgainstDoc(currentDocForCas, { ignoreAlreadyRecorded: true });
+              for (const kTs of Object.keys(cleanItemTimestamps)) {
+                delete cleanItemTimestamps[kTs];
+              }
+              stockMaskIdSet.clear();
+              stockMaskPaths.length = 0;
+              acceptedStockKeys = 0;
+              // On CAS retry, reconcile strictly against fresh cloud doc (never optimistic cache)
+              _applyStockDeltasAgainstDoc(currentDocForCas, { ignoreAlreadyRecorded: true, includeLocalCache: false });
               continue;
             }
           } catch (_) {}

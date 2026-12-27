@@ -41,6 +41,10 @@ function openModal(modalId) {
     }
 }
 function closeModal(modalId) {
+    if (modalId === 'printerSelectModal' && typeof closePrinterSelectModal === 'function') {
+        closePrinterSelectModal(null);
+        return;
+    }
     const el = document.getElementById(modalId);
     if (el) {
         el.style.display = 'none';
@@ -1695,8 +1699,25 @@ const idb = {
         }
         if (this.initPromise) return this.initPromise;
         this.initPromise = new Promise((resolve) => {
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                if (openTimer) clearTimeout(openTimer);
+                resolve();
+            };
+            const openTimer = setTimeout(() => {
+                console.warn('[IDB] Open timed out after 3000ms, falling back to storage.');
+                this.initPromise = null;
+                finish();
+            }, 3000);
             try {
                 const req = indexedDB.open('CafePOS_DB', 2);
+                req.onblocked = () => {
+                    console.warn('[IDB] Database open blocked by another tab, falling back to storage.');
+                    this.initPromise = null;
+                    finish();
+                };
                 req.onupgradeneeded = (e) => { 
                     const db = e.target.result;
                     if (!db.objectStoreNames.contains('store')) {
@@ -1737,15 +1758,17 @@ const idb = {
                         this.db = null;
                         this.initPromise = null;
                     };
-                    resolve();
+                    finish();
                 };
                 req.onerror = (e) => {
                     console.warn('[IDB] Opening failed, falling back to storage:', e);
-                    resolve();
+                    this.initPromise = null;
+                    finish();
                 };
             } catch(err) {
                 console.warn('[IDB] Exception during open:', err);
-                resolve();
+                this.initPromise = null;
+                finish();
             }
         });
         return this.initPromise;
@@ -3441,17 +3464,45 @@ function handleRemoteFirestoreUpdate(data) {
             if (activeStaff && activeStaff.id !== undefined) {
                 const latestSelf = staffList.find(s => String(s.id) === String(activeStaff.id));
                 if (latestSelf) {
-                    if (latestSelf.status === 'Inactive' && activeStaff.role !== 'Admin') {
+                    const inactiveSet = new Set(['inactive', 'suspended', 'disabled', 'revoked']);
+                    const isSelfInactive = inactiveSet.has(String(latestSelf.status || '').trim().toLowerCase());
+                    const isSelfAdmin = (typeof normalizeRole === 'function' ? normalizeRole(latestSelf.role) : String(latestSelf.role || '')) === 'Admin';
+                    if (isSelfInactive && !isSelfAdmin) {
+                        if (typeof clearSignedStaffTokens === 'function') {
+                            clearSignedStaffTokens('all');
+                        } else {
+                            try {
+                                localStorage.removeItem('billnaw_staff_token');
+                                sessionStorage.removeItem('billnaw_staff_token');
+                                sessionStorage.removeItem('billnaw_elevated_staff_token');
+                            } catch (_) {}
+                        }
                         if (typeof lockTerminalByRemote === 'function') {
                             lockTerminalByRemote({ staffId: activeStaff.id, status: 'REVOKED', reason: 'Staff account deactivated' });
                         }
                     } else if (typeof cacheStaffAccessProfile === 'function') {
-                        const prevRoleStr = String(activeStaff.role || '');
+                        const prevRoleStr = typeof normalizeRole === 'function' ? normalizeRole(activeStaff.role) : String(activeStaff.role || '');
                         const nextAccess = cacheStaffAccessProfile(latestSelf);
-                        if (prevRoleStr !== String(nextAccess.role)) {
-                            if (typeof applyStationProfileRestrictions === 'function') applyStationProfileRestrictions();
-                            if (typeof enforcePermissions === 'function') enforcePermissions();
+                        if (typeof currentStaff !== 'undefined' && currentStaff && String(currentStaff.id) === String(latestSelf.id)) {
+                            currentStaff.role = nextAccess.role;
+                            window.currentStaff = currentStaff;
+                            try { localStorage.setItem('billnaw_active_staff', JSON.stringify(currentStaff)); } catch (_) {}
                         }
+                        if (prevRoleStr !== String(nextAccess.role)) {
+                            // Role changed remotely (e.g. Cashier -> Floor Server): drop stale signed staff JWT immediately
+                            if (typeof clearSignedStaffTokens === 'function') {
+                                clearSignedStaffTokens('all');
+                            } else {
+                                try {
+                                    localStorage.removeItem('billnaw_staff_token');
+                                    sessionStorage.removeItem('billnaw_staff_token');
+                                    sessionStorage.removeItem('billnaw_elevated_staff_token');
+                                } catch (_) {}
+                            }
+                        }
+                        // Always re-apply station profile & permissions after cloud staff hydration (heals post-update reload)
+                        if (typeof applyStationProfileRestrictions === 'function') applyStationProfileRestrictions();
+                        if (typeof enforcePermissions === 'function') enforcePermissions();
                     }
                 }
             }
@@ -8659,6 +8710,55 @@ function switchView(viewId) {
 }
 window.switchView = switchView;
 
+const handleReadyForBilling = () => {
+    const curT = (typeof activeTable !== 'undefined') ? activeTable : 1;
+    const tInfo = (typeof tablesInfo !== 'undefined') ? tablesInfo[curT] : null;
+    if (!tInfo || !tInfo.items || tInfo.items.length === 0) {
+        if (typeof showToast === 'function') showToast(`Table ${curT} has no active items to bill!`, 'warning');
+        return;
+    }
+    const staffName = (typeof currentStaff !== 'undefined' && currentStaff?.name) ? currentStaff.name : 'Floor Server';
+    const nowReadyTs = Date.now();
+    if (typeof tablesInfo !== 'undefined' && tablesInfo[curT]) {
+        tablesInfo[curT].status = 'ready_for_billing';
+        tablesInfo[curT].readyForBillingTime = nowReadyTs;
+        tablesInfo[curT].readyForBillingBy = staffName;
+        tablesInfo[curT].updatedAt = nowReadyTs;
+    }
+    if (typeof persistTables === 'function') persistTables({ skipSync: true });
+    if (typeof syncTableUI === 'function') syncTableUI();
+
+    const tableName = (typeof getTableName === 'function') ? getTableName(curT) : `Table ${curT}`;
+    if (typeof broadcastMeshEvent === 'function') {
+        broadcastMeshEvent({
+            type: 'READY_FOR_BILLING',
+            tableNumber: curT,
+            tableName: tableName,
+            staffName: staffName,
+            timestamp: nowReadyTs
+        });
+    }
+    const deltaTbl = (typeof tablesInfo !== 'undefined' && tablesInfo[curT]) ? { [String(curT)]: tablesInfo[curT] } : tablesInfo;
+    const isOnlineNow = (typeof navigator === 'undefined') || navigator.onLine !== false;
+    if (typeof dispatchBackendStoreSync === 'function') {
+        dispatchBackendStoreSync({ tables: deltaTbl }, true).then((ok) => {
+            if (typeof showToast === 'function') {
+                showToast(ok
+                    ? `🔔 ${tableName} marked Ready for Billing! Cashier notified.`
+                    : `🔔 ${tableName} Ready for Billing saved locally — will sync when online.`, 'info');
+            }
+        }).catch(() => {});
+    } else {
+        if (typeof persistAllToFirestore === 'function') persistAllToFirestore();
+        if (typeof showToast === 'function') {
+            showToast(isOnlineNow
+                ? `🔔 ${tableName} marked Ready for Billing! Cashier notified.`
+                : `🔔 ${tableName} Ready for Billing saved locally.`, 'info');
+        }
+    }
+}
+window.handleReadyForBilling = handleReadyForBilling;
+
 function applyStationProfileRestrictions() {
     const profile = typeof getStationProfile === 'function' ? getStationProfile() : (localStorage.getItem('billnaw_station_profile') || 'BILLING_COUNTER');
     const navPos = document.getElementById('nav-pos');
@@ -8746,54 +8846,7 @@ function applyStationProfileRestrictions() {
         if (cartDiscountWrap) cartDiscountWrap.style.display = 'none';
         
         // Floor Server: strict boundary — Print/Send KOT & Ready for Billing ONLY (never direct Checkout even if BLE printer paired)
-        const handleReadyForBilling = () => {
-            const curT = (typeof activeTable !== 'undefined') ? activeTable : 1;
-            const tInfo = (typeof tablesInfo !== 'undefined') ? tablesInfo[curT] : null;
-            if (!tInfo || !tInfo.items || tInfo.items.length === 0) {
-                if (typeof showToast === 'function') showToast(`Table ${curT} has no active items to bill!`, 'warning');
-                return;
-            }
-            const staffName = (typeof currentStaff !== 'undefined' && currentStaff?.name) ? currentStaff.name : 'Floor Server';
-            const nowReadyTs = Date.now();
-            if (typeof tablesInfo !== 'undefined' && tablesInfo[curT]) {
-                tablesInfo[curT].status = 'ready_for_billing';
-                tablesInfo[curT].readyForBillingTime = nowReadyTs;
-                tablesInfo[curT].readyForBillingBy = staffName;
-                tablesInfo[curT].updatedAt = nowReadyTs;
-            }
-            persistTables({ skipSync: true });
-            if (typeof syncTableUI === 'function') syncTableUI();
-
-            const tableName = (typeof getTableName === 'function') ? getTableName(curT) : `Table ${curT}`;
-            if (typeof broadcastMeshEvent === 'function') {
-                broadcastMeshEvent({
-                    type: 'READY_FOR_BILLING',
-                    tableNumber: curT,
-                    tableName: tableName,
-                    staffName: staffName,
-                    timestamp: nowReadyTs
-                });
-            }
-            const deltaTbl = (typeof tablesInfo !== 'undefined' && tablesInfo[curT]) ? { [String(curT)]: tablesInfo[curT] } : tablesInfo;
-            const isOnlineNow = (typeof navigator === 'undefined') || navigator.onLine !== false;
-            if (typeof dispatchBackendStoreSync === 'function') {
-                dispatchBackendStoreSync({ tables: deltaTbl }, true).then((ok) => {
-                    if (typeof showToast === 'function') {
-                        showToast(ok
-                            ? `🔔 ${tableName} marked Ready for Billing! Cashier notified.`
-                            : `🔔 ${tableName} Ready for Billing saved locally — will sync when online.`, 'info');
-                    }
-                }).catch(() => {});
-            } else {
-                if (typeof persistAllToFirestore === 'function') persistAllToFirestore();
-                if (typeof showToast === 'function') {
-                    showToast(isOnlineNow
-                        ? `🔔 ${tableName} marked Ready for Billing! Cashier notified.`
-                        : `🔔 ${tableName} Ready for Billing saved locally.`, 'info');
-                }
-            }
-        };
-        window.handleReadyForBilling = handleReadyForBilling;
+        const handleReadyForBilling = window.handleReadyForBilling;
 
         const dBtn = document.getElementById('desktopCheckoutBtn');
         if (dBtn) {
@@ -9162,6 +9215,9 @@ function recoverUiAfterExternalReturn(options = {}) {
         if (window._isCheckoutInFlight && (force || (startedAt > 0 && (now - startedAt) > 15000))) {
             window._isCheckoutInFlight = false;
             window._checkoutStartedAt = 0;
+            if (typeof window._resetCheckoutPayButton === 'function') {
+                window._resetCheckoutPayButton();
+            }
             if (typeof window.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
                 window.dispatchEvent(new CustomEvent('billnaw:checkout-settled'));
             }
@@ -11011,6 +11067,15 @@ function initStaffSystem() {
                 currentStaff = found;
                 selectedLoginStaffId = found.id;
                 restoredFromSavedStaff = true;
+            } else if (hasSavedId && savedStaff.role && !inactiveStatuses.has(String(savedStaff.status || '').trim().toLowerCase())) {
+                // Offline update fallback: if IDB cafe_staff was wiped and only seeded default Admin exists,
+                // preserve the verified saved staff identity/role (never escalate Floor Server to Admin!).
+                const onlyDefaultAdminSeeded = staffList.length <= 1 && staffList[0] && String(staffList[0].id) === '1' && staffList[0].role === 'Admin';
+                if (onlyDefaultAdminSeeded) {
+                    currentStaff = savedStaff;
+                    selectedLoginStaffId = savedStaff.id;
+                    restoredFromSavedStaff = true;
+                }
             }
         }
     } catch(e) {}
@@ -11032,7 +11097,11 @@ function initStaffSystem() {
         }
     }
     window.currentStaff = currentStaff;
+    if (currentStaff && typeof cacheStaffAccessProfile === 'function') {
+        try { cacheStaffAccessProfile(currentStaff); } catch (_) {}
+    }
     if (typeof updateStaffTopbarDisplay === 'function') updateStaffTopbarDisplay();
+    if (typeof applyStationProfileRestrictions === 'function') applyStationProfileRestrictions();
     if (typeof enforcePermissions === 'function') enforcePermissions();
     if (typeof renderLoginStaffPicker === 'function') renderLoginStaffPicker();
 

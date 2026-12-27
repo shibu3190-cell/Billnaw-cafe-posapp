@@ -740,10 +740,15 @@
 
                     // Enforce mandatory Staff Profile + 4-digit PIN selection after every shop login
                     if (typeof clearSignedStaffTokens === 'function') clearSignedStaffTokens('all');
-                    if (typeof window !== 'undefined') window.currentStaff = null;
+                    if (typeof window !== 'undefined') {
+                        window.currentStaff = null;
+                        window.currentStaffAccess = null;
+                    }
                     try {
                         localStorage.setItem('billnaw_terminal_locked', 'true');
                         localStorage.removeItem('billnaw_active_staff');
+                        localStorage.removeItem('billnaw_staff_access_cache');
+                        localStorage.removeItem('billnaw_station_profile');
                         localStorage.removeItem('billnaw_pin_verified_at');
                         localStorage.removeItem('billnaw_staff_token');
                         sessionStorage.removeItem('billnaw_staff_token');
@@ -1071,10 +1076,15 @@
 
                     // Enforce mandatory Staff Profile + 4-digit PIN selection after every shop login
                     if (typeof clearSignedStaffTokens === 'function') clearSignedStaffTokens('all');
-                    if (typeof window !== 'undefined') window.currentStaff = null;
+                    if (typeof window !== 'undefined') {
+                        window.currentStaff = null;
+                        window.currentStaffAccess = null;
+                    }
                     try {
                         localStorage.setItem('billnaw_terminal_locked', 'true');
                         localStorage.removeItem('billnaw_active_staff');
+                        localStorage.removeItem('billnaw_staff_access_cache');
+                        localStorage.removeItem('billnaw_station_profile');
                         localStorage.removeItem('billnaw_pin_verified_at');
                         localStorage.removeItem('billnaw_staff_token');
                         sessionStorage.removeItem('billnaw_staff_token');
@@ -2484,7 +2494,7 @@
     }
 
     // App Version & Update Manager (Single-Source package.json -> Static /version.json + Silent Boot Migration)
-    const CLIENT_APP_VERSION = '4.5.7';
+    const CLIENT_APP_VERSION = '4.5.8';
     window.CLIENT_APP_VERSION = CLIENT_APP_VERSION;
     let appUpdateWorker = null;
     let _latestServerVersion = CLIENT_APP_VERSION;

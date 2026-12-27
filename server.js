@@ -2428,7 +2428,7 @@ app.post('/api/sync/store-data', async (req, res) => {
           const t = tables[k];
           if (!t || typeof t !== 'object') return false;
           const st = String(t.status || '').trim().toLowerCase();
-          return st === 'billed' || st === 'cleared';
+          return st === 'billed' || st === 'cleared' || Boolean(t.lastOrderId);
         });
         if (settlementKeys.length > 0) {
           const settleTableRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'settle_bills' });
@@ -2508,6 +2508,7 @@ app.post('/api/sync/store-data', async (req, res) => {
       : undefined;
 
     const menuStockRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'manage_menu' });
+    const settleBillsRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'settle_bills' });
     const voidAndEditRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'void_invoice' });
     const supervisorEditRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'apply_discount' });
     const allowVoidAndEdit = Boolean(
@@ -2524,7 +2525,7 @@ app.post('/api/sync/store-data', async (req, res) => {
       allowVoidOnly,
       verifiedEditorRole,
       staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates, stockDeltas, stockModifiedIds, replaceMenu
-    }, { canEditStock: Boolean(menuStockRbac.allowed), canRestoreStock: allowVoidAndEdit });
+    }, { canEditStock: Boolean(menuStockRbac.allowed), canRestoreStock: allowVoidAndEdit, canSettleBills: Boolean(settleBillsRbac.allowed) });
     res.status(result.success ? 200 : (result.status >= 400 ? result.status : 500)).json(result);
   } catch (err) {
     sendSafe500(res, err, 'Sync failed');
