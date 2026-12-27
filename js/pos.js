@@ -1062,7 +1062,7 @@ function clearTable() {
         const prevClearTs = (typeof _parseClientTableTs === 'function') ? _parseClientTableTs(curClearTbl?.updatedAt) : (Number(curClearTbl?.updatedAt || 0) || 0);
         const nowTs = Math.max(Date.now(), prevClearTs + 1);
         const currentTName = typeof getTableName === 'function' ? getTableName(activeTable) : `Table ${activeTable}`;
-        tablesInfo[activeTable] = { items: [], status: 'empty', occupied: false, savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, tableSessionId: null, orderId: null, clearedSessionId: prevClearSess, clearedAt: nowTs, updatedAt: nowTs };
+        tablesInfo[activeTable] = { id: String(activeTable), items: [], status: 'empty', occupied: false, savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, tableSessionId: null, orderId: null, clearedSessionId: prevClearSess, clearedAt: nowTs, updatedAt: nowTs };
         persistTables();
         syncTableUI();
         updateCartUI();
@@ -2965,28 +2965,100 @@ function renderCheckoutTablePicker() {
 window.renderCheckoutTablePicker = renderCheckoutTablePicker;
 
 function onCheckoutTableSelect(newTableNo) {
-    if (newTableNo === activeTable) {
+    const rawTarget = String(newTableNo ?? '').trim();
+    if (!/^\d+$/.test(rawTarget)) return;
+    const targetTableNo = parseInt(rawTarget, 10);
+    const maxTableCap = Math.max((typeof getEffectiveTableCount === 'function' ? getEffectiveTableCount() : 50), 200);
+    if (!Number.isInteger(targetTableNo) || targetTableNo < 1 || targetTableNo > maxTableCap) return;
+    const sourceTableNo = Number(activeTable);
+    if (!Number.isInteger(sourceTableNo) || sourceTableNo < 1) return;
+    if (targetTableNo === sourceTableNo) {
         toggleCheckoutTablePicker(false);
         return;
     }
     if (typeof tablesInfo === 'undefined' || !tablesInfo) tablesInfo = {};
-    const currentTInfo = tablesInfo[activeTable];
-    const targetTInfo = tablesInfo[newTableNo];
+    const currentTInfo = tablesInfo[sourceTableNo];
+    const targetTInfo = tablesInfo[targetTableNo];
     const targetHasItems = targetTInfo && Array.isArray(targetTInfo.items) && targetTInfo.items.length > 0;
     const currentHasItems = currentTInfo && Array.isArray(currentTInfo.items) && currentTInfo.items.length > 0;
 
-    const fromName = (typeof getTableName === 'function') ? getTableName(activeTable) : `Table ${activeTable}`;
-    const toName = (typeof getTableName === 'function') ? getTableName(newTableNo) : `Table ${newTableNo}`;
+    const fromName = (typeof getTableName === 'function') ? getTableName(sourceTableNo) : `Table ${sourceTableNo}`;
+    const toName = (typeof getTableName === 'function') ? getTableName(targetTableNo) : `Table ${targetTableNo}`;
 
     if (!targetHasItems && currentHasItems) {
-        // Target is vacant: Move / Transfer active table order to target table
+        // RBAC guard (fail-closed): only unlocked Cashier/Manager/Admin staff with can_settle_bills may transfer/clear active tables
+        if (typeof window !== 'undefined' && window.isTerminalLocked === true) {
+            if (typeof showToast === 'function') showToast('Terminal is locked. Unlock before transferring tables.', 'warning');
+            toggleCheckoutTablePicker(false);
+            return;
+        }
+        const activeStaff = (typeof currentStaff !== 'undefined' && currentStaff) ? currentStaff : (typeof window !== 'undefined' ? window.currentStaff : null);
+        const isAuthMode = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'authenticated');
+        let canTransfer = false;
+        if (activeStaff && activeStaff.role) {
+            const rawRoleLower = String(activeStaff.role).trim().toLowerCase();
+            const normRole = typeof normalizeRole === 'function' ? normalizeRole(activeStaff.role) : String(activeStaff.role).trim();
+            const normRoleLower = String(normRole).trim().toLowerCase();
+            const isFloor = (
+                rawRoleLower === 'floor server' || rawRoleLower === 'server' || rawRoleLower === 'waiter' ||
+                normRoleLower === 'floor server' || normRoleLower === 'server' || normRoleLower === 'waiter'
+            );
+            const isExplicitAllowedRole = ['admin', 'owner', 'superadmin', 'manager', 'cashier'].includes(rawRoleLower) ||
+                ['admin', 'owner', 'superadmin', 'manager', 'cashier'].includes(normRoleLower);
+            canTransfer = !isFloor && (typeof hasPermission === 'function'
+                ? (isExplicitAllowedRole && hasPermission(activeStaff, 'can_settle_bills'))
+                : isExplicitAllowedRole);
+        } else {
+            canTransfer = !isAuthMode;
+        }
+        if (!canTransfer) {
+            if (typeof showToast === 'function') showToast('Permission denied: Only Cashier, Manager, or Admin can transfer active tables.', 'warning');
+            toggleCheckoutTablePicker(false);
+            return;
+        }
+        // Target is vacant: Move / Transfer active table order with authoritative destination id & fresh CSPRNG session ID
+        if (_tablePersistDebounceTimer) {
+            clearTimeout(_tablePersistDebounceTimer);
+            _tablePersistDebounceTimer = null;
+        }
+        const parseTs = (v) => (typeof _parseClientTableTs === 'function') ? _parseClientTableTs(v) : (Number(v || 0) || 0);
         const prevTransferSess = currentTInfo?.tableSessionId || currentTInfo?.orderId || null;
-        const prevTransferTs = (typeof _parseClientTableTs === 'function') ? _parseClientTableTs(currentTInfo?.updatedAt) : (Number(currentTInfo?.updatedAt || 0) || 0);
-        const transferTs = Math.max(Date.now(), prevTransferTs + 1);
-        tablesInfo[newTableNo] = { ...JSON.parse(JSON.stringify(currentTInfo)), updatedAt: transferTs, clearedAt: null, clearedSessionId: null };
-        tablesInfo[activeTable] = { items: [], status: 'vacant', occupied: false, notes: '', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, tableSessionId: null, orderId: null, clearedSessionId: prevTransferSess, clearedAt: transferTs, updatedAt: transferTs };
-        activeTable = newTableNo;
-        window.activeTable = newTableNo;
+        const maxPriorTs = Math.max(
+            parseTs(currentTInfo?.updatedAt),
+            parseTs(currentTInfo?.clearedAt),
+            parseTs(targetTInfo?.updatedAt),
+            parseTs(targetTInfo?.clearedAt)
+        );
+        const transferTs = Math.max(Date.now(), maxPriorTs + 1);
+        let randHex = '';
+        try {
+            if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+                const bytes = new Uint8Array(8);
+                crypto.getRandomValues(bytes);
+                randHex = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+            }
+        } catch (_) {}
+        if (!randHex) {
+            randHex = Math.random().toString(16).slice(2, 10).padEnd(8, '0') + Math.random().toString(16).slice(2, 10).padEnd(8, '0');
+        }
+        const freshTransferSess = `TS_${transferTs}_${randHex}`;
+        const transferredTable = {
+            ...JSON.parse(JSON.stringify(currentTInfo)),
+            id: String(targetTableNo),
+            tableSessionId: freshTransferSess,
+            orderId: freshTransferSess,
+            tableSeq: 1,
+            lastOrderId: null,
+            updatedAt: transferTs,
+            clearedAt: null,
+            clearedSessionId: null
+        };
+        delete transferredTable.name;
+        if (targetTInfo && targetTInfo.name) transferredTable.name = targetTInfo.name;
+        tablesInfo[targetTableNo] = transferredTable;
+        tablesInfo[sourceTableNo] = { id: String(sourceTableNo), items: [], status: 'vacant', occupied: false, notes: '', savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, tableSessionId: null, orderId: null, clearedSessionId: prevTransferSess, clearedAt: transferTs, updatedAt: transferTs };
+        activeTable = targetTableNo;
+        window.activeTable = targetTableNo;
         persistTables();
         syncTableUI();
         updateCartUI();
@@ -2995,8 +3067,8 @@ function onCheckoutTableSelect(newTableNo) {
         if (typeof showToast === 'function') showToast(`Order transferred from ${fromName} to ${toName}`, 'success');
     } else if (targetHasItems) {
         // Target is occupied: switch checkout context to target table's active order
-        activeTable = newTableNo;
-        window.activeTable = newTableNo;
+        activeTable = targetTableNo;
+        window.activeTable = targetTableNo;
         syncTableUI();
         updateCartUI();
         openCheckoutModal(true);
@@ -3007,8 +3079,8 @@ function onCheckoutTableSelect(newTableNo) {
         const modal = document.getElementById('checkoutModal');
         if (modal) modal.style.display = 'none';
         toggleCheckoutTablePicker(false);
-        activeTable = newTableNo;
-        window.activeTable = newTableNo;
+        activeTable = targetTableNo;
+        window.activeTable = targetTableNo;
         syncTableUI();
         updateCartUI();
         if (typeof showToast === 'function') showToast(`Selected ${toName}`, 'info');
@@ -3557,7 +3629,7 @@ async function confirmCheckout() {
         }
         const settledSessionId = tInfo.tableSessionId || tInfo.orderId || null;
         const settledAtTs = Math.max(Date.now(), Number(tInfo.updatedAt || 0) + 1);
-        tablesInfo[activeTable] = { items: [], status: 'empty', occupied: false, savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, tableSessionId: null, orderId: null, clearedSessionId: settledSessionId, clearedAt: settledAtTs, updatedAt: settledAtTs, lastOrderId: newOrder.id }; 
+        tablesInfo[activeTable] = { items: [], status: 'empty', occupied: false, savedTime: null, lastReminder: null, kotPrintedMap: {}, addonAddedAt: null, addonAddedBy: '', lastAddonItemName: '', readyForBillingTime: null, readyForBillingBy: null, tableSessionId: null, orderId: null, clearedSessionId: settledSessionId, clearedAt: settledAtTs, updatedAt: settledAtTs, lastOrderId: newOrder.id, id: String(activeTable) }; 
         persistTables({ skipSync: useAtomicCheckoutPacket });
         if (cModal) cModal.style.display = 'none'; 
 

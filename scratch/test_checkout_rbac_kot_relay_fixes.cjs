@@ -636,6 +636,201 @@ async function test(name, fn) {
     assert.strictEqual(transferredTo, 3);
   });
 
+  await test('26. _syncTablesSubcollectionDocs & subscribeTablesCloudListener pin authoritative docId against stale tData.id duplication', () => {
+    const start = coreJs.indexOf('let firestoreTablesUnsubscribe = null;');
+    const end = coreJs.indexOf('let firestoreMenuMetaUnsubscribe = null;');
+    assert.ok(start !== -1 && end !== -1, 'Could not locate tables subcollection block');
+    const hashStart = coreJs.indexOf('function _computeTableSyncHash(');
+    const hashEnd = coreJs.indexOf('let firestoreMenuMetaUnsubscribe = null;');
+    const snippet = coreJs.slice(start, end) + '\n' + coreJs.slice(hashStart, hashEnd);
+
+    let capturedOnNext = null;
+    const writtenDocs = [];
+    const sb = {
+      window: {
+        firestoreDB: {},
+        firestoreDoc: (_db, rootCol, sc, sub, id) => ({ path: `${rootCol}/${sc}/${sub}/${id}`, id }),
+        firestoreSetDoc: (ref, data) => { writtenDocs.push({ ref, data }); return Promise.resolve(); },
+        firestoreCollection: () => ({ id: 'tablesCol' }),
+        firestoreOnSnapshot: (_ref, onNext) => { capturedOnNext = onNext; return () => {}; }
+      },
+      tablesInfo: {
+        2: { id: '2', items: [{ id: 'm1', name: 'Momos', qty: 1 }], status: 'occupied', tableSessionId: 'TS_OLD_2', updatedAt: 1000 }
+      },
+      _lastPersistedTableState: {},
+      _isSafeClientTableId: (k) => typeof k === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(k) && !/^__.*__$/.test(k) && k !== '__proto__' && k !== 'constructor' && k !== 'prototype' && k !== 'toString' && k !== 'valueOf' && k !== 'hasOwnProperty',
+      _normalizeClientSessionId: (v) => (typeof v === 'string' && v.trim()) ? v.trim() : null,
+      _mergeTableItemsWithSkuGuard: ({ baseItems }) => ({ items: baseItems, kotPrintedMap: {} }),
+      idb: { set: () => {} },
+      getActiveStoreIdentifier: () => 'SHOP_TEST',
+      getStoreCollectionName: () => 'shops',
+      isBillingAlertEligibleRole: () => false,
+      scheduleUIUpdate: () => {},
+      console: { debug: () => {}, warn: () => {}, log: () => {} }
+    };
+    vm.createContext(sb);
+    vm.runInContext(snippet, sb);
+
+    // 1. _syncTablesSubcollectionDocs MUST overwrite stale tData.id ('2') with authoritative key ('3') and reject unsafe/array payloads
+    sb._syncTablesSubcollectionDocs({
+      3: { id: '2', status: 'occupied', items: [{ id: 'm2', name: 'Biryani', qty: 1 }], tableSessionId: 'TS_3' },
+      '__proto__': { id: 'x', status: 'occupied' },
+      '__reserved__': { id: 'r', status: 'occupied' },
+      4: ['bad-array']
+    }, 'SHOP_TEST');
+    assert.strictEqual(writtenDocs.length, 1, 'Unsafe keys and array payloads must be skipped');
+    assert.strictEqual(writtenDocs[0].ref.id, '3');
+    assert.strictEqual(writtenDocs[0].data.id, '3', 'Authoritative doc id 3 must override stale tData.id 2');
+
+    // 2. subscribeTablesCloudListener MUST route doc '/tables/3' with stale data.id:'2' into tablesInfo['3'], NEVER cloning onto '2'
+    //    AND must drop entries lacking docId even when tData.id is present.
+    sb.subscribeTablesCloudListener('SHOP_TEST');
+    assert.ok(typeof capturedOnNext === 'function');
+    capturedOnNext({
+      docChanges: () => [
+        {
+          type: 'added',
+          doc: {
+            id: '',
+            metadata: { hasPendingWrites: false },
+            data: () => ({ id: '2', status: 'occupied', items: [{ id: 'm9', name: 'Ghost', qty: 1 }], updatedAt: 9999, _writerId: 'other_tab' })
+          }
+        },
+        {
+          type: 'added',
+          doc: {
+            id: '3',
+            metadata: { hasPendingWrites: false },
+            data: () => ({ id: '2', status: 'occupied', items: [{ id: 'm2', name: 'Biryani', qty: 1 }], tableSessionId: 'TS_3', updatedAt: 2000, _writerId: 'other_tab' })
+          }
+        }
+      ]
+    });
+    assert.strictEqual(sb.tablesInfo['2'].items[0].name, 'Momos', 'Table 2 must NOT be clobbered by /tables/3 carrying stale id:"2" or missing docId');
+    assert.strictEqual(sb.tablesInfo['2'].tableSessionId, 'TS_OLD_2');
+    assert.strictEqual(sb.tablesInfo['3'].id, '3', 'Table 3 must be normalized to authoritative docId "3"');
+    assert.strictEqual(sb.tablesInfo['3'].items[0].name, 'Biryani');
+
+    // 3. Real _computeTableSyncHash MUST detect id / session drift so self-healing updates are never skipped
+    const hPoisoned = sb._computeTableSyncHash({ id: '2', status: 'occupied', items: [{ id: 'm2', name: 'Biryani', qty: 1 }], tableSessionId: 'TS_3' });
+    const hHealed = sb._computeTableSyncHash({ id: '3', status: 'occupied', items: [{ id: 'm2', name: 'Biryani', qty: 1 }], tableSessionId: 'TS_3' });
+    assert.notStrictEqual(hPoisoned, hHealed, 'Real _computeTableSyncHash must differentiate poisoned vs healed id');
+  });
+
+  await test('27. onCheckoutTableSelect enforces RBAC, strict ints, target clearedAt floor, CSPRNG session, dest name & debounce clear', () => {
+    const start = posJs.indexOf('function onCheckoutTableSelect(');
+    const end = posJs.indexOf('window.onCheckoutTableSelect = onCheckoutTableSelect;');
+    assert.ok(start !== -1 && end !== -1, 'Could not locate onCheckoutTableSelect');
+
+    let persisted = 0;
+    let clearedTimer = null;
+    const futureTargetClear = Date.now() + 15000;
+    const sb = {
+      window: {},
+      parseInt, Number, Boolean, Math, Date, JSON, Object, Array, String, isNaN,
+      crypto: require('crypto').webcrypto,
+      activeTable: 2,
+      currentStaff: { id: 's1', name: 'Cashier', role: 'Cashier' },
+      _tablePersistDebounceTimer: 999,
+      clearTimeout: (t) => { clearedTimer = t; },
+      tablesInfo: {
+        2: { id: '2', name: 'Window 2', status: 'kot', occupied: true, items: [{ id: 'm1', name: 'Chicken Biryani', qty: 1, qtyKotPrinted: 1 }], kotPrintedMap: { m1: 1 }, tableSessionId: 'TS_SRC_2', orderId: 'TS_SRC_2', lastOrderId: 'ORD_PREV', tableSeq: 4, updatedAt: 1000 },
+        3: { id: '3', name: 'Patio 3', items: [], status: 'empty', clearedAt: futureTargetClear, updatedAt: futureTargetClear }
+      },
+      getTableName: (n) => `Table ${n}`,
+      getEffectiveTableCount: () => 10,
+      toggleCheckoutTablePicker: () => {},
+      persistTables: () => { persisted++; },
+      syncTableUI: () => {},
+      updateCartUI: () => {},
+      openCheckoutModal: () => {},
+      showToast: () => {},
+      document: { getElementById: () => null }
+    };
+    sb.window = sb;
+    vm.runInNewContext(posJs.slice(start, end), sb);
+
+    // 1. Invalid partial string / out-of-bounds ignored
+    sb.onCheckoutTableSelect('3abc');
+    sb.onCheckoutTableSelect(9999);
+    assert.strictEqual(persisted, 0);
+    assert.strictEqual(sb.activeTable, 2);
+
+    // 2. Floor Server and unstaffed/locked auth-mode callers MUST be blocked from transferring active KOT table
+    sb.currentStaff = { id: 'w1', name: 'Waiter', role: 'Floor Server' };
+    sb.onCheckoutTableSelect('3');
+    assert.strictEqual(persisted, 0, 'Floor Server must not transfer active table');
+    assert.strictEqual(sb.activeTable, 2);
+
+    sb.window.isTerminalLocked = true;
+    sb.currentStaff = { id: 's1', name: 'Cashier', role: 'Cashier' };
+    sb.onCheckoutTableSelect('3');
+    assert.strictEqual(persisted, 0, 'Locked terminal must not transfer active table');
+    sb.window.isTerminalLocked = false;
+
+    sb.currentStaff = null;
+    sb.localStorage = { getItem: (k) => k === 'billnaw_auth_mode' ? 'authenticated' : null };
+    sb.onCheckoutTableSelect('3');
+    assert.strictEqual(persisted, 0, 'Unstaffed authenticated terminal must fail closed');
+    sb.localStorage = { getItem: () => null };
+
+    // 3. Cashier transfer succeeds, floors transferTs past target clearedAt (+15s), keeps Patio 3 name, mints fresh session
+    sb.currentStaff = { id: 's1', name: 'Cashier', role: 'Cashier' };
+    sb.onCheckoutTableSelect('3');
+
+    assert.strictEqual(clearedTimer, 999, 'Pending debounce timer must be cancelled before transfer');
+    assert.strictEqual(persisted, 1, 'Transfer must immediately persist tables');
+    assert.strictEqual(sb.activeTable, 3);
+    assert.strictEqual(sb.tablesInfo[3].id, '3', 'Transferred table must carry destination id "3"');
+    assert.strictEqual(sb.tablesInfo[3].name, 'Patio 3', 'Destination custom name must be preserved (never overwritten by Window 2)');
+    assert.ok(sb.tablesInfo[3].updatedAt > futureTargetClear, 'transferTs must exceed target table future clearedAt');
+    assert.ok(sb.tablesInfo[3].tableSessionId && sb.tablesInfo[3].tableSessionId !== 'TS_SRC_2', 'Transferred table must mint a fresh tableSessionId distinct from source clearedSessionId');
+    assert.match(sb.tablesInfo[3].tableSessionId, /^TS_\d+_[0-9a-f]{16}$/, 'CSPRNG session ID must contain 16 hex chars (64-bit)');
+    assert.strictEqual(sb.tablesInfo[3].orderId, sb.tablesInfo[3].tableSessionId);
+    assert.strictEqual(sb.tablesInfo[3].tableSeq, 1);
+    assert.strictEqual(sb.tablesInfo[3].lastOrderId, null);
+    assert.strictEqual(sb.tablesInfo[3].items[0].qtyKotPrinted, 1, 'Printed KOT flags must survive transfer');
+    assert.strictEqual(sb.tablesInfo[2].id, '2', 'Cleared source table must retain id "2"');
+    assert.strictEqual(sb.tablesInfo[2].status, 'vacant');
+    assert.strictEqual(sb.tablesInfo[2].clearedSessionId, 'TS_SRC_2');
+  });
+
+  await test('28. server mergeTableEntry pins authoritative tableId across active, cleared, and rejected branches & subdoc PATCH heals stale id', async () => {
+    const syncMod = await import(pathToFileURL(path.join(ROOT, 'server/sync-service.js')).href);
+    assert.strictEqual(syncMod.isSafeTableId('__reserved__'), false, 'Firestore reserved __id__ must be rejected');
+    assert.strictEqual(syncMod.isSafeTableId('toString'), false, 'Object.prototype key must be rejected');
+
+    const staleActive = { id: '2', status: 'occupied', items: [{ id: 'm1', name: 'Water', qty: 1 }], tableSessionId: 'TS_X', updatedAt: 5000 };
+    const mergedNew = syncMod.mergeTableEntry(null, staleActive, { tableId: '3' });
+    assert.strictEqual(mergedNew.id, '3', 'New table entry must be pinned to authoritative tableId');
+
+    const cleared = syncMod.mergeTableEntry(
+      { id: '2', status: 'occupied', items: [{ id: 'm1', name: 'Water', qty: 1 }], tableSessionId: 'TS_X', updatedAt: 5000 },
+      { id: '2', status: 'cleared', items: [], clearedSessionId: 'TS_X', clearedAt: 6000, updatedAt: 6000 },
+      { tableId: '3', canSettleBills: true }
+    );
+    assert.strictEqual(cleared.id, '3', 'Cleared table entry must be pinned to authoritative tableId');
+
+    const rejectedFloor = syncMod.mergeTableEntry(
+      { id: '2', status: 'kot', items: [{ id: 'm1', name: 'Water', qty: 1, qtyKotPrinted: 1 }], tableSessionId: 'TS_X', updatedAt: 5000 },
+      { id: '2', status: 'cleared', items: [], clearedAt: 6000, updatedAt: 6000 },
+      { tableId: '3', canSettleBills: false }
+    );
+    assert.strictEqual(rejectedFloor.id, '3', 'Rejected early-return branch must still be pinned to authoritative tableId');
+
+    const syncSrc = read('server/sync-service.js');
+    assert.ok(
+      syncSrc.includes('itemPayload = { ...mergedTData, id: String(tId), _syncedAt: timestamp };'),
+      'Subdoc PATCH must place id: String(tId) AFTER ...mergedTData'
+    );
+    assert.ok(
+      syncSrc.includes('const existingHasStaleId = Boolean(') &&
+      syncSrc.includes('!existingHasStaleId && _tableSemanticKey(existingTbl) === _tableSemanticKey(mergedTData)') &&
+      syncSrc.includes('tableSessionId: tbl.tableSessionId ?? null,'),
+      'Bulk upload must skip unchanged legacy slots without id while still self-healing mismatched stale subdoc IDs'
+    );
+  });
+
   console.log('\n====================================================================');
   console.log(`📊 CHECKOUT / RBAC / KOT RELAY SUITE: ${passed} Passed, ${failed} Failed`);
   console.log('====================================================================\n');

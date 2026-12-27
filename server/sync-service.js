@@ -300,7 +300,7 @@ export async function saveStoreStateToPersistentCache(code, state) {
               }
               for (const [tId, extTbl] of Object.entries(extExisting.tables)) {
                 if (isSafeTableId(tId) && extTbl !== undefined && extTbl !== null) {
-                  mergedBaseTables[tId] = mergeTableEntry(mergedBaseTables[tId], extTbl);
+                  mergedBaseTables[tId] = mergeTableEntry(mergedBaseTables[tId], extTbl, { tableId: tId });
                 }
               }
               combined.tables = mergedBaseTables;
@@ -315,7 +315,7 @@ export async function saveStoreStateToPersistentCache(code, state) {
             }
             for (const [tId, extTbl] of Object.entries(extExisting.tables)) {
               if (isSafeTableId(tId) && extTbl !== undefined && extTbl !== null) {
-                mergedBaseTables[tId] = mergeTableEntry(mergedBaseTables[tId], extTbl);
+                mergedBaseTables[tId] = mergeTableEntry(mergedBaseTables[tId], extTbl, { tableId: tId });
               }
             }
             existing = { ...existing, tables: mergedBaseTables };
@@ -364,7 +364,7 @@ export async function saveStoreStateToPersistentCache(code, state) {
               }
               for (const [tId, tVal] of Object.entries(v)) {
                 if (isSafeTableId(tId) && tVal !== undefined && tVal !== null) {
-                  baseTables[tId] = mergeTableEntry(baseTables[tId], tVal);
+                  baseTables[tId] = mergeTableEntry(baseTables[tId], tVal, { tableId: tId });
                 }
               }
               mergedState.tables = baseTables;
@@ -702,9 +702,13 @@ export function isSafeTableId(key) {
   return (
     typeof key === 'string' &&
     /^[A-Za-z0-9_-]{1,64}$/.test(key) &&
+    !/^__.*__$/.test(key) &&
     key !== '__proto__' &&
     key !== 'constructor' &&
-    key !== 'prototype'
+    key !== 'prototype' &&
+    key !== 'toString' &&
+    key !== 'valueOf' &&
+    key !== 'hasOwnProperty'
   );
 }
 
@@ -773,7 +777,19 @@ function _buildNormalizedClearedTable(existingTable, incomingTable) {
   };
 }
 
+function _pinTableId(tbl, tableId) {
+  if (!tbl || typeof tbl !== 'object' || Array.isArray(tbl)) return tbl;
+  const safeId = (tableId !== undefined && tableId !== null) ? String(tableId).trim() : '';
+  if (!safeId || !isSafeTableId(safeId)) return tbl;
+  return (Object.prototype.hasOwnProperty.call(tbl, 'id') && tbl.id === safeId) ? tbl : { ...tbl, id: safeId };
+}
+
 export function mergeTableEntry(existingTable, incomingTable, options = {}) {
+  const merged = _mergeTableEntryCore(existingTable, incomingTable, options);
+  return _pinTableId(merged, options?.tableId);
+}
+
+function _mergeTableEntryCore(existingTable, incomingTable, options = {}) {
   if (!incomingTable || typeof incomingTable !== 'object' || Array.isArray(incomingTable)) {
     return existingTable ?? incomingTable;
   }
@@ -1620,7 +1636,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       for (const tId of incomingTableKeys) {
         const tData = payload.tables[tId];
         mergedTables[tId] = (tData && typeof tData === 'object')
-          ? mergeTableEntry(subdocExistingMap[tId] || null, tData, { canSettleBills: canSettleBillsOpt })
+          ? mergeTableEntry(subdocExistingMap[tId] || null, tData, { canSettleBills: canSettleBillsOpt, tableId: tId })
           : tData;
       }
       usePerTableDotMask = true;
@@ -1636,13 +1652,13 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       mergedTables = {};
       if (existingTablesRaw && typeof existingTablesRaw === 'object' && !Array.isArray(existingTablesRaw)) {
         for (const [eKey, eVal] of Object.entries(existingTablesRaw)) {
-          if (isSafeTableId(eKey)) mergedTables[eKey] = eVal;
+          if (isSafeTableId(eKey)) mergedTables[eKey] = _pinTableId(eVal, eKey);
         }
       }
       const canSettleBillsOpt = options.canSettleBills !== false;
       for (const tId of incomingTableKeys) {
         const tData = payload.tables[tId];
-        mergedTables[tId] = mergeTableEntry(mergedTables[tId], tData, { canSettleBills: canSettleBillsOpt });
+        mergedTables[tId] = mergeTableEntry(mergedTables[tId], tData, { canSettleBills: canSettleBillsOpt, tableId: tId });
       }
       // P1 Concurrency: For targeted 1-5 table updates on warm containers (when not flushing quota fallback),
       // patch ONLY the touched table dot-paths so concurrent waiters on different tables never overwrite each other!
@@ -2263,9 +2279,12 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       const shouldPersist429Tables = Boolean(hasTablesPayload || (payload.tables && payload.replaceTables));
       const mergedTablesState = {};
       if (shouldPersist429Tables && fieldsToPatch.tables && typeof fieldsToPatch.tables === 'object') {
+        const canSettle429 = options.canSettleBills !== false;
+        const cachedTablesObj = (cachedStore?.tables && typeof cachedStore.tables === 'object' && !Array.isArray(cachedStore.tables)) ? cachedStore.tables : {};
         for (const [tId, tData] of Object.entries(fieldsToPatch.tables)) {
           if (isSafeTableId(tId) && tData !== undefined && tData !== null) {
-            mergedTablesState[tId] = mergeTableEntry(cachedStore?.tables?.[tId], tData);
+            const prevCachedTbl = Object.prototype.hasOwnProperty.call(cachedTablesObj, tId) ? cachedTablesObj[tId] : undefined;
+            mergedTablesState[tId] = mergeTableEntry(prevCachedTbl, tData, { canSettleBills: canSettle429, tableId: tId });
           }
         }
       }
@@ -2333,20 +2352,21 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   } else {
     if (hydratedRootSnapshot.tables && typeof hydratedRootSnapshot.tables === 'object') {
       for (const [tId, tData] of Object.entries(hydratedRootSnapshot.tables)) {
-        if (isSafeTableId(tId) && tData !== undefined && tData !== null) mergedTablesState[tId] = tData;
+        if (isSafeTableId(tId) && tData !== undefined && tData !== null) mergedTablesState[tId] = _pinTableId(tData, tId);
       }
     }
+    const canSettleCache = options.canSettleBills !== false;
     if (cachedStore?.tables && typeof cachedStore.tables === 'object') {
       for (const [tId, tData] of Object.entries(cachedStore.tables)) {
         if (isSafeTableId(tId) && tData !== undefined && tData !== null) {
-          mergedTablesState[tId] = mergeTableEntry(mergedTablesState[tId], tData);
+          mergedTablesState[tId] = mergeTableEntry(mergedTablesState[tId], tData, { canSettleBills: canSettleCache, tableId: tId });
         }
       }
     }
     if (fieldsToPatch.tables && typeof fieldsToPatch.tables === 'object') {
       for (const [tId, tData] of Object.entries(fieldsToPatch.tables)) {
         if (isSafeTableId(tId) && tData !== undefined && tData !== null) {
-          mergedTablesState[tId] = mergeTableEntry(mergedTablesState[tId], tData);
+          mergedTablesState[tId] = mergeTableEntry(mergedTablesState[tId], tData, { canSettleBills: canSettleCache, tableId: tId });
         }
       }
     }
@@ -2510,7 +2530,12 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
         qtyKotPrinted: Number(it?.qtyKotPrinted ?? 0)
       })) : [];
       return JSON.stringify({
+        name: tbl.name || '',
         status: tbl.status || '',
+        tableSessionId: tbl.tableSessionId ?? null,
+        orderId: tbl.orderId ?? null,
+        clearedSessionId: tbl.clearedSessionId ?? null,
+        lastOrderId: tbl.lastOrderId ?? null,
         items,
         updatedAt: tbl.updatedAt ?? null,
         clearedAt: tbl.clearedAt ?? null,
@@ -2531,7 +2556,16 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       const mergedTData = (mergedTables && Object.prototype.hasOwnProperty.call(mergedTables, tId)) ? mergedTables[tId] : tData;
       if (isBulkTableUpload && Object.prototype.hasOwnProperty.call(existingTablesBeforeMerge, tId)) {
         try {
-          if (_tableSemanticKey(existingTablesBeforeMerge[tId]) === _tableSemanticKey(mergedTData)) {
+          const existingTbl = existingTablesBeforeMerge[tId];
+          const existingHasStaleId = Boolean(
+            existingTbl &&
+            typeof existingTbl === 'object' &&
+            existingTbl.id !== undefined &&
+            existingTbl.id !== null &&
+            String(existingTbl.id).trim() !== '' &&
+            String(existingTbl.id).trim() !== String(tId)
+          );
+          if (!existingHasStaleId && _tableSemanticKey(existingTbl) === _tableSemanticKey(mergedTData)) {
             continue;
           }
         } catch (_) {}
@@ -2544,7 +2578,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
         const safeUpdatedAt = (parsedTableTs !== null && parsedTableTs <= maxAllowedFutureMs)
           ? rawTableTs
           : (parsedTableTs !== null ? timestamp : undefined);
-        itemPayload = { id: String(tId), ...mergedTData, _syncedAt: timestamp };
+        itemPayload = { ...mergedTData, id: String(tId), _syncedAt: timestamp };
         if (safeUpdatedAt !== undefined) {
           itemPayload.updatedAt = safeUpdatedAt;
         } else {
@@ -3251,7 +3285,7 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
     const fTime = Date.parse(baseResult.updatedAt || 0) || 0;
     if ((cached?._quotaFallbackActive || cTime > fTime) && cached?.tables && typeof cached.tables === 'object') {
       for (const [tId, tData] of Object.entries(cached.tables)) {
-        if (isSafeTableId(tId)) resolvedTables[tId] = mergeTableEntry(resolvedTables[tId], tData);
+        if (isSafeTableId(tId)) resolvedTables[tId] = mergeTableEntry(resolvedTables[tId], tData, { tableId: tId });
       }
     }
     const resolvedHistory = fullHistory

@@ -2475,9 +2475,13 @@ function _isSafeClientTableId(key) {
     return (
         typeof key === 'string' &&
         /^[A-Za-z0-9_-]{1,64}$/.test(key) &&
+        !/^__.*__$/.test(key) &&
         key !== '__proto__' &&
         key !== 'constructor' &&
-        key !== 'prototype'
+        key !== 'prototype' &&
+        key !== 'toString' &&
+        key !== 'valueOf' &&
+        key !== 'hasOwnProperty'
     );
 }
 
@@ -2600,6 +2604,7 @@ if (posMeshChannel) {
                     const nextTbl = _isClientTableReset(tVal)
                         ? {
                             ...tVal,
+                            id: String(tId),
                             items: [],
                             status: (String(tVal.status || '').toLowerCase() === 'cleared' || String(tVal.status || '').toLowerCase() === 'available') ? 'empty' : (tVal.status || 'empty'),
                             occupied: false,
@@ -2609,7 +2614,7 @@ if (posMeshChannel) {
                             lastOrderId: tVal.lastOrderId ?? prevPeer?.lastOrderId ?? null,
                             clearedAt: tVal.clearedAt || prevPeer?.clearedAt || tVal.updatedAt || Date.now()
                         }
-                        : { ...tVal, clearedAt: null, clearedSessionId: null };
+                        : { ...tVal, id: String(tId), clearedAt: null, clearedSessionId: null };
                     if (typeof hasUnprintedAddonItems === 'function' && !hasUnprintedAddonItems(nextTbl).hasAddon) {
                         nextTbl.addonAddedAt = null;
                         nextTbl.addonAddedBy = '';
@@ -2651,6 +2656,7 @@ if (posMeshChannel) {
                 ? {
                     ...(prevDeltaPeer || {}),
                     ...data.tableData,
+                    id: String(tId),
                     items: [],
                     status: (String(data.tableData.status || '').toLowerCase() === 'cleared' || String(data.tableData.status || '').toLowerCase() === 'available') ? 'empty' : (data.tableData.status || 'empty'),
                     occupied: false,
@@ -2658,7 +2664,7 @@ if (posMeshChannel) {
                     orderId: null,
                     clearedSessionId: _normalizeClientSessionId(data.tableData.clearedSessionId) ?? _normalizeClientSessionId(prevDeltaPeer?.tableSessionId) ?? _normalizeClientSessionId(prevDeltaPeer?.orderId) ?? _normalizeClientSessionId(prevDeltaPeer?.clearedSessionId) ?? null
                 }
-                : { ...(prevDeltaPeer || {}), ...data.tableData, clearedAt: null, clearedSessionId: null };
+                : { ...(prevDeltaPeer || {}), ...data.tableData, id: String(tId), clearedAt: null, clearedSessionId: null };
             if (typeof hasUnprintedAddonItems === 'function' && !hasUnprintedAddonItems(nextDeltaTbl).hasAddon) {
                 nextDeltaTbl.addonAddedAt = null;
                 nextDeltaTbl.addonAddedBy = '';
@@ -3879,6 +3885,7 @@ function handleRemoteFirestoreUpdate(data) {
             if (isRemoteClear) {
                 const resolvedClearedSess = _normalizeClientSessionId(tData.clearedSessionId) ?? _normalizeClientSessionId(prevTable?.tableSessionId) ?? _normalizeClientSessionId(prevTable?.orderId) ?? _normalizeClientSessionId(prevTable?.clearedSessionId) ?? null;
                 mergedTable = {
+                    id: String(tId),
                     items: [],
                     status: (newStatus === 'cleared' || newStatus === 'available' || newStatus === 'billed') ? 'empty' : (newStatus || 'empty'),
                     occupied: false,
@@ -3902,6 +3909,7 @@ function handleRemoteFirestoreUpdate(data) {
                 mergedTable = prevTable
                     ? (useLocalAsBase ? { ...tData, ...prevTable } : { ...prevTable, ...tData })
                     : { ...tData };
+                mergedTable.id = String(tId);
                 mergedTable.clearedAt = null;
                 mergedTable.clearedSessionId = null;
                 if (localClearedTs > 0 && _parseTableTs(mergedTable.updatedAt) <= localClearedTs) {
@@ -4862,17 +4870,18 @@ function _syncTablesSubcollectionDocs(tablesDelta, targetStoreCode = null) {
     if (!tablesDelta || typeof tablesDelta !== 'object') return;
     if (!window.firestoreDB || !window.firestoreDoc || !window.firestoreSetDoc) return;
     const storeCode = targetStoreCode || getActiveStoreIdentifier();
-    if (!storeCode) return;
+    if (typeof storeCode !== 'string' || !/^[A-Za-z0-9_-]{2,64}$/.test(storeCode) || /^__.*__$/.test(storeCode)) return;
     const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(storeCode) : 'shops';
     const tsIso = new Date().toISOString();
     for (const [tId, tData] of Object.entries(tablesDelta)) {
-        if (!tData || typeof tData !== 'object') continue;
+        if (!_isSafeClientTableId(tId)) continue;
+        if (!tData || typeof tData !== 'object' || Array.isArray(tData)) continue;
         try {
             const tableDocRef = window.firestoreDoc(window.firestoreDB, rootCol, storeCode, 'tables', String(tId));
             if (tableDocRef) {
                 window.firestoreSetDoc(tableDocRef, {
-                    id: String(tId),
                     ...tData,
+                    id: String(tId),
                     _writerId: _syncClientInstanceId,
                     _syncedAt: tsIso
                 }, { merge: true }).catch(() => {});
@@ -4889,7 +4898,7 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
     }
     try {
         const storeCode = targetStoreCode || getActiveStoreIdentifier();
-        if (!storeCode) return null;
+        if (typeof storeCode !== 'string' || !/^[A-Za-z0-9_-]{2,64}$/.test(storeCode) || /^__.*__$/.test(storeCode)) return null;
 
         const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(storeCode) : 'shops';
         const tablesColRef = window.firestoreCollection(window.firestoreDB, rootCol, storeCode, 'tables');
@@ -4950,10 +4959,10 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
             const isAdminOrCashier = typeof isBillingAlertEligibleRole === 'function' ? isBillingAlertEligibleRole() : false;
 
             for (const { id: docId, data: tData } of entries) {
-                if (!tData || typeof tData !== 'object') continue;
+                if (!tData || typeof tData !== 'object' || Array.isArray(tData)) continue;
                 if (tData._writerId === _syncClientInstanceId) continue;
 
-                const tId = String(tData.id || docId || '').trim();
+                const tId = String(docId || '').trim();
                 if (!_isSafeClientTableId(tId)) continue;
 
                 const prevTable = Object.prototype.hasOwnProperty.call(tablesInfo, tId) ? tablesInfo[tId] : undefined;
@@ -5031,7 +5040,7 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                     }
                 }
 
-                const cleanRemote = { ...tData };
+                const cleanRemote = { ...tData, id: tId };
                 delete cleanRemote._writerId;
                 delete cleanRemote._syncedAt;
 
@@ -5050,6 +5059,7 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                     const rClearTs = parseTs(cleanRemote.clearedAt) || parseTs(cleanRemote.updatedAt);
                     const keepPrevClearMeta = Boolean(prevTable && prevItems.length === 0 && pClearTs > 0 && pClearTs >= rClearTs);
                     mergedTable = {
+                        id: tId,
                         items: [],
                         status: (newStatus === 'cleared' || newStatus === 'available' || newStatus === 'billed') ? 'empty' : (newStatus || 'empty'),
                         occupied: false,
@@ -5077,6 +5087,7 @@ function subscribeTablesCloudListener(targetStoreCode = null) {
                     mergedTable = prevTable
                         ? (useLocalAsBase ? { ...cleanRemote, ...prevTable } : { ...prevTable, ...cleanRemote })
                         : { ...cleanRemote };
+                    mergedTable.id = tId;
                     mergedTable.clearedAt = null;
                     mergedTable.clearedSessionId = null;
                     if (localClearedTs > 0 && parseTs(mergedTable.updatedAt) <= localClearedTs) {
@@ -5192,8 +5203,13 @@ window.subscribeTablesCloudListener = subscribeTablesCloudListener;
 function _computeTableSyncHash(tbl) {
     if (!tbl || typeof tbl !== 'object') return '';
     return JSON.stringify({
+        id: tbl.id || '',
         items: tbl.items || [],
         status: tbl.status || '',
+        tableSessionId: tbl.tableSessionId || '',
+        orderId: tbl.orderId || '',
+        clearedSessionId: tbl.clearedSessionId || '',
+        lastOrderId: tbl.lastOrderId || '',
         clearedAt: tbl.clearedAt || 0,
         readyForBillingBy: tbl.readyForBillingBy || '',
         readyForBillingTime: tbl.readyForBillingTime || 0,
@@ -5221,7 +5237,7 @@ function subscribeMenuMetaCloudListener(targetStoreCode = null) {
     }
     try {
         const storeCode = targetStoreCode || getActiveStoreIdentifier();
-        if (!storeCode) return null;
+        if (typeof storeCode !== 'string' || !/^[A-Za-z0-9_-]{2,64}$/.test(storeCode) || /^__.*__$/.test(storeCode)) return null;
 
         const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(storeCode) : 'shops';
         const metaDocRef = window.firestoreDoc(window.firestoreDB, rootCol, storeCode, 'menu_meta', 'version');
@@ -5299,7 +5315,7 @@ function subscribeInventoryStockListener(targetStoreCode = null) {
     }
     try {
         const storeCode = targetStoreCode || getActiveStoreIdentifier();
-        if (!storeCode) return null;
+        if (typeof storeCode !== 'string' || !/^[A-Za-z0-9_-]{2,64}$/.test(storeCode) || /^__.*__$/.test(storeCode)) return null;
         const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(storeCode) : 'shops';
         const stockDocRef = window.firestoreDoc(window.firestoreDB, rootCol, storeCode, 'inventory_stock', 'levels');
         if (!stockDocRef) return null;
@@ -7480,7 +7496,7 @@ function broadcastTableDelta(tableId, tableData) {
     if (!tablesInfo || typeof tablesInfo !== 'object') tablesInfo = {};
     const existingTbl = Object.prototype.hasOwnProperty.call(tablesInfo, tId) ? tablesInfo[tId] : null;
     const nowTs = Math.max(Date.now(), _parseClientTableTs(existingTbl?.updatedAt) + 1);
-    tablesInfo[tId] = { ...(existingTbl || {}), ...tableData, updatedAt: nowTs };
+    tablesInfo[tId] = { ...(existingTbl || {}), ...tableData, id: String(tId), updatedAt: nowTs };
     window.tablesInfo = tablesInfo;
 
     // 1. Local IndexedDB & delta hash tracking
