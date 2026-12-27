@@ -2500,7 +2500,7 @@
     }
 
     // App Version & Update Manager (Single-Source package.json -> Static /version.json + Silent Boot Migration)
-    const CLIENT_APP_VERSION = '4.5.10';
+    const CLIENT_APP_VERSION = '4.5.11';
     window.CLIENT_APP_VERSION = CLIENT_APP_VERSION;
     let appUpdateWorker = null;
     let _latestServerVersion = CLIENT_APP_VERSION;
@@ -2657,7 +2657,8 @@
             _setUpdateInstallProgress(24, 'Backing up pending orders...', 'Flushing offline queue so no bills are lost.');
             try {
                 const verData = await _fetchLatestVersionManifest();
-                if (verData && verData.version) targetVer = String(verData.version);
+                const rawVer = verData && verData.version ? String(verData.version).trim() : '';
+                if (/^[A-Za-z0-9._-]{1,32}$/.test(rawVer)) targetVer = rawVer;
             } catch (_) {}
 
             let queueDrained = true;
@@ -2718,7 +2719,10 @@
                         queueDrained = false;
                     }
                 }
-            } catch (_) {}
+            } catch (queueErr) {
+                console.warn('[AppUpdate] Offline queue safety check failed — pausing update to protect local bills:', queueErr);
+                queueDrained = false;
+            }
 
             if (!queueDrained) {
                 window._isApplyingAppUpdate = false;
@@ -2773,7 +2777,15 @@
                 if (!preservedSnapshot.billnaw_auth_token && sessionAuthToken) {
                     preservedSnapshot.billnaw_auth_token = sessionAuthToken;
                 }
-            } catch (_) {}
+            } catch (snapErr) {
+                console.warn('[AppUpdate] Failed to snapshot shop session before update — aborting cache clear:', snapErr);
+                window._isApplyingAppUpdate = false;
+                _hideAppUpdateInstallOverlay();
+                if (typeof showToast === 'function') {
+                    showToast('Update paused because shop session backup failed. Please retry.', 'error');
+                }
+                return false;
+            }
 
             // Stage 3 (68%): Clean stale local business caches, IndexedDB stores & old SW Cache Storage
             _setUpdateInstallProgress(68, 'Downloading v' + targetVer + ' & clearing stale cache...', 'Removing old menu, staff & asset caches to prevent conflicts.');
@@ -2830,7 +2842,7 @@
 
             setTimeout(() => {
                 const base = window.location.origin + window.location.pathname;
-                window.location.replace(`${base}?v=${encodeURIComponent(targetVer)}&upgraded=1`);
+                window.location.replace(`${base}?v=${encodeURIComponent(targetVer)}&upgraded=1&_r=${Date.now()}`);
             }, 450);
             return true;
         } catch (err) {

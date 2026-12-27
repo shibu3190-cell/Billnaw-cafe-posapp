@@ -831,6 +831,150 @@ async function test(name, fn) {
     );
   });
 
+  await test('29. Hard-refresh on update: applyAppUpdate fails closed on corrupt queue JSON & sw-register busts HTTP cache safely', async () => {
+    const swRegJs = read('js/sw-register.js');
+    const swJs = read('service-worker.js');
+    const pubSwJs = read('public/sw.js');
+    assert.strictEqual(swJs, pubSwJs, 'service-worker.js and public/sw.js must remain identical');
+    assert.ok(swJs.includes('appVersion:') && swJs.includes('assetVer:'), 'SW DEPLOY_CACHE_UPDATED must emit appVersion and assetVer');
+
+    assert.ok(swJs.includes("const cacheKey = isHtmlDocument"), 'SW must normalize HTML navigation cache keys against &_r=<ts> bloat');
+
+    // 1. Corrupt offline queue JSON in applyAppUpdate MUST fail closed (logging queueErr, NOT timing out) without wiping localStorage or IndexedDB
+    const applyStart = shopAuthJs.indexOf('async function applyAppUpdate()');
+    const applyEnd = shopAuthJs.indexOf('window.applyAppUpdate = applyAppUpdate;', applyStart);
+    assert.ok(applyStart !== -1 && applyEnd !== -1, 'Could not locate applyAppUpdate');
+    let lsCleared = 0;
+    let idbCleared = 0;
+    let replacedUrl = '';
+    const warns = [];
+    const applySb = {
+      _latestServerVersion: '4.5.11',
+      CLIENT_APP_VERSION: '4.5.10',
+      appUpdateWorker: null,
+      navigator: { onLine: true },
+      localStorage: {
+        getItem: (k) => k === 'billnaw_offline_sync_queue' ? '{corrupt-json' : (k === 'billnaw_store_code' ? 'SHOP_TEST' : null),
+        setItem: () => {},
+        clear: () => { lsCleared++; }
+      },
+      sessionStorage: { getItem: () => null, setItem: () => {}, clear: () => {} },
+      idb: { clear: () => { idbCleared++; return Promise.resolve(); } },
+      getActiveStoreIdentifier: () => 'SHOP_TEST',
+      showAppUpdateInstallOverlay: () => {},
+      _setUpdateInstallProgress: () => {},
+      _hideAppUpdateInstallOverlay: () => {},
+      _fetchLatestVersionManifest: async () => ({ version: '4.5.11' }),
+      showToast: () => {},
+      // Fire only short animation timers synchronously; never trip the 4500ms flush timeout
+      setTimeout: (fn, ms) => { if (ms < 1000) fn(); return 1; },
+      console: { warn: (...args) => warns.push(args.join(' ')), log: () => {} },
+      window: {
+        _isApplyingAppUpdate: false,
+        flushPendingBackendSyncs: async () => true,
+        location: { origin: 'https://billnawpos.pages.dev', pathname: '/', replace: (u) => { replacedUrl = u; } }
+      }
+    };
+    vm.createContext(applySb);
+    vm.runInContext(shopAuthJs.slice(applyStart, applyEnd), applySb);
+    const corruptResult = await applySb.applyAppUpdate();
+    assert.strictEqual(corruptResult, false, 'applyAppUpdate must abort on corrupt offline queue JSON');
+    assert.ok(warns.some(w => w.includes('Offline queue safety check failed')), 'Corrupt queue must hit catch (queueErr) instead of timeout');
+    assert.strictEqual(lsCleared, 0, 'localStorage must NOT be cleared on corrupt queue JSON');
+    assert.strictEqual(idbCleared, 0, 'IndexedDB must NOT be cleared on corrupt queue JSON');
+    assert.strictEqual(replacedUrl, '', 'Must not navigate away on failed queue check');
+
+    // 1b. Snapshot error before wipe MUST abort cleanly without clearing localStorage or IndexedDB
+    warns.length = 0;
+    applySb.localStorage.getItem = (k) => {
+      if (k === 'billnaw_auth_token') throw new Error('storage read failure');
+      return k === 'billnaw_store_code' ? 'SHOP_TEST' : null;
+    };
+    const snapFailResult = await applySb.applyAppUpdate();
+    assert.strictEqual(snapFailResult, false, 'applyAppUpdate must abort on snapshot read error');
+    assert.ok(warns.some(w => w.includes('Failed to snapshot shop session')), 'Snapshot error must hit catch (snapErr)');
+    assert.strictEqual(applySb.window._isApplyingAppUpdate, false, 'Update flag must reset after snapErr abort');
+    assert.strictEqual(lsCleared, 0, 'localStorage must NOT be cleared on snapshot error');
+    assert.strictEqual(idbCleared, 0, 'IndexedDB must NOT be cleared on snapshot error');
+
+    // 1c. Clean queue succeeds, validates version token, and appends cache-busting &_r= query param
+    applySb.localStorage.getItem = (k) => k === 'billnaw_store_code' ? 'SHOP_TEST' : null;
+    const cleanResult = await applySb.applyAppUpdate();
+    assert.strictEqual(cleanResult, true);
+    assert.match(replacedUrl, /^https:\/\/billnawpos\.pages\.dev\/\?v=4\.5\.11&upgraded=1&_r=\d+$/);
+
+    // 2. sw-register.js pauses offline, starts deferred poll timer, updates visible banner on DEPLOY_CACHE_UPDATED,
+    //    and hard-refreshes with ?v=&_r= on reconnect while ignoring cross-origin messages
+    const winListeners = {};
+    const swListeners = {};
+    let swReplaced = '';
+    let pollStarted = 0;
+    const bannerMsgEl = { textContent: '' };
+    const regSb = {
+      URL, Date, Number, Boolean, String, RegExp, Math,
+      console: { log: () => {}, warn: () => {} },
+      setTimeout: () => 1,
+      setInterval: () => { pollStarted++; return 1; },
+      clearInterval: () => {},
+      localStorage: { getItem: () => '4.5.10' },
+      navigator: {
+        onLine: false,
+        serviceWorker: {
+          controller: {},
+          register: async () => ({ scope: '/', update: async () => {}, waiting: null }),
+          addEventListener: (ev, fn) => { swListeners[ev] = fn; }
+        }
+      },
+      document: {
+        visibilityState: 'visible',
+        activeElement: null,
+        body: { appendChild: () => {} },
+        getElementById: (id) => id === 'swIdleUpdateBannerMsg' ? bannerMsgEl : null,
+        createElement: () => ({ id: '', textContent: '', style: {}, setAttribute: () => {}, appendChild: () => {}, remove: () => {}, onclick: null })
+      },
+      window: {
+        _isApplyingAppUpdate: false,
+        location: { origin: 'https://billnawpos.pages.dev', href: 'https://billnawpos.pages.dev/?tab=pos&v=4.5.10#top', reload: () => { swReplaced = 'PLAIN_RELOAD'; }, replace: (u) => { swReplaced = u; } },
+        addEventListener: (ev, fn) => { winListeners[ev] = fn; }
+      }
+    };
+    vm.createContext(regSb);
+    vm.runInContext(swRegJs, regSb);
+    winListeners.load();
+    swListeners.controllerchange();
+    assert.strictEqual(swReplaced, '', 'sw-register must NOT hard-refresh while offline');
+    assert.strictEqual(regSb.window._pendingAppUpdateReload, true);
+    assert.ok(pollStarted >= 1, 'Offline-deferred controllerchange must start deferredPollTimer');
+
+    // Cross-origin message must be ignored; same-origin updates banner version live
+    swListeners.message({ origin: 'https://evil.example', data: { type: 'DEPLOY_CACHE_UPDATED', version: 'billnaw-pos-shell-v9.9.9', appVersion: '9.9.9' } });
+    assert.strictEqual(bannerMsgEl.textContent, '', 'Cross-origin DEPLOY_CACHE_UPDATED must be ignored');
+    swListeners.message({ origin: 'https://billnawpos.pages.dev', data: { type: 'DEPLOY_CACHE_UPDATED', version: 'billnaw-pos-shell-v4.5.11', appVersion: '4.5.11' } });
+    assert.strictEqual(bannerMsgEl.textContent, 'Update v4.5.11 ready — will apply when idle');
+
+    regSb.navigator.onLine = true;
+    winListeners.online();
+    assert.match(swReplaced, /^https:\/\/billnawpos\.pages\.dev\/\?tab=pos&v=4\.5\.11&_r=\d+#top$/, 'sw-register must preserve path/tab/hash and add v + _r cache buster on reconnect');
+
+    // 2b. When controllerchange beats DEPLOY_CACHE_UPDATED, _hardRefreshForUpdate must omit stale ?v=4.5.10 and use _r= alone
+    let raceReplaced = '';
+    const winL2 = {}, swL2 = {};
+    const raceSb = {
+      URL, Date, Number, Boolean, String, RegExp, Math,
+      console: { log: () => {}, warn: () => {} },
+      setTimeout: () => 1, setInterval: () => 1, clearInterval: () => {},
+      localStorage: { getItem: () => '4.5.10' },
+      navigator: { onLine: true, serviceWorker: { controller: {}, register: async () => ({ scope: '/', update: async () => {}, waiting: null }), addEventListener: (ev, fn) => { swL2[ev] = fn; } } },
+      document: { visibilityState: 'visible', activeElement: null, body: { appendChild: () => {} }, getElementById: () => null, createElement: () => ({ id: '', textContent: '', style: {}, setAttribute: () => {}, appendChild: () => {}, remove: () => {}, onclick: null }) },
+      window: { _isApplyingAppUpdate: false, location: { origin: 'https://billnawpos.pages.dev', href: 'https://billnawpos.pages.dev/?v=4.5.10', reload: () => {}, replace: (u) => { raceReplaced = u; } }, addEventListener: (ev, fn) => { winL2[ev] = fn; } }
+    };
+    vm.createContext(raceSb);
+    vm.runInContext(swRegJs, raceSb);
+    winL2.load();
+    swL2.controllerchange();
+    assert.match(raceReplaced, /^https:\/\/billnawpos\.pages\.dev\/\?_r=\d+$/, 'Must strip stale pre-update ?v= when incoming SW version has not arrived yet');
+  });
+
   console.log('\n====================================================================');
   console.log(`📊 CHECKOUT / RBAC / KOT RELAY SUITE: ${passed} Passed, ${failed} Failed`);
   console.log('====================================================================\n');

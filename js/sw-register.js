@@ -25,6 +25,36 @@ if ('serviceWorker' in navigator) {
         let refreshing = false;
         let deferredPollTimer = null;
         let syncWaitStartedAt = 0;
+        let latestSwVersion = '';
+        const _sanitizeVerToken = (val) => {
+            const raw = String(val || '').replace(/^billnaw-pos-shell-v/i, '').trim();
+            return /^[A-Za-z0-9._-]{1,32}$/.test(raw) ? raw : '';
+        };
+        const _hardRefreshForUpdate = () => {
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+                if (typeof showToast === 'function') {
+                    showToast('Offline — update reload paused until internet reconnects.', 'warning');
+                }
+                return false;
+            }
+            const verTag = _sanitizeVerToken(latestSwVersion);
+            try {
+                const nextUrl = new URL(window.location.href);
+                if (nextUrl.origin !== window.location.origin || !/^https?:$/.test(nextUrl.protocol)) {
+                    window.location.reload();
+                    return true;
+                }
+                // Only set ?v= when the incoming SW has announced its version; otherwise use _r= alone to avoid stamping the pre-update version
+                if (verTag) nextUrl.searchParams.set('v', verTag);
+                else nextUrl.searchParams.delete('v');
+                nextUrl.searchParams.delete('upgraded');
+                nextUrl.searchParams.set('_r', String(Date.now()));
+                window.location.replace(nextUrl.toString());
+            } catch (_) {
+                window.location.reload();
+            }
+            return true;
+        };
         const _isModalVisible = (id) => {
             if (typeof document === 'undefined' || !document.getElementById) return false;
             const el = document.getElementById(id);
@@ -94,17 +124,22 @@ if ('serviceWorker' in navigator) {
             banner.setAttribute('role', 'status');
             banner.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:1000055;background:#0F3D33;color:#F8F6F2;border:1px solid #2DD4BF;border-radius:12px;padding:10px 14px;display:flex;align-items:center;gap:10px;box-shadow:0 8px 24px rgba(0,0,0,0.28);font-family:Poppins,sans-serif;font-size:12px;max-width:340px;';
             const msg = document.createElement('span');
-            msg.textContent = 'Update ready — will apply when idle';
+            msg.id = 'swIdleUpdateBannerMsg';
+            const verLabel = _sanitizeVerToken(latestSwVersion);
+            msg.textContent = verLabel
+                ? `Update v${verLabel} ready — will apply when idle`
+                : 'Update ready — will apply when idle';
             msg.style.cssText = 'font-weight:600;line-height:1.3;';
             const btnNow = document.createElement('button');
             btnNow.type = 'button';
             btnNow.textContent = 'Refresh';
             btnNow.style.cssText = 'background:#2DD4BF;color:#0D2622;border:none;border-radius:8px;padding:5px 10px;font-weight:700;font-size:11px;cursor:pointer;white-space:nowrap;';
             btnNow.onclick = () => {
-                _hideIdleUpdateBanner();
-                refreshing = true;
-                window._pendingAppUpdateReload = false;
-                window.location.reload();
+                if (_hardRefreshForUpdate()) {
+                    _hideIdleUpdateBanner();
+                    refreshing = true;
+                    window._pendingAppUpdateReload = false;
+                }
             };
             const btnLater = document.createElement('button');
             btnLater.type = 'button';
@@ -118,11 +153,25 @@ if ('serviceWorker' in navigator) {
             banner.appendChild(btnLater);
             document.body.appendChild(banner);
         };
+        const _startDeferredReloadPoll = () => {
+            if (deferredPollTimer) return;
+            deferredPollTimer = setInterval(() => {
+                if (!window._pendingAppUpdateReload || refreshing) {
+                    clearInterval(deferredPollTimer);
+                    deferredPollTimer = null;
+                    return;
+                }
+                if (!_isPosTransactionActive() && !(typeof navigator !== 'undefined' && navigator.onLine === false)) {
+                    _performSafeReload();
+                }
+            }, 1000);
+        };
         const _performSafeReload = () => {
             if (refreshing || window._isApplyingAppUpdate) return;
-            if (_isPosTransactionActive()) {
+            if (_isPosTransactionActive() || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
                 window._pendingAppUpdateReload = true;
                 _showIdleUpdateBanner();
+                _startDeferredReloadPoll();
                 return;
             }
             if (deferredPollTimer) {
@@ -132,17 +181,18 @@ if ('serviceWorker' in navigator) {
             _hideIdleUpdateBanner();
             refreshing = true;
             window._pendingAppUpdateReload = false;
-            console.log('[SW] New deployment detected, refreshing for latest version...');
-            window.location.reload();
+            console.log('[SW] New deployment detected, hard-refreshing for latest version...');
+            _hardRefreshForUpdate();
         };
         const _flushDeferredReloadIfIdle = () => {
-            if (window._pendingAppUpdateReload && !_isPosTransactionActive()) {
+            if (window._pendingAppUpdateReload && !_isPosTransactionActive() && !(typeof navigator !== 'undefined' && navigator.onLine === false)) {
                 _performSafeReload();
             }
         };
         window.addEventListener('billnaw:checkout-settled', _flushDeferredReloadIfIdle);
         window.addEventListener('billnaw:kot-dispatched', _flushDeferredReloadIfIdle);
         window.addEventListener('billnaw:backend-sync-idle', _flushDeferredReloadIfIdle);
+        window.addEventListener('online', _flushDeferredReloadIfIdle);
 
         navigator.serviceWorker.addEventListener('controllerchange', () => {
             if (!hadController) {
@@ -150,22 +200,11 @@ if ('serviceWorker' in navigator) {
                 return;
             }
             if (window._isApplyingAppUpdate) return;
-            if (_isPosTransactionActive()) {
+            if (_isPosTransactionActive() || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
                 window._pendingAppUpdateReload = true;
                 _showIdleUpdateBanner();
-                console.log('[SW] App update ready — deferring reload until active checkout/KOT/input completes.');
-                if (!deferredPollTimer) {
-                    deferredPollTimer = setInterval(() => {
-                        if (!window._pendingAppUpdateReload || refreshing) {
-                            clearInterval(deferredPollTimer);
-                            deferredPollTimer = null;
-                            return;
-                        }
-                        if (!_isPosTransactionActive()) {
-                            _performSafeReload();
-                        }
-                    }, 1000);
-                }
+                console.log('[SW] App update ready — deferring reload until active checkout/KOT/input completes and online.');
+                _startDeferredReloadPoll();
                 return;
             }
             _performSafeReload();
@@ -173,7 +212,16 @@ if ('serviceWorker' in navigator) {
 
         // Receive messages from SW
         navigator.serviceWorker.addEventListener('message', (event) => {
+            if (event.origin && typeof window !== 'undefined' && window.location && event.origin !== window.location.origin) {
+                return;
+            }
             if (event.data && event.data.type === 'DEPLOY_CACHE_UPDATED') {
+                const ver = _sanitizeVerToken(event.data.appVersion || event.data.version);
+                if (ver) latestSwVersion = ver;
+                const bannerMsg = typeof document !== 'undefined' ? document.getElementById('swIdleUpdateBannerMsg') : null;
+                if (bannerMsg && latestSwVersion) {
+                    bannerMsg.textContent = `Update v${latestSwVersion} ready — will apply when idle`;
+                }
                 console.log('[SW] Deploy cache updated to:', event.data.version);
             }
         });

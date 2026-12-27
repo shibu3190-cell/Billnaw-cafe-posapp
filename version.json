@@ -1,7 +1,7 @@
 {
-  "version": "4.5.10",
-  "assetVer": "3022",
-  "cacheVersion": "billnaw-pos-shell-v4.5.10",
+  "version": "4.5.11",
+  "assetVer": "3023",
+  "cacheVersion": "billnaw-pos-shell-v4.5.11",
   "requiresCleanResync": false,
-  "buildTime": "2026-12-27T19:07:25.284Z"
+  "buildTime": "2026-12-27T19:41:33.221Z"
 }

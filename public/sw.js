@@ -9,8 +9,8 @@
  * 4. All API mutations (/api/*) and Firebase/Firestore requests bypass CacheStorage completely.
  */
 
-const CACHE_VERSION = 'billnaw-pos-shell-v4.5.10';
-const ASSET_VER = '3022';
+const CACHE_VERSION = 'billnaw-pos-shell-v4.5.11';
+const ASSET_VER = '3023';
 
 // Core boot shell cached eagerly in small batches matching index.html ?v= query strings
 // so even the very first warm reload hits CacheStorage in 0ms without 304 round-trips
@@ -195,6 +195,8 @@ self.addEventListener('activate', (event) => {
           client.postMessage({
             type: 'DEPLOY_CACHE_UPDATED',
             version: CACHE_VERSION,
+            appVersion: CACHE_VERSION.replace(/^billnaw-pos-shell-v/i, ''),
+            assetVer: ASSET_VER,
             timestamp: Date.now()
           });
         });
@@ -280,7 +282,10 @@ self.addEventListener('fetch', (event) => {
         const fetchPromise = fetch(networkReq)
           .then((networkResponse) => {
             if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
-              cache.put(req, networkResponse.clone());
+              const cacheKey = isHtmlDocument
+                ? ((url.pathname === '/' || url.pathname === '/index.html') ? './index.html' : url.origin + url.pathname)
+                : req;
+              cache.put(cacheKey, networkResponse.clone());
             }
             return networkResponse;
           })
