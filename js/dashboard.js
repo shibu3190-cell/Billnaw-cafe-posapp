@@ -1623,8 +1623,14 @@ function renderSellingItemsModal() {
     if (payModeFilter !== 'all') filterTokens.push(payModeFilter);
     if (orderTypeFilter !== 'all') filterTokens.push(orderTypeFilter);
 
-    const badgeEl = document.getElementById('sellingActiveFilterBadge');
-    if (badgeEl) badgeEl.textContent = filterTokens.join(' · ');
+    const dlBtnEl = document.getElementById('sellingItemsDownloadBtn');
+    if (dlBtnEl) {
+        dlBtnEl.style.display = cashierOnly ? 'none' : 'inline-flex';
+        const filterSummaryLabel = filterTokens.join(' · ');
+        dlBtnEl.setAttribute('aria-label', `Download selling items CSV for ${filterSummaryLabel}`);
+        dlBtnEl.setAttribute('title', `Download CSV (${filterSummaryLabel})`);
+        dlBtnEl.classList.toggle('is-empty', items.length === 0);
+    }
 
     const subEl = document.getElementById('sellingItemsModalSub');
     if (subEl) {
@@ -1687,11 +1693,163 @@ function renderSellingItemsModal() {
 }
 window.renderSellingItemsModal = renderSellingItemsModal;
 
+function _csvEscapeSellingCell(val) {
+    const raw = String(val ?? '').replace(/\r\n|\r|\n/g, ' ');
+    const safe = (/^[=+\-@\t\r]/.test(raw) || /^[=+\-@]/.test(raw.trimStart())) ? `'${raw}` : raw;
+    return `"${safe.replace(/"/g, '""')}"`;
+}
+
+function buildSellingItemsCSV(items, meta = {}) {
+    const list = Array.isArray(items) ? items : [];
+    const sortBy = meta.sortBy === 'revenue' ? 'revenue' : 'qty';
+    const shopName = String(meta.shopName || 'Billnaw POS').trim() || 'Billnaw POS';
+    const filterSummary = String(meta.filterSummary || 'Today').trim();
+    const searchQuery = String(meta.searchQuery || '').trim();
+    const totalQty = list.reduce((acc, it) => acc + (Number(it.qty) || 0), 0);
+    const totalRev = list.reduce((acc, it) => acc + (Number(it.revenue) || 0), 0);
+    const shareDenominator = sortBy === 'revenue' ? (totalRev || 1) : (totalQty || 1);
+
+    const lines = [
+        [_csvEscapeSellingCell('Shop'), _csvEscapeSellingCell(shopName)].join(','),
+        [_csvEscapeSellingCell('Filter'), _csvEscapeSellingCell(filterSummary)].join(','),
+        [_csvEscapeSellingCell('Sorted By'), _csvEscapeSellingCell(sortBy === 'revenue' ? 'Price / Revenue' : 'Sold Quantity')].join(',')
+    ];
+    if (searchQuery) {
+        lines.push([_csvEscapeSellingCell('Search Query'), _csvEscapeSellingCell(searchQuery)].join(','));
+    }
+    lines.push('');
+    lines.push('Rank,Item Name,Category,Unit Price (INR),Qty Sold,Total Revenue (INR),Share (%)');
+
+    list.forEach((item, idx) => {
+        const rawQty = Number(item.qty);
+        const rawRev = Number(item.revenue);
+        const rawUnit = Number(item.unitPrice);
+        const qty = Number.isFinite(rawQty) ? rawQty : 0;
+        const rev = Number.isFinite(rawRev) ? rawRev : 0;
+        const unit = Number.isFinite(rawUnit) ? rawUnit : 0;
+        const metricVal = sortBy === 'revenue' ? rev : qty;
+        const rawPct = shareDenominator > 0 ? Math.round((metricVal / shareDenominator) * 100) : 0;
+        const sharePct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
+        lines.push([
+            idx + 1,
+            _csvEscapeSellingCell(item.name || ''),
+            _csvEscapeSellingCell(item.category || ''),
+            unit.toFixed(2),
+            qty,
+            rev.toFixed(2),
+            `${sharePct}%`
+        ].join(','));
+    });
+
+    lines.push([
+        '',
+        _csvEscapeSellingCell(`TOTAL (${list.length} items)`),
+        '""',
+        '',
+        totalQty,
+        totalRev.toFixed(2),
+        list.length > 0 ? '100%' : '0%'
+    ].join(','));
+
+    return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+window.buildSellingItemsCSV = buildSellingItemsCSV;
+
+function downloadSellingItemsReport() {
+    if (typeof isCashierTodayOnlyMode === 'function' && isCashierTodayOnlyMode()) {
+        if (typeof showToast === 'function') showToast('CSV export is restricted to Admin.', 'error');
+        return false;
+    }
+    const activeOverviewRange = _VALID_SELLING_PERIODS.includes(currentDashboardRange) ? currentDashboardRange : _sellingItemsModalPeriod;
+    const {
+        period,
+        selectedMonth,
+        customStart,
+        customEnd,
+        payModeFilter,
+        orderTypeFilter,
+        orders
+    } = _filterOrdersForSellingPeriod(activeOverviewRange);
+
+    const query = (typeof document !== 'undefined' && document.getElementById('sellingItemsSearchInput')?.value || '').trim();
+    const items = aggregateSellingItems(orders, { sortBy: _sellingItemsModalSort, query });
+    if (items.length === 0) {
+        if (typeof showToast === 'function') showToast('No selling items found in this filter to download.', 'info');
+        return false;
+    }
+
+    let rangeDesc = _SELLING_PERIOD_LABELS[period] || 'Today';
+    let rangeSlug = period || 'today';
+    if (period === 'month' && selectedMonth) {
+        rangeDesc = `Month (${selectedMonth})`;
+        rangeSlug = `month_${selectedMonth}`;
+    } else if (period === 'custom' && (customStart || customEnd)) {
+        rangeDesc = `${customStart || '...'} to ${customEnd || '...'}`;
+        rangeSlug = `custom_${customStart || 'start'}_to_${customEnd || 'end'}`;
+    } else if (period === 'today') {
+        const todayStr = (typeof getLocalISODate === 'function') ? getLocalISODate() : new Date().toISOString().slice(0, 10);
+        rangeSlug = `today_${todayStr}`;
+    }
+
+    const filterTokens = [rangeDesc];
+    const slugParts = [rangeSlug];
+    if (payModeFilter !== 'all') {
+        filterTokens.push(payModeFilter);
+        slugParts.push(payModeFilter);
+    }
+    if (orderTypeFilter !== 'all') {
+        filterTokens.push(orderTypeFilter);
+        slugParts.push(orderTypeFilter);
+    }
+
+    const shopName = (typeof shopProfile !== 'undefined' && shopProfile && shopProfile.name)
+        ? String(shopProfile.name).trim()
+        : ((typeof window !== 'undefined' && window.shopProfile && window.shopProfile.name) ? String(window.shopProfile.name).trim() : 'Billnaw POS');
+    const csvContent = buildSellingItemsCSV(items, {
+        shopName,
+        filterSummary: filterTokens.join(' · '),
+        sortBy: _sellingItemsModalSort,
+        searchQuery: query
+    });
+
+    const sanitizeSlug = (s) => String(s || '').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48);
+    const shopSlug = sanitizeSlug(shopName) || 'Billnaw';
+    const filterSlug = slugParts.map(sanitizeSlug).filter(Boolean).join('_') || 'report';
+    const filename = `${shopSlug}_SellingItems_${filterSlug}.csv`;
+
+    if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof document !== 'undefined') {
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+        const objectUrl = URL.createObjectURL(blob);
+        try {
+            const link = document.createElement('a');
+            link.href = objectUrl;
+            link.setAttribute('download', filename);
+            if (document.body && typeof document.body.appendChild === 'function') {
+                document.body.appendChild(link);
+                try {
+                    link.click();
+                } finally {
+                    document.body.removeChild(link);
+                }
+            } else if (typeof link.click === 'function') {
+                link.click();
+            }
+        } finally {
+            if (typeof URL.revokeObjectURL === 'function') {
+                setTimeout(() => { try { URL.revokeObjectURL(objectUrl); } catch (_) {} }, 1000);
+            }
+        }
+    }
+    if (typeof showToast === 'function') showToast(`Selling items CSV downloaded (${filterTokens.join(' · ')})`, 'success');
+    return { filename, count: items.length, csv: csvContent };
+}
+window.downloadSellingItemsReport = downloadSellingItemsReport;
+
 async function ensureChartJsLoaded() {
     if (window.Chart) return true;
     if (typeof loadLazyScript !== 'function') return false;
     try {
-        await loadLazyScript('js/vendor/chart.umd.min.js?v=3018');
+        await loadLazyScript('js/vendor/chart.umd.min.js?v=3019');
         return Boolean(window.Chart);
     } catch (localErr) {
         try {

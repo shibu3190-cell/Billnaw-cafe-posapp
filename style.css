@@ -1773,19 +1773,30 @@ background: var(--em-dark, #0F3D33);
 color: #FFFFFF;
 border-color: var(--em-dark, #0F3D33);
 }
-.selling-active-filter-badge {
-font-size: 11px;
-font-weight: 800;
-color: var(--em-dark, #0F3D33);
-background: var(--mint-bg, #E6F4EA);
-border: 1px solid rgba(15, 61, 51, 0.16);
-padding: 5px 10px;
-border-radius: 999px;
+.selling-download-btn {
+min-height: 40px;
+padding: 6px 12px;
+border-radius: 10px;
+border: 1.5px solid var(--em-dark, #0F3D33);
+background: var(--em-dark, #0F3D33);
+color: #FFFFFF;
+display: inline-flex;
+align-items: center;
+justify-content: center;
+gap: 6px;
+font-size: 12px;
+font-weight: 700;
+cursor: pointer;
 white-space: nowrap;
 flex-shrink: 0;
-max-width: 45vw;
-overflow: hidden;
-text-overflow: ellipsis;
+transition: background-color 0.15s ease, opacity 0.15s ease;
+}
+.selling-download-btn:hover {
+background: #145345;
+border-color: #145345;
+}
+.selling-download-btn.is-empty {
+opacity: 0.6;
 }
 .selling-page-body {
 flex: 1;
@@ -2065,6 +2076,7 @@ color: var(--muted, #64748B);
 }
 @media (max-width: 640px) {
 .selling-items-close-btn,
+.selling-download-btn,
 .selling-period-pill,
 .selling-sort-btn,
 .selling-filter-select,

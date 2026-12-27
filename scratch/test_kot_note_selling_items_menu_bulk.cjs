@@ -91,9 +91,16 @@ function makeMockEl(id = '', tag = 'div') {
     assert.strictEqual(closeBtnMatches.length, 26, `Expected exactly 26 modal-close-btn SVGs, got ${closeBtnMatches.length}`);
     assert.ok(indexHtml.includes('id="sellingItemsModal" class="modal-overlay selling-items-fullpage"'), 'sellingItemsModal must keep .modal-overlay for lock/revocation/Escape dismissal AND .selling-items-fullpage for full-viewport UI');
     assert.ok(indexHtml.includes('class="selling-items-close-btn selling-page-back-btn"'), 'sellingItemsModal must use collision-free .selling-items-close-btn');
+    assert.ok(indexHtml.includes('id="sellingItemsDownloadBtn" class="selling-download-btn"'), 'sellingItemsModal must have top-right Download button');
     assert.ok(indexHtml.includes('<option value="Khata">Khata / Udhar</option>'), 'dashPayModeFilter and sellingPayModeFilter must support Khata');
     assert.ok(indexHtml.includes('data-mode="Khata" onclick="setDashboardPaymentFilter(\'Khata\')"'), 'Executive Business Overview payment pills must include Khata');
     assert.ok(read('app.js').includes('.selling-items-close-btn'), 'app.js dismissTopModal must wire .selling-items-close-btn for Escape focus restore');
+    const rootManifest = JSON.parse(read('manifest.json'));
+    const pubManifest = JSON.parse(read('public/manifest.json'));
+    assert.strictEqual(rootManifest.start_url, '/', 'manifest.json start_url must be / to avoid Cloudflare Pages /index.html redirect bar');
+    assert.strictEqual(rootManifest.scope, '/', 'manifest.json scope must be /');
+    assert.strictEqual(rootManifest.display, 'standalone');
+    assert.deepStrictEqual(rootManifest, pubManifest, 'manifest.json and public/manifest.json must be identical');
     assert.ok(indexHtml.includes('id="kotCommentToggleBtn"'), 'kotCommentToggleBtn must exist in kotModal');
     assert.ok(indexHtml.includes('id="kotCommentWrap" class="kot-comment-wrap" style="display: none;"'), 'kotCommentWrap must start collapsed');
     assert.ok(indexHtml.includes('id="printKotNoteBox"'), 'printKotNoteBox must exist inside #print-kot');
@@ -126,7 +133,7 @@ function makeMockEl(id = '', tag = 'div') {
       sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
       navigator: {},
       console,
-      setTimeout,
+      setTimeout: (fn) => { scheduledTimers.push(fn); return scheduledTimers.length; },
       clearTimeout,
       Date,
       Math,
@@ -266,7 +273,7 @@ function makeMockEl(id = '', tag = 'div') {
     const els = {
       sellingItemsModal: makeMockEl('sellingItemsModal'),
       sellingItemsModalSub: makeMockEl('sellingItemsModalSub'),
-      sellingActiveFilterBadge: makeMockEl('sellingActiveFilterBadge'),
+      sellingItemsDownloadBtn: makeMockEl('sellingItemsDownloadBtn', 'button'),
       sellingItemsPeriodPills: { ...makeMockEl('sellingItemsPeriodPills'), querySelectorAll: () => periodBtns },
       sellingItemsSearchInput: makeMockEl('sellingItemsSearchInput', 'input'),
       sellingSortQtyBtn: makeMockEl('sellingSortQtyBtn', 'button'),
@@ -291,11 +298,26 @@ function makeMockEl(id = '', tag = 'div') {
 
     let cashierRestricted = false;
     let dashRenderCalls = 0;
+    let lastDownloadedLink = null;
+    let revokedUrls = [];
+    let scheduledTimers = [];
     const sandbox = {
       window: {},
+      shopProfile: { name: 'Amber Oak Cafe' },
+      Blob,
+      URL: {
+        createObjectURL: () => 'blob:mock-selling-csv',
+        revokeObjectURL: (u) => revokedUrls.push(u)
+      },
       document: {
         getElementById: (id) => els[id] || null,
         querySelectorAll: (sel) => (sel === '.dashPayFilterPill' ? dashPayPills : []),
+        createElement: (tag) => {
+          const el = makeMockEl('dl', tag);
+          el.click = () => { lastDownloadedLink = { href: el.href, download: el.getAttribute('download') }; };
+          return el;
+        },
+        body: { appendChild: () => {}, removeChild: () => {} },
         addEventListener: () => {}
       },
       currentDashboardRange: 'today',
@@ -327,7 +349,7 @@ function makeMockEl(id = '', tag = 'div') {
       renderDashboardAnalytics: () => { dashRenderCalls++; sandbox.renderSellingItemsModal(); },
       escapeHtml: (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[c])),
       showToast: () => {},
-      setTimeout,
+      setTimeout: (fn) => { scheduledTimers.push(fn); return scheduledTimers.length; },
       clearTimeout,
       Date,
       Math,
@@ -340,7 +362,7 @@ function makeMockEl(id = '', tag = 'div') {
     sandbox.window = sandbox;
 
     const sIdx = dashJs.indexOf('// SELLING ITEMS AGGREGATION & FULL-PAGE DRILL-DOWN');
-    const eIdx = dashJs.indexOf('window.renderSellingItemsModal = renderSellingItemsModal;') + 'window.renderSellingItemsModal = renderSellingItemsModal;'.length;
+    const eIdx = dashJs.indexOf('window.downloadSellingItemsReport = downloadSellingItemsReport;') + 'window.downloadSellingItemsReport = downloadSellingItemsReport;'.length;
     assert.ok(sIdx > 0 && eIdx > sIdx, 'Selling Items full-page subsystem must exist in js/dashboard.js');
     vm.runInNewContext(dashJs.slice(sIdx, eIdx), sandbox);
 
@@ -368,7 +390,21 @@ function makeMockEl(id = '', tag = 'div') {
     assert.strictEqual(els.dashPayModeFilter.value, 'UPI', 'Payment filter syncs back to Executive Overview');
     assert.strictEqual(els.dashOrderTypeFilter.value, 'Takeaway', 'Order Type filter syncs back to Executive Overview');
     assert.ok(els.sellingItemsModalList.innerHTML.includes('Cold Coffee') && !els.sellingItemsModalList.innerHTML.includes('Chicken Curry'), 'UPI + Takeaway filter isolates Cold Coffee');
-    assert.ok(els.sellingActiveFilterBadge.textContent.includes('UPI') && els.sellingActiveFilterBadge.textContent.includes('Takeaway'));
+    assert.ok(els.sellingItemsDownloadBtn.getAttribute('title').includes('UPI') && els.sellingItemsDownloadBtn.getAttribute('title').includes('Takeaway'), 'Download button title reflects active UPI + Takeaway filter');
+    // Test CSV download strictly as per active UPI + Takeaway filter
+    const dlRes = sandbox.downloadSellingItemsReport();
+    assert.ok(dlRes && dlRes.count === 1, 'Filtered CSV download exports strictly 1 matching item');
+    assert.ok(dlRes.filename.includes('Amber_Oak_Cafe_SellingItems_') && dlRes.filename.includes('UPI_Takeaway.csv'), `Unexpected filename: ${dlRes.filename}`);
+    assert.ok(dlRes.csv.startsWith('\uFEFF') && dlRes.csv.includes('"Cold Coffee"') && !dlRes.csv.includes('"Chicken Curry"'), 'CSV includes UTF-8 BOM and strictly filtered item');
+    assert.ok(lastDownloadedLink && lastDownloadedLink.download === dlRes.filename, 'Browser anchor download triggered with sanitized filename');
+    scheduledTimers.splice(0).forEach(fn => fn());
+    assert.ok(revokedUrls.includes('blob:mock-selling-csv'), 'Object URL must be revoked after download to avoid low-RAM leaks');
+    // Verify CSV formula-injection neutralization (=, +, -, @, leading tab) & empty filter guard
+    const injCsv = sandbox.buildSellingItemsCSV([{ name: '=SUM(A1:A2)', category: '+Attack', unitPrice: 50, qty: 1, revenue: 50 }, { name: '-Neg', category: '\tTabLead', unitPrice: 20, qty: 1, revenue: 20 }], { shopName: '@EvilShop', filterSummary: 'Today', sortBy: 'qty' });
+    assert.ok(injCsv.includes('"\'=SUM(A1:A2)"') && injCsv.includes('"\'+Attack"') && injCsv.includes('"\'-Neg"') && injCsv.includes('"\'\tTabLead"') && injCsv.includes('"\'@EvilShop"'), 'CSV export must neutralize formula injection prefixes including bare leading tab');
+    els.sellingItemsSearchInput.value = 'NON_EXISTENT_DISH_XYZ';
+    assert.strictEqual(sandbox.downloadSellingItemsReport(), false, 'Empty filtered result returns false without downloading');
+    els.sellingItemsSearchInput.value = '';
     els.sellingPayModeFilter.value = 'all';
     els.sellingOrderTypeFilter.value = 'all';
     sandbox.onSellingSecondaryFilterChanged();
@@ -419,10 +455,12 @@ function makeMockEl(id = '', tag = 'div') {
     assert.strictEqual(teaAgg.qty, 6, 'Tea qty across month should be 5 + 1');
     assert.strictEqual(teaAgg.revenue, 90, 'Null price must fall back to catalog price (5*15 + 1*15 = 90)');
 
-    // 8. Cashier RBAC locks period to Today, clamps currentDashboardRange, and hides ALL 5 non-Today pills
+    // 8. Cashier RBAC locks period to Today, clamps currentDashboardRange, hides Download button, and blocks CSV export
     cashierRestricted = true;
     sandbox.setSellingItemsPeriod('all');
     assert.strictEqual(sandbox.currentDashboardRange, 'today', 'Cashier mode clamps currentDashboardRange to today');
+    assert.strictEqual(els.sellingItemsDownloadBtn.style.display, 'none', 'Cashier mode hides Download button');
+    assert.strictEqual(sandbox.downloadSellingItemsReport(), false, 'Cashier mode blocks downloadSellingItemsReport()');
     assert.strictEqual(periodBtns[0].style.display, '');
     for (let i = 1; i < periodBtns.length; i++) {
       assert.strictEqual(periodBtns[i].style.display, 'none', `Cashier must not access ${periodBtns[i].getAttribute('data-period')} pill`);
@@ -488,7 +526,7 @@ function makeMockEl(id = '', tag = 'div') {
       renderMenuCatalogUI: () => {},
       showToast: (msg, type) => toasts.push({ msg, type }),
       confirm: () => confirmAnswer,
-      setTimeout,
+      setTimeout: (fn) => { scheduledTimers.push(fn); return scheduledTimers.length; },
       clearTimeout,
       Date,
       Set,
