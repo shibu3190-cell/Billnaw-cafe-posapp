@@ -78,8 +78,9 @@ async function test(name, fn) {
       assert.strictEqual(payload.claims.shopId, 'SHOP_RS256_01');
       assert.strictEqual(payload.claims.role, 'owner');
       assert.strictEqual(payload.claims.isOwner, true);
-      assert.strictEqual(payload.claims.email, 'owner@cafe.test');
-      assert.strictEqual(payload.claims.email_verified, true);
+      assert.strictEqual(payload.claims.shopEmail, 'owner@cafe.test');
+      assert.strictEqual(payload.claims.email, undefined, 'Reserved OIDC claim `email` must NOT be in custom token claims (causes HTTP 400)');
+      assert.strictEqual(payload.claims.email_verified, undefined, 'Reserved OIDC claim `email_verified` must NOT be in custom token claims (causes HTTP 400)');
       assert.ok(Buffer.byteLength(JSON.stringify(payload.claims), 'utf8') < 1000, 'Firebase custom claims must stay under 1000 bytes');
 
       const verified = crypto.createVerify('RSA-SHA256').update(`${hB64}.${pB64}`).verify(publicKey, sB64, 'base64url');
@@ -142,7 +143,8 @@ async function test(name, fn) {
       const payload = JSON.parse(Buffer.from(pB64, 'base64url').toString('utf8'));
       assert.strictEqual(hdr.alg, 'RS256', 'Must return RS256 Firebase custom token');
       assert.strictEqual(payload.uid, 'usr_cashier_99', 'Must preserve authenticated user UID');
-      assert.strictEqual(payload.claims.email, 'cashier@refresh.test', 'Must preserve authenticated email claim');
+      assert.strictEqual(payload.claims.shopEmail, 'cashier@refresh.test', 'Must preserve authenticated shopEmail claim');
+      assert.strictEqual(payload.claims.email, undefined, 'Must NOT include reserved OIDC email claim');
       assert.strictEqual(payload.claims.role, 'cashier', 'Cashier JWT must NOT escalate to owner in Firebase custom token');
       assert.strictEqual(payload.claims.isOwner, false, 'Cashier JWT must have isOwner === false');
 

@@ -540,37 +540,100 @@ async function test(name, fn) {
     assert.ok(escDefault.includes('&am=350.00'), 'ESC/POS omitted qrMode must default to dynamic');
   });
 
-  await test('TABLE-SEL-01: selectTable strictly selects 1 table, ignores unset checkoutModal style.display, flushes pending persist, and clears stale .selected cards', () => {
+  await test('TABLE-SEL-01: selectTable & syncTableUI enforce strict single-table selection, safe checkoutModal guard, flush pending persist, and effective table count parity', () => {
+    const startEff = posJs.indexOf('function getEffectiveTableCount()');
+    const endEff = posJs.indexOf('window.getEffectiveTableCount = getEffectiveTableCount;') + 'window.getEffectiveTableCount = getEffectiveTableCount;'.length;
+    const startSync = posJs.indexOf('function syncTableUI()');
+    const endSync = posJs.indexOf('window.syncTableUI = syncTableUI;') + 'window.syncTableUI = syncTableUI;'.length;
     const startSel = posJs.indexOf('function selectTable(num)');
     const endSel = posJs.indexOf('window.selectTable = selectTable;') + 'window.selectTable = selectTable;'.length;
-    assert.ok(startSel > 0 && endSel > startSel, 'selectTable must exist in js/pos.js');
-    assert.ok(posJs.includes("checkoutModal.style.display === 'flex' || checkoutModal.style.display === 'block'"), 'selectTable must only treat checkoutModal as open when flex/block');
-    assert.ok(posJs.includes("document.querySelectorAll('#tableGridUI .table-btn[id^=\"table-btn-\"]')"), 'syncTableUI must enforce single .selected card on #tableGridUI');
+    assert.ok(startEff > 0 && startSync > 0 && startSel > 0);
 
-    let transferred = false;
-    let flushed = false;
-    let synced = false;
+    const makeBtn = (id, initialClasses = []) => {
+      const set = new Set(initialClasses);
+      return {
+        id,
+        get className() { return Array.from(set).join(' '); },
+        set className(v) { set.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach(c => set.add(c)); },
+        classList: {
+          add: (c) => set.add(c),
+          remove: (c) => set.delete(c),
+          contains: (c) => set.has(c)
+        },
+        querySelector: () => null,
+        appendChild: () => {}
+      };
+    };
+
+    const posBtns = [1, 2, 3, 4, 5, 6, 7].map(i => makeBtn(`table-btn-${i}`, ['table-btn', 'empty', ...(i === 2 || i === 6 ? ['selected'] : [])]));
+    const viewBtns = [1, 2, 3, 4, 5, 6, 7].map(i => makeBtn(`tables-view-btn-${i}`, ['table-btn', 'table-view-card', ...(i === 2 || i === 7 ? ['selected'] : [])]));
+    const checkoutEl = { style: { display: '' } };
+    const statsEl = { innerHTML: '' };
+    let transferredTo = null;
+    let flushCount = 0;
+
     const sb = {
       window: {},
-      parseInt, Number, Boolean,
+      parseInt, Number, Boolean, Math, Object, Array, String, isNaN,
       activeTable: 2,
-      document: {
-        getElementById: (id) => (id === 'checkoutModal' ? { style: { display: '' } } : null)
+      shopProfile: { tableCount: 5 },
+      tablesInfo: {
+        1: { items: [], status: 'empty' },
+        2: { items: [], status: 'empty' },
+        7: { items: [{ id: 'm1', name: 'Tea', qty: 1, price: 20 }], status: 'occupied' }
       },
-      onCheckoutTableSelect: () => { transferred = true; },
-      flushDebouncedTablePersist: () => { flushed = true; },
-      syncTableUI: () => { synced = true; },
+      document: {
+        getElementById: (id) => {
+          if (id === 'checkoutModal') return checkoutEl;
+          if (id === 'tableStatsSummary') return statsEl;
+          const m = /^table-btn-(\d+)$/.exec(id);
+          if (m) return posBtns[Number(m[1]) - 1] || null;
+          return null;
+        },
+        querySelectorAll: (sel) => {
+          if (sel.includes('#tableGridUI')) return posBtns;
+          if (sel.includes('#tablesViewGridUI')) return viewBtns;
+          return [];
+        },
+        createElement: () => ({ className: '', innerText: '' })
+      },
+      getTableVisualState: (i, tInfo) => ({ classes: tInfo?.items?.length ? 'table-btn occupied' : 'table-btn empty', statusTag: tInfo?.items?.length ? '1m' : 'VACANT' }),
+      getTableName: (n) => `T${n}`,
+      onCheckoutTableSelect: (n) => { transferredTo = n; },
+      flushDebouncedTablePersist: () => { flushCount++; },
       updateCartUI: () => {},
       syncMenuUIQuantities: () => {}
     };
     sb.window = sb;
-    vm.runInNewContext(posJs.slice(startSel, endSel), sb);
+    vm.runInNewContext(
+      posJs.slice(startEff, endEff) + '\n' + posJs.slice(startSync, endSync) + '\n' + posJs.slice(startSel, endSel),
+      sb
+    );
 
+    // 1. Effective table count scales above configured 5 to include occupied Table 7
+    assert.strictEqual(sb.getEffectiveTableCount(), 7);
+
+    // 2. Empty checkoutModal.style.display must NEVER trigger accidental transfer; string '1' coerced to 1; flushes persist
     sb.selectTable('1');
-    assert.strictEqual(transferred, false, 'Empty checkoutModal.style.display must NEVER trigger accidental table transfer');
-    assert.strictEqual(flushed, true, 'Switching table must flush pending debounced table persist');
-    assert.strictEqual(sb.activeTable, 1, 'String table id must be coerced to strict number 1');
-    assert.strictEqual(synced, true);
+    assert.strictEqual(transferredTo, null);
+    assert.strictEqual(flushCount, 1);
+    assert.strictEqual(sb.activeTable, 1);
+    assert.deepStrictEqual(posBtns.filter(b => b.classList.contains('selected')).map(b => b.id), ['table-btn-1'], 'Strictly 1 button selected in #tableGridUI');
+    assert.deepStrictEqual(viewBtns.filter(b => b.classList.contains('selected')).map(b => b.id), ['tables-view-btn-1'], 'Strictly 1 card selected in #tablesViewGridUI');
+    assert.ok(statsEl.innerHTML.includes('<strong>1</strong> Active') && statsEl.innerHTML.includes('<strong>6</strong> Vacant'));
+
+    // 3. Same-table tap skips redundant flush; invalid table numbers ignored
+    sb.selectTable('1');
+    assert.strictEqual(flushCount, 1);
+    sb.selectTable(0);
+    sb.selectTable(-3);
+    sb.selectTable('abc');
+    assert.strictEqual(sb.activeTable, 1);
+
+    // 4. Open checkoutModal ('flex') legitimately routes to onCheckoutTableSelect
+    checkoutEl.style.display = 'flex';
+    sb.selectTable('3');
+    assert.strictEqual(transferredTo, 3);
   });
 
   console.log('\n====================================================================');

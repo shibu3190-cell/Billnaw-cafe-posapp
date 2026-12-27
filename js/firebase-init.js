@@ -228,7 +228,7 @@ async function initFirebaseFromBackend() {
                 }
             } catch (err) {
                 _recordFirebaseTokenBackoff();
-                console.debug('[Firebase Auth] RS256 custom token hydration skipped:', err?.message || err);
+                console.warn('[Firebase Auth] RS256 custom token sign-in skipped:', err?.code || err?.message || err);
             } finally {
                 _firebaseTokenHydrationInFlight = null;
             }

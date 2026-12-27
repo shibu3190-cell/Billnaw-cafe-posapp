@@ -1181,9 +1181,11 @@ export function createFirebaseCustomToken(payload = {}) {
     role: normRoleLower,
     isOwner: isOwnerOrAdmin
   };
+  // Firebase Identity Toolkit strictly forbids reserved OIDC claims (`email`, `email_verified`, etc.)
+  // inside custom token `claims` (returns HTTP 400 INVALID_CUSTOM_TOKEN). Store non-reserved `shopEmail` instead;
+  // firestore.rules already authorizes via tenantId/storeCode + role/isOwner claims.
   if (cleanEmail) {
-    customClaims.email = cleanEmail;
-    customClaims.email_verified = true;
+    customClaims.shopEmail = cleanEmail;
   }
 
   const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');

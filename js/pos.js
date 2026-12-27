@@ -123,12 +123,27 @@ function checkAndRolloverStaleTables(options = {}) {
 }
 window.checkAndRolloverStaleTables = checkAndRolloverStaleTables;
 
+function getEffectiveTableCount() {
+    const configuredTables = Math.max(1, parseInt((typeof shopProfile !== 'undefined' && shopProfile?.tableCount) || 5, 10));
+    let highestActiveTable = configuredTables;
+    if (typeof tablesInfo === 'object' && tablesInfo) {
+        Object.keys(tablesInfo).forEach(k => {
+            const num = parseInt(k, 10);
+            if (!isNaN(num) && tablesInfo[num]?.items?.length > 0 && num > highestActiveTable) {
+                highestActiveTable = num;
+            }
+        });
+    }
+    return highestActiveTable;
+}
+window.getEffectiveTableCount = getEffectiveTableCount;
+
 function renderTables() {
     checkAndRolloverStaleTables();
     const grid = document.getElementById('tableGridUI');
     if (!grid) return;
     grid.innerHTML = '';
-    const totalTables = shopProfile.tableCount || 5;
+    const totalTables = getEffectiveTableCount();
 
     const tablesWrapper = document.getElementById('tablesWrapper');
     if (tablesWrapper) {
@@ -221,17 +236,7 @@ function renderTablesView(filter) {
     
     // Strictly scale table count to what the shop selected in settings (default 5)
     // Also include any active tables with orders beyond configured count to prevent orphaned orders
-    const configuredTables = Math.max(1, parseInt((typeof shopProfile !== 'undefined' && shopProfile?.tableCount) || 5, 10));
-    let highestActiveTable = configuredTables;
-    if (typeof tablesInfo === 'object' && tablesInfo) {
-        Object.keys(tablesInfo).forEach(k => {
-            const num = parseInt(k, 10);
-            if (!isNaN(num) && tablesInfo[num]?.items?.length > 0 && num > highestActiveTable) {
-                highestActiveTable = num;
-            }
-        });
-    }
-    const totalTables = highestActiveTable;
+    const totalTables = getEffectiveTableCount();
     
     let occupiedCount = 0;
     let readyBillingCount = 0;
@@ -548,16 +553,7 @@ function switchTablesFloor(floor, btnEl) {
 window.switchTablesFloor = switchTablesFloor;
 
 function syncTableUI() {
-    const configuredTables = Math.max(1, parseInt((typeof shopProfile !== 'undefined' && shopProfile?.tableCount) || 5, 10));
-    let totalTables = configuredTables;
-    if (typeof tablesInfo === 'object' && tablesInfo) {
-        Object.keys(tablesInfo).forEach(k => {
-            const num = parseInt(k, 10);
-            if (!isNaN(num) && tablesInfo[num]?.items?.length > 0 && num > totalTables) {
-                totalTables = num;
-            }
-        });
-    }
+    const totalTables = getEffectiveTableCount();
     const activeNum = Number(activeTable) || 1;
     let occupiedCount = 0;
 
@@ -2945,17 +2941,7 @@ window.toggleCheckoutTablePicker = toggleCheckoutTablePicker;
 function renderCheckoutTablePicker() {
     const grid = document.getElementById('checkoutTablePickerGrid');
     if (!grid) return;
-    const configuredTables = Math.max(1, parseInt((typeof shopProfile !== 'undefined' && shopProfile?.tableCount) || 5, 10));
-    let highestActiveTable = configuredTables;
-    if (typeof tablesInfo === 'object' && tablesInfo) {
-        Object.keys(tablesInfo).forEach(k => {
-            const num = parseInt(k, 10);
-            if (!isNaN(num) && tablesInfo[num]?.items?.length > 0 && num > highestActiveTable) {
-                highestActiveTable = num;
-            }
-        });
-    }
-    const totalTables = highestActiveTable;
+    const totalTables = getEffectiveTableCount();
     let html = '';
     for (let i = 1; i <= totalTables; i++) {
         const tInfo = (typeof tablesInfo !== 'undefined') ? tablesInfo[i] : null;
