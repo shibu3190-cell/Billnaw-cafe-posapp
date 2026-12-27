@@ -540,6 +540,39 @@ async function test(name, fn) {
     assert.ok(escDefault.includes('&am=350.00'), 'ESC/POS omitted qrMode must default to dynamic');
   });
 
+  await test('TABLE-SEL-01: selectTable strictly selects 1 table, ignores unset checkoutModal style.display, flushes pending persist, and clears stale .selected cards', () => {
+    const startSel = posJs.indexOf('function selectTable(num)');
+    const endSel = posJs.indexOf('window.selectTable = selectTable;') + 'window.selectTable = selectTable;'.length;
+    assert.ok(startSel > 0 && endSel > startSel, 'selectTable must exist in js/pos.js');
+    assert.ok(posJs.includes("checkoutModal.style.display === 'flex' || checkoutModal.style.display === 'block'"), 'selectTable must only treat checkoutModal as open when flex/block');
+    assert.ok(posJs.includes("document.querySelectorAll('#tableGridUI .table-btn[id^=\"table-btn-\"]')"), 'syncTableUI must enforce single .selected card on #tableGridUI');
+
+    let transferred = false;
+    let flushed = false;
+    let synced = false;
+    const sb = {
+      window: {},
+      parseInt, Number, Boolean,
+      activeTable: 2,
+      document: {
+        getElementById: (id) => (id === 'checkoutModal' ? { style: { display: '' } } : null)
+      },
+      onCheckoutTableSelect: () => { transferred = true; },
+      flushDebouncedTablePersist: () => { flushed = true; },
+      syncTableUI: () => { synced = true; },
+      updateCartUI: () => {},
+      syncMenuUIQuantities: () => {}
+    };
+    sb.window = sb;
+    vm.runInNewContext(posJs.slice(startSel, endSel), sb);
+
+    sb.selectTable('1');
+    assert.strictEqual(transferred, false, 'Empty checkoutModal.style.display must NEVER trigger accidental table transfer');
+    assert.strictEqual(flushed, true, 'Switching table must flush pending debounced table persist');
+    assert.strictEqual(sb.activeTable, 1, 'String table id must be coerced to strict number 1');
+    assert.strictEqual(synced, true);
+  });
+
   console.log('\n====================================================================');
   console.log(`📊 CHECKOUT / RBAC / KOT RELAY SUITE: ${passed} Passed, ${failed} Failed`);
   console.log('====================================================================\n');

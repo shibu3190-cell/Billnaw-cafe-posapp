@@ -150,6 +150,7 @@ function renderTables() {
         posActiveBadge.innerText = getTableName(activeTable);
     }
 
+    const activeNum = Number(activeTable) || 1;
     const tableButtonsHtml = [];
     for (let i = 1; i <= totalTables; i++) {
         const tInfo = tablesInfo[i];
@@ -158,7 +159,7 @@ function renderTables() {
         const vState = getTableVisualState(i, tInfo);
         let classes = vState.classes;
         const statusTag = vState.statusTag;
-        if (i === activeTable) classes += ' selected';
+        if (i === activeNum) classes += ' selected';
         
         const itemCount = hasItems 
             ? tInfo.items.reduce((s, it) => s + (Number(it?.qty) || 0), 0) 
@@ -284,7 +285,7 @@ function renderTablesView(filter) {
         classes = vState.classes + ' table-view-card';
         statusTag = vState.statusTag;
         
-        if (i === activeTable) classes += ' selected';
+        if (i === (Number(activeTable) || 1)) classes += ' selected';
         
         // Filter logic
         if (currentFilter === 'occupied' && !hasItems) continue;
@@ -316,21 +317,25 @@ function renderTablesView(filter) {
 window.renderTablesView = renderTablesView;
 
 function selectTableInTableView(num) {
-    const wasAlreadySelected = (typeof activeTable !== 'undefined' && activeTable === num);
-    const tInfo = (typeof tablesInfo !== 'undefined') ? tablesInfo[num] : null;
+    const targetNum = parseInt(num, 10);
+    if (!Number.isFinite(targetNum) || targetNum < 1) return;
+    const wasAlreadySelected = (typeof activeTable !== 'undefined' && Number(activeTable) === targetNum);
+    const tInfo = (typeof tablesInfo !== 'undefined') ? tablesInfo[targetNum] : null;
     const hasItems = tInfo && Array.isArray(tInfo.items) && tInfo.items.length > 0;
 
     if (typeof selectTable === 'function') {
-        selectTable(num);
+        selectTable(targetNum);
     } else {
-        activeTable = num;
+        activeTable = targetNum;
+        window.activeTable = targetNum;
     }
     
-    // Highlight selected card on grid
+    // Guarantee strictly 1 selected card on grid
+    const activeNum = Number(activeTable) || 1;
     const allCards = document.querySelectorAll('.table-view-card[id^="tables-view-btn-"]');
     allCards.forEach(btn => {
         const idNum = parseInt(btn.id.replace('tables-view-btn-', ''), 10);
-        if (idNum === activeTable) btn.classList.add('selected');
+        if (idNum === activeNum) btn.classList.add('selected');
         else btn.classList.remove('selected');
     });
     
@@ -543,7 +548,17 @@ function switchTablesFloor(floor, btnEl) {
 window.switchTablesFloor = switchTablesFloor;
 
 function syncTableUI() {
-    const totalTables = shopProfile.tableCount || 5;
+    const configuredTables = Math.max(1, parseInt((typeof shopProfile !== 'undefined' && shopProfile?.tableCount) || 5, 10));
+    let totalTables = configuredTables;
+    if (typeof tablesInfo === 'object' && tablesInfo) {
+        Object.keys(tablesInfo).forEach(k => {
+            const num = parseInt(k, 10);
+            if (!isNaN(num) && tablesInfo[num]?.items?.length > 0 && num > totalTables) {
+                totalTables = num;
+            }
+        });
+    }
+    const activeNum = Number(activeTable) || 1;
     let occupiedCount = 0;
 
     const tablesWrapper = document.getElementById('tablesWrapper');
@@ -561,7 +576,7 @@ function syncTableUI() {
             const vState = getTableVisualState(i, tInfo);
             let classes = vState.classes;
             const statusTag = vState.statusTag;
-            if (i === activeTable) classes += ' selected';
+            if (i === activeNum) classes += ' selected';
             if (tBtn.className !== classes) tBtn.className = classes;
 
             // Status tag & T-code updates
@@ -592,6 +607,19 @@ function syncTableUI() {
                 existingBadge.remove();
             }
         }
+    }
+
+    // Defensive single-selection invariant: clear stale .selected on any extra rendered table buttons
+    if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+        document.querySelectorAll('#tableGridUI .table-btn[id^="table-btn-"]').forEach(btn => {
+            const idNum = parseInt(btn.id.replace('table-btn-', ''), 10);
+            if (idNum !== activeNum) btn.classList.remove('selected');
+        });
+        document.querySelectorAll('#tablesViewGridUI .table-view-card[id^="tables-view-btn-"]').forEach(btn => {
+            const idNum = parseInt(btn.id.replace('tables-view-btn-', ''), 10);
+            if (idNum === activeNum) btn.classList.add('selected');
+            else btn.classList.remove('selected');
+        });
     }
 
     const statsEl = document.getElementById('tableStatsSummary');
@@ -676,13 +704,23 @@ function triggerSmartMenuUpload() {
 window.triggerSmartMenuUpload = triggerSmartMenuUpload;
 
 function selectTable(num) { 
+    const targetNum = parseInt(num, 10);
+    if (!Number.isFinite(targetNum) || targetNum < 1) return;
     const checkoutModal = document.getElementById('checkoutModal');
-    if (checkoutModal && checkoutModal.style.display !== 'none' && typeof onCheckoutTableSelect === 'function') {
-        onCheckoutTableSelect(num);
+    const isCheckoutVisible = Boolean(
+        checkoutModal &&
+        checkoutModal.style &&
+        (checkoutModal.style.display === 'flex' || checkoutModal.style.display === 'block')
+    );
+    if (isCheckoutVisible && typeof onCheckoutTableSelect === 'function') {
+        onCheckoutTableSelect(targetNum);
         return;
     }
-    activeTable = num;
-    window.activeTable = num;
+    if (targetNum !== Number(activeTable) && typeof flushDebouncedTablePersist === 'function') {
+        flushDebouncedTablePersist();
+    }
+    activeTable = targetNum;
+    window.activeTable = targetNum;
     syncTableUI(); 
     updateCartUI(); 
     if (typeof syncMenuUIQuantities === 'function') syncMenuUIQuantities(); 
