@@ -315,29 +315,49 @@ document.addEventListener('click', function(e) {
                 }
             } catch (e) {}
 
+            const sentStaffToken = headers.get('x-staff-token') || null;
             const modifiedInit = { ...init, headers };
 
             try {
                 let response = await originalFetch(input, modifiedInit);
 
                 // Automatically capture rolling refreshed shop & staff tokens from server
-                // Guard against post-logout/lock race and NEVER overwrite base staff token from elevatedMenu lane!
+                // Guard against cross-account / post-logout race by verifying current stored token matches the outgoing token!
                 const refreshedToken = response.headers ? response.headers.get('x-refreshed-token') : null;
                 if (refreshedToken && refreshedToken.length > 20) {
                     try {
-                        if (localStorage.getItem('billnaw_auth_token')) {
+                        const currentTok = localStorage.getItem('billnaw_auth_token');
+                        if (currentTok && token && currentTok === token) {
                             localStorage.setItem('billnaw_auth_token', refreshedToken);
+                            try {
+                                if (typeof sessionStorage !== 'undefined') {
+                                    sessionStorage.setItem('billnaw_auth_token', refreshedToken);
+                                }
+                            } catch (_) {}
+                            const rawSess = localStorage.getItem('billnaw_shop_session');
+                            if (rawSess) {
+                                try {
+                                    const parsedSess = JSON.parse(rawSess);
+                                    if (parsedSess && typeof parsedSess === 'object' && (!parsedSess.token || parsedSess.token === token)) {
+                                        parsedSess.token = refreshedToken;
+                                        localStorage.setItem('billnaw_shop_session', JSON.stringify(parsedSess));
+                                    }
+                                } catch (_) {}
+                            }
                         }
                     } catch (e) {}
                 }
                 const refreshedStaffToken = response.headers ? response.headers.get('x-refreshed-staff-token') : null;
                 if (refreshedStaffToken && refreshedStaffToken.length > 20 && !usedElevatedStaffLane) {
                     try {
-                        if (localStorage.getItem('billnaw_staff_token')) {
+                        const currentStaffTok = localStorage.getItem('billnaw_staff_token');
+                        if (currentStaffTok && (!sentStaffToken || currentStaffTok === sentStaffToken)) {
                             localStorage.setItem('billnaw_staff_token', refreshedStaffToken);
-                            if (typeof sessionStorage !== 'undefined') {
-                                sessionStorage.setItem('billnaw_staff_token', refreshedStaffToken);
-                            }
+                            try {
+                                if (typeof sessionStorage !== 'undefined') {
+                                    sessionStorage.setItem('billnaw_staff_token', refreshedStaffToken);
+                                }
+                            } catch (_) {}
                             localStorage.setItem('billnaw_pin_verified_at', String(Date.now()));
                         }
                     } catch (e) {}
@@ -10793,15 +10813,71 @@ async function runPendingCleanUpgradeResync() {
     }
 
     try {
-        const res = await fetch('/api/sync/store-data?storeCode=' + encodeURIComponent(storeCode) + '&fresh=' + Date.now(), {
+        const resyncUrl = '/api/sync/store-data?storeCode=' + encodeURIComponent(storeCode) + '&fresh=' + Date.now();
+        let res = await fetch(resyncUrl, {
             headers: {
                 'Authorization': `Bearer ${activeToken}`,
                 'Cache-Control': 'no-cache'
             }
         });
 
+        const fatalShopReasons = new Set(['SESSION_REVOKED', 'TENANT_MISMATCH', 'DEVICE_REVOKED', 'TOKEN_REVOKED']);
+        if (res.status === 401 && res.headers && res.headers.get('x-staff-token-invalid') === '1') {
+            let firstReason = '';
+            try {
+                const errJson = await res.clone().json().catch(() => null);
+                firstReason = String(errJson?.reason || '').trim().toUpperCase();
+            } catch (_) {}
+            if (!fatalShopReasons.has(firstReason)) {
+                // Expired 24h staff PIN token: clear stale staff tokens and retry clean shop resync ONCE without x-staff-token
+                // so staffList/menu/tables still hydrate cleanly after applyAppUpdate(), then lock cleanly to PIN pad.
+                if (typeof clearSignedStaffTokens === 'function') {
+                    clearSignedStaffTokens('all');
+                }
+                try {
+                    localStorage.removeItem('billnaw_staff_token');
+                    localStorage.removeItem('billnaw_pin_verified_at');
+                    localStorage.removeItem('billnaw_last_staff_id');
+                    if (typeof sessionStorage !== 'undefined') {
+                        sessionStorage.removeItem('billnaw_staff_token');
+                        sessionStorage.removeItem('billnaw_elevated_staff_token');
+                    }
+                } catch (_) {}
+                res = await fetch(resyncUrl, {
+                    headers: {
+                        'Authorization': `Bearer ${activeToken}`,
+                        'Cache-Control': 'no-cache'
+                    }
+                });
+            }
+        }
+
         if (res.status === 401 || res.status === 403) {
-            // Session expired or revoked on backend: wipe ALL stale tenant caches & prompt secure Login (not Signup)
+            const isStaffTokenRejected = Boolean(res.headers && res.headers.get('x-staff-token-invalid') === '1');
+            let rejectReason = '';
+            try {
+                const errJson = await res.clone().json().catch(() => null);
+                rejectReason = String(errJson?.reason || '').trim().toUpperCase();
+            } catch (_) {}
+
+            // Never wipe the shop login if only the 24h staff PIN token expired or a non-fatal role 403 occurred
+            if (res.status === 401 && isStaffTokenRejected && !fatalShopReasons.has(rejectReason)) {
+                if (typeof window.hideCloudSyncOverlay === 'function') window.hideCloudSyncOverlay(true);
+                if (typeof lockTerminal === 'function') lockTerminal(false);
+                return { resynced: false, reason: 'staff_token_invalid' };
+            }
+
+            const shouldWipeShopSession = res.status === 401 || fatalShopReasons.has(rejectReason);
+            if (!shouldWipeShopSession) {
+                try { localStorage.removeItem('billnaw_pending_clean_resync'); } catch (_) {}
+                if (typeof window.hideCloudSyncOverlay === 'function') window.hideCloudSyncOverlay(true);
+                if (typeof showToast === 'function') {
+                    showToast('Upgrade sync restricted for current role. Sign in with Manager/Admin PIN if needed.', 'warning');
+                }
+                return { resynced: false, reason: 'role_forbidden' };
+            }
+
+            // Shop JWT expired or revoked on backend: wipe stale tenant caches & prompt secure Login (not Signup)
             try {
                 localStorage.removeItem('billnaw_pending_clean_resync');
                 if (typeof window !== 'undefined' && typeof window.clearAllTenantLocalData === 'function') {
@@ -10874,6 +10950,8 @@ async function runPendingCleanUpgradeResync() {
                 window.showStaffProfileSelector((window.shopProfile && window.shopProfile.name) || '');
             } else if (typeof window.lockTerminal === 'function') {
                 window.lockTerminal(false);
+            } else if (typeof lockTerminal === 'function') {
+                lockTerminal(false);
             }
         }
         if (typeof showToast === 'function') {

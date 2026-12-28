@@ -1146,7 +1146,7 @@ loadAuthStoreFromDisk();
 const OTP_COOLDOWN_SECONDS = 60;
 const OTP_TTL_SECONDS = 600; // 10 minutes
 const OTP_MAX_ATTEMPTS = 3;
-const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
+const SESSION_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days (with 21-day sliding auto-refresh)
 
 /**
  * Normalizes email by trimming whitespace and converting to lowercase.
@@ -1266,7 +1266,7 @@ export function getAuthTokenSecret() {
 export function createSignedAuthToken(payload = {}) {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
   const now = Math.floor(Date.now() / 1000);
-  const ttlSeconds = typeof payload.ttlSeconds === 'number' ? payload.ttlSeconds : (30 * 24 * 3600); // 30 days default
+  const ttlSeconds = typeof payload.ttlSeconds === 'number' ? payload.ttlSeconds : SESSION_TTL_SECONDS; // 90 days default
   const cleanStoreCode = String(payload.storeCode || '').trim().toUpperCase();
   const cleanEmail = normalizeEmail(payload.email || '');
 
@@ -1279,6 +1279,7 @@ export function createSignedAuthToken(payload = {}) {
     iss: 'billnaw-auth-service',
     sub: payload.uid || cleanEmail || cleanStoreCode,
     aud: CONFIG?.firebase?.projectId || 'abhi-pro-cafe-pos',
+    auth_time: (typeof payload.auth_time === 'number' && Number.isFinite(payload.auth_time) && payload.auth_time > 0) ? payload.auth_time : now,
     iat: now,
     exp: now + ttlSeconds
   };
@@ -1431,7 +1432,7 @@ export function markJwtTokenRevoked(rawToken) {
   let token = rawToken.trim();
   if (token.toLowerCase().startsWith('bearer ')) token = token.slice(7).trim();
   if (token.split('.').length !== 3) return false;
-  let expMs = Date.now() + 30 * 86400000;
+  let expMs = Date.now() + SESSION_TTL_SECONDS * 1000;
   try {
     const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
     if (payload?.exp && typeof payload.exp === 'number') {
@@ -3657,7 +3658,8 @@ export function resolveEffectiveStoreCode(ctx, {
 /**
  * Authoritative shared Express + Netlify Tenant Authentication & RBAC Guard.
  */
-export const SLIDING_SHOP_REFRESH_WINDOW_SEC = 7 * 24 * 3600; // Refresh 30d shop JWT when < 7 days remain
+export const SLIDING_SHOP_REFRESH_WINDOW_SEC = 21 * 24 * 3600; // Refresh 90d shop JWT when < 21 days remain (also upgrades legacy 30d JWTs seamlessly)
+export const MAX_SHOP_SESSION_LIFETIME_SEC = 365 * 24 * 3600;  // Absolute max lifetime (1 year from initial auth_time) for sliding refresh
 export const SLIDING_STAFF_REFRESH_WINDOW_SEC = 6 * 3600;     // Refresh 24h staff JWT when < 6 hours remain
 
 /**
@@ -3681,12 +3683,15 @@ export function computeSlidingTokenRefreshes(reqOrEvent, authResult, storeCode) 
   let refreshedToken = authResult.refreshedToken || null;
   if (!refreshedToken && ctx.token) {
     const shopJwtCheck = verifySignedAuthToken(ctx.token);
-    if (shopJwtCheck.valid && shopJwtCheck.payload?.exp && (shopJwtCheck.payload.exp - nowEpochSec) < SLIDING_SHOP_REFRESH_WINDOW_SEC) {
+    const originAuthTime = Number(shopJwtCheck.payload?.auth_time || shopJwtCheck.payload?.iat || nowEpochSec);
+    const withinAbsoluteCap = (nowEpochSec - originAuthTime) < MAX_SHOP_SESSION_LIFETIME_SEC;
+    if (shopJwtCheck.valid && withinAbsoluteCap && shopJwtCheck.payload?.exp && (shopJwtCheck.payload.exp - nowEpochSec) < SLIDING_SHOP_REFRESH_WINDOW_SEC) {
       refreshedToken = createSignedAuthToken({
         uid: shopJwtCheck.payload.uid || authResult.user?.uid,
         email: shopJwtCheck.payload.email || authResult.user?.email || '',
         storeCode: authStore,
-        role: primaryRole
+        role: primaryRole,
+        auth_time: originAuthTime
       });
     }
   }
@@ -3875,7 +3880,7 @@ export function enforceTenantRbac(reqOrEvent, {
     }
   }
 
-  // 6. Sliding token refresh: seamlessly renew expiring valid shop (<7d) & non-elevated staff (<6h) JWTs
+  // 6. Sliding token refresh: seamlessly renew expiring valid shop (<21d, capped at 1y auth_time) & non-elevated staff (<6h) JWTs
   // Never refresh on logout/revoke (skipTokenRefresh), never refresh empty-storeCode tokens,
   // and NEVER sliding-refresh temporary elevatedMenu or elevatedVoid tokens!
   const nowEpochSec = Math.floor(Date.now() / 1000);
@@ -3883,12 +3888,15 @@ export function enforceTenantRbac(reqOrEvent, {
   let refreshedToken = skipTokenRefresh ? null : (authResult.refreshedToken || null);
   if (canRefreshTenantToken && !refreshedToken && ctx.token) {
     const shopJwtCheck = verifySignedAuthToken(ctx.token);
-    if (shopJwtCheck.valid && shopJwtCheck.payload?.exp && (shopJwtCheck.payload.exp - nowEpochSec) < SLIDING_SHOP_REFRESH_WINDOW_SEC) {
+    const originAuthTime = Number(shopJwtCheck.payload?.auth_time || shopJwtCheck.payload?.iat || nowEpochSec);
+    const withinAbsoluteCap = (nowEpochSec - originAuthTime) < MAX_SHOP_SESSION_LIFETIME_SEC;
+    if (shopJwtCheck.valid && withinAbsoluteCap && shopJwtCheck.payload?.exp && (shopJwtCheck.payload.exp - nowEpochSec) < SLIDING_SHOP_REFRESH_WINDOW_SEC) {
       refreshedToken = createSignedAuthToken({
         uid: shopJwtCheck.payload.uid || authResult.user?.uid,
         email: shopJwtCheck.payload.email || authResult.user?.email || '',
         storeCode: authStore,
-        role: primaryRole
+        role: primaryRole,
+        auth_time: originAuthTime
       });
     }
   }

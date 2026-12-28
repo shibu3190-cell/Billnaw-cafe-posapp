@@ -1921,11 +1921,22 @@
             const active = (typeof currentStaff !== 'undefined' && currentStaff) ? currentStaff : (typeof window !== 'undefined' ? window.currentStaff : null);
             const normRole = active && active.role ? (typeof normalizeRole === 'function' ? normalizeRole(active.role) : active.role) : '';
             if (active && normRole && normRole !== 'Admin') {
-                if (typeof showToast === 'function') showToast('Only Store Admin can sign out of the Cloud Shop account. Use Lock Terminal / Logout Staff instead.', 'warning');
+                if (typeof showToast === 'function') showToast('Only Store Admin can sign out of the Cloud Shop account. Use Lock Terminal / Switch Staff instead.', 'warning');
                 return false;
             }
         }
-        const activeToken = localStorage.getItem('billnaw_auth_token') || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_auth_token') : null);
+        let activeToken = localStorage.getItem('billnaw_auth_token') || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_auth_token') : null);
+        if (!activeToken) {
+            try {
+                const rawShopSess = localStorage.getItem('billnaw_shop_session');
+                if (rawShopSess) {
+                    const parsedShopSess = JSON.parse(rawShopSess);
+                    if (parsedShopSess && typeof parsedShopSess.token === 'string' && parsedShopSess.token.trim()) {
+                        activeToken = parsedShopSess.token.trim();
+                    }
+                }
+            } catch (_) {}
+        }
         const activeEmail = localStorage.getItem('billnaw_auth_email') || (document.getElementById('shopAuthEmail') ? document.getElementById('shopAuthEmail').value.trim() : '');
 
         // 1. Unsubscribe real-time Firestore listeners & stop heartbeats immediately
@@ -1945,9 +1956,9 @@
             try { window.stopStaffPresenceHeartbeat(); } catch (e) {}
         }
 
-        // 2. Invalidate session on backend (bounded await so redirect does not cancel request)
+        // 2. Invalidate session on backend only when an active shop token is present (avoids spurious 401 noise)
         try {
-            if (typeof fetch === 'function') {
+            if (activeToken && typeof fetch === 'function') {
                 const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
                 const timer = controller ? setTimeout(() => controller.abort(), 1500) : null;
                 await fetch('/api/auth/logout', {
@@ -1956,7 +1967,7 @@
                     signal: controller ? controller.signal : undefined,
                     headers: {
                         'Content-Type': 'application/json',
-                        ...(activeToken ? { 'Authorization': `Bearer ${activeToken}` } : {})
+                        'Authorization': `Bearer ${activeToken}`
                     },
                     body: JSON.stringify({ token: activeToken, email: activeEmail })
                 }).catch(() => {});

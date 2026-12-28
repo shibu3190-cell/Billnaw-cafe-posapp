@@ -2719,36 +2719,18 @@ async function loginAsAdmin() {
 window.loginAsAdmin = loginAsAdmin;
 
 async function logoutStaff() {
-    // 1. Protect unsynced offline bills before wiping device cache
+    // 1. Best-effort flush of pending syncs before locking to Staff PIN screen (local cache & offline bills are preserved intact)
     try {
         if (typeof window.flushPendingBackendSyncs === 'function') {
             await Promise.race([
                 window.flushPendingBackendSyncs().catch(() => false),
-                new Promise(resolve => setTimeout(() => resolve(false), 3000))
+                new Promise(resolve => setTimeout(() => resolve(false), 1500))
             ]);
         } else if (typeof window.flushOfflineSyncQueue === 'function') {
             await Promise.race([
                 window.flushOfflineSyncQueue().catch(() => false),
-                new Promise(resolve => setTimeout(() => resolve(false), 2500))
+                new Promise(resolve => setTimeout(() => resolve(false), 1500))
             ]);
-        }
-        const rawQueue = typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_offline_sync_queue') : null;
-        if (rawQueue) {
-            const parsedQ = JSON.parse(rawQueue);
-            const activeCode = String((typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || localStorage.getItem('billnaw_store_code') || '').trim().toUpperCase();
-            const hasPendingForActiveStore = parsedQ && typeof parsedQ === 'object' && Object.keys(parsedQ).some(k => {
-                const entry = parsedQ[k];
-                if (!entry || typeof entry !== 'object') return false;
-                const entryCode = String(entry.storeCode || k).trim().toUpperCase();
-                if (activeCode && entryCode && entryCode !== activeCode) return false;
-                return Boolean(entry.tables || entry.history || entry.kots || entry.expenses || entry.customers || entry.menu);
-            });
-            if (hasPendingForActiveStore) {
-                if (typeof showToast === 'function') {
-                    showToast('Pending offline bills have not synced yet. Connect to internet before logging out to prevent bill loss.', 'error');
-                }
-                return false;
-            }
         }
     } catch (_) {}
 
@@ -2780,6 +2762,8 @@ async function logoutStaff() {
         localStorage.removeItem('billnaw_active_staff');
         localStorage.removeItem('billnaw_staff_access_cache');
         localStorage.removeItem('billnaw_last_staff_id');
+        localStorage.removeItem('billnaw_pin_verified_at');
+        localStorage.setItem('billnaw_terminal_locked', 'true');
         sessionStorage.removeItem('billnaw_active_staff');
         sessionStorage.removeItem('billnaw_admin_pin_auth_until');
     } catch (e) {}
@@ -2790,28 +2774,28 @@ async function logoutStaff() {
         window.currentStaffAccess = null;
         window.currentRole = null;
         window._menuAdminPinAuthorizedUntil = 0;
+        window.isTerminalLocked = true;
+        // Explicitly sign out Firebase staff auth here so lockTerminal() overlay guards can never leave a prior role signed in
+        if (typeof window.signOutFirebaseForTerminalLock === 'function') {
+            Promise.resolve(window.signOutFirebaseForTerminalLock()).catch(() => {});
+        } else if (window.auth && typeof window.firebaseSignOut === 'function') {
+            Promise.resolve(window.firebaseSignOut(window.auth)).catch(() => {});
+        }
     }
     currentStaff = null;
     currentRole = null;
 
-    // 3. Full clean device logout: wipe ALL localStorage, sessionStorage, cookies, IndexedDB & SW Cache Storage and prompt Shop Login as a fresh device
-    if (typeof window.logoutShop === 'function') {
-        return await window.logoutShop({ systemInitiated: true, reason: 'staff_logout' });
-    }
-
-    if (typeof clearAllTenantLocalData === 'function') {
-        await clearAllTenantLocalData();
-    }
-    if (typeof window.purgeDeviceCookiesAndCaches === 'function') {
-        await window.purgeDeviceCookiesAndCaches();
-    }
-    if (typeof openShopAuthModal === 'function') {
-        openShopAuthModal(true);
-    } else {
+    // 3. End staff shift cleanly and lock to 4-digit PIN screen — NEVER wipe the Cloud Shop Email/OTP login or cafe cache.
+    //    (Full shop sign-out is reserved strictly for Admin via Settings -> Logout Cloud Shop Account.)
+    if (typeof lockTerminal === 'function') {
         lockTerminal(false);
     }
-    enforcePermissions();
-    showToast("Logged out & local cache cleared. Sign in to continue.");
+    if (typeof enforcePermissions === 'function') {
+        enforcePermissions();
+    }
+    if (typeof showToast === 'function') {
+        showToast('Staff shift ended. Enter PIN to continue.', 'info');
+    }
     return true;
 }
 window.logoutStaff = logoutStaff;

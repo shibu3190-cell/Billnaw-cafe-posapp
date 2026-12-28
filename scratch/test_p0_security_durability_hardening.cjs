@@ -1601,6 +1601,255 @@ async function main() {
       });
       assert.strictEqual(sessDelete.status, 405, 'DELETE /api/auth/session must return 405');
     });
+
+    await runTest('19. Zero-friction shop sessions: 90d JWT + 21d sliding refresh + 1y cap, cross-account x-refreshed-token guard, resync retry-without-staff-token, staff-only logoutStaff & logoutShop token guard', async () => {
+      // 1. Default Shop JWT is 90 days with auth_time; sliding refresh window is 21 days & caps at 1 year absolute lifetime
+      assert.strictEqual(authService.SLIDING_SHOP_REFRESH_WINDOW_SEC, 21 * 24 * 3600);
+      assert.strictEqual(authService.MAX_SHOP_SESSION_LIFETIME_SEC, 365 * 24 * 3600);
+      const fresh90d = authService.createSignedAuthToken({ email: 'owner@amber.test', storeCode: 'SHOP-AMBER-TEST', role: 'Owner' });
+      const freshDecoded = authService.verifySignedAuthToken(fresh90d);
+      assert.strictEqual(freshDecoded.valid, true);
+      assert.strictEqual(freshDecoded.payload.exp - freshDecoded.payload.iat, 90 * 24 * 3600);
+      assert.strictEqual(typeof freshDecoded.payload.auth_time, 'number');
+
+      const origAuthTime = Math.floor(Date.now() / 1000) - (100 * 24 * 3600);
+      const legacyExpiring = authService.createSignedAuthToken({ email: 'owner@amber.test', storeCode: 'SHOP-AMBER-TEST', role: 'Owner', ttlSeconds: 15 * 24 * 3600, auth_time: origAuthTime });
+      const rbac15d = authService.enforceTenantRbac({
+        headers: { authorization: `Bearer ${legacyExpiring}`, 'x-shop-id': 'SHOP-AMBER-TEST' }
+      }, { requiredPermission: null });
+      assert.strictEqual(rbac15d.authorized, true);
+      assert.ok(rbac15d.refreshedToken && rbac15d.refreshedToken.length > 20, 'Token with 15d left (<21d window) must trigger sliding refresh');
+      const upgradedDec = authService.verifySignedAuthToken(rbac15d.refreshedToken);
+      assert.strictEqual(upgradedDec.payload.exp - upgradedDec.payload.iat, 90 * 24 * 3600, 'Refreshed Shop JWT must carry 90-day TTL');
+      assert.strictEqual(upgradedDec.payload.auth_time, origAuthTime, 'Refreshed Shop JWT must preserve original auth_time');
+
+      // Exceeding 1-year absolute auth_time cap stops further sliding refreshes
+      const ancientAuthTime = Math.floor(Date.now() / 1000) - (370 * 24 * 3600);
+      const ancientExpiring = authService.createSignedAuthToken({ email: 'owner@amber.test', storeCode: 'SHOP-AMBER-TEST', role: 'Owner', ttlSeconds: 5 * 24 * 3600, auth_time: ancientAuthTime });
+      const rbacAncient = authService.enforceTenantRbac({
+        headers: { authorization: `Bearer ${ancientExpiring}`, 'x-shop-id': 'SHOP-AMBER-TEST' }
+      }, { requiredPermission: null });
+      assert.strictEqual(rbacAncient.authorized, true);
+      assert.strictEqual(rbacAncient.refreshedToken, null, 'Tokens past MAX_SHOP_SESSION_LIFETIME_SEC must not keep sliding-refreshing');
+
+      // 2. Behavioral VM test: billnawFetch mirrors x-refreshed-token across localStorage, sessionStorage (surviving throws), & billnaw_shop_session
+      //    AND rejects stale cross-account x-refreshed-token overwrite when active token switched mid-flight!
+      const coreJs = fs.readFileSync(path.join(ROOT, 'js/core.js'), 'utf8');
+      const fetchStart = coreJs.indexOf('(function initGlobalApiInterceptor()');
+      const fetchEnd = coreJs.indexOf('function getLocalISOMonth(', fetchStart);
+      assert.ok(fetchStart !== -1 && fetchEnd !== -1, 'Could not locate initGlobalApiInterceptor');
+      const makeMemStore = (seed = {}) => {
+        const m = new Map(Object.entries(seed));
+        return {
+          getItem: (k) => m.has(k) ? m.get(k) : null,
+          setItem: (k, v) => m.set(k, String(v)),
+          removeItem: (k) => m.delete(k)
+        };
+      };
+      const tokA = 'shopA_jwt_token_12345678901234567890';
+      const tokARefreshed = 'shopA_refreshed_jwt_12345678901234567890';
+      const tokB = 'shopB_jwt_token_98765432109876543210';
+      const lsFetch = makeMemStore({
+        billnaw_auth_token: tokA,
+        billnaw_auth_mode: 'authenticated',
+        billnaw_store_code: 'SHOP_A',
+        billnaw_shop_session: JSON.stringify({ token: tokA, storeCode: 'SHOP_A' })
+      });
+      let throwSessionSet = true;
+      const ssFetch = {
+        getItem: () => null,
+        setItem: () => { if (throwSessionSet) throw new Error('quota'); },
+        removeItem: () => {}
+      };
+      let pendingResolve = null;
+      const fetchSb = {
+        Headers, Request, URL, Date, Number, Boolean, String, JSON, Object, Array, Promise, setTimeout, clearTimeout,
+        localStorage: lsFetch,
+        sessionStorage: ssFetch,
+        location: { origin: 'https://billnawpos.pages.dev', hostname: 'billnawpos.pages.dev' },
+        window: {
+          fetch: () => new Promise(resolve => { pendingResolve = resolve; }),
+          location: { origin: 'https://billnawpos.pages.dev', hostname: 'billnawpos.pages.dev' }
+        }
+      };
+      vm.createContext(fetchSb);
+      vm.runInContext(coreJs.slice(fetchStart, fetchEnd), fetchSb);
+
+      // 2a. Normal refresh mirrors into localStorage & billnaw_shop_session even if sessionStorage.setItem throws
+      const req1 = fetchSb.window.fetch('/api/sync/store-data?storeCode=SHOP_A');
+      pendingResolve({ status: 200, ok: true, headers: new Headers({ 'x-refreshed-token': tokARefreshed }) });
+      await req1;
+      assert.strictEqual(lsFetch.getItem('billnaw_auth_token'), tokARefreshed, 'localStorage token must update');
+      assert.strictEqual(JSON.parse(lsFetch.getItem('billnaw_shop_session')).token, tokARefreshed, 'billnaw_shop_session.token must update even when sessionStorage throws');
+
+      // 2b. Cross-account race: Shop A request starts with tokARefreshed, user switches to Shop B (tokB) mid-flight -> Shop A's returning refresh MUST NOT overwrite Shop B!
+      throwSessionSet = false;
+      const reqRace = fetchSb.window.fetch('/api/sync/store-data?storeCode=SHOP_A');
+      lsFetch.setItem('billnaw_auth_token', tokB);
+      lsFetch.setItem('billnaw_shop_session', JSON.stringify({ token: tokB, storeCode: 'SHOP_B' }));
+      pendingResolve({ status: 200, ok: true, headers: new Headers({ 'x-refreshed-token': 'shopA_stale_refresh_12345678901234567890' }) });
+      await reqRace;
+      assert.strictEqual(lsFetch.getItem('billnaw_auth_token'), tokB, 'Stale Shop A refresh must NEVER overwrite Shop B active token');
+      assert.strictEqual(JSON.parse(lsFetch.getItem('billnaw_shop_session')).token, tokB, 'Stale Shop A refresh must NEVER overwrite Shop B shop_session');
+
+      // 3. runPendingCleanUpgradeResync: 401 x-staff-token-invalid clears staff token & retries ONCE without staff token to complete clean cloud hydration,
+      //    while 403 TENANT_MISMATCH and real 401 wipe shop login!
+      const resyncStart = coreJs.indexOf('async function runPendingCleanUpgradeResync()');
+      const resyncEnd = coreJs.indexOf('window.runPendingCleanUpgradeResync = runPendingCleanUpgradeResync;', resyncStart);
+      assert.ok(resyncStart !== -1 && resyncEnd !== -1, 'Could not locate runPendingCleanUpgradeResync');
+      const lsResync = makeMemStore({
+        billnaw_pending_clean_resync: '4.5.12',
+        billnaw_auth_mode: 'authenticated',
+        billnaw_auth_token: 'shop_jwt_valid_12345678901234567890',
+        billnaw_staff_token: 'expired_staff_tok_12345678901234567890',
+        billnaw_pin_verified_at: String(Date.now()),
+        billnaw_store_code: 'SHOP-AMBER-TEST'
+      });
+      let shopWiped = 0;
+      let lockedTerminal = 0;
+      let staffCleared = 0;
+      let hydratedCount = 0;
+      let fetchQueue = [];
+      const resyncSb = {
+        Date, Number, Boolean, String, JSON, Set, encodeURIComponent,
+        APP_DATA_EPOCH: '2026_11_19_CLEAN_V1',
+        localStorage: lsResync,
+        sessionStorage: makeMemStore({ billnaw_staff_token: 'expired_staff_tok_12345678901234567890' }),
+        clearSignedStaffTokens: () => { staffCleared++; lsResync.removeItem('billnaw_staff_token'); },
+        lockTerminal: () => { lockedTerminal++; },
+        handleRemoteFirestoreUpdate: () => { hydratedCount++; },
+        showToast: () => {},
+        fetch: async () => fetchQueue.shift(),
+        window: {
+          clearAllTenantLocalData: async () => { shopWiped++; },
+          lockTerminal: () => { lockedTerminal++; },
+          showCloudSyncOverlay: () => {},
+          setCloudSyncProgress: () => {},
+          hideCloudSyncOverlay: () => {},
+          openShopAuthModal: () => {},
+          switchShopAuthTab: () => {}
+        }
+      };
+      vm.createContext(resyncSb);
+      vm.runInContext(coreJs.slice(resyncStart, resyncEnd), resyncSb);
+
+      // 3a. 401 x-staff-token-invalid -> clears staff token, retries once, hydrates cloud data cleanly, keeps shop signed in, locks PIN pad
+      fetchQueue = [
+        { status: 401, ok: false, headers: { get: (h) => h.toLowerCase() === 'x-staff-token-invalid' ? '1' : null }, clone: () => ({ json: async () => ({ reason: 'STAFF_TOKEN_INVALID' }) }) },
+        { status: 200, ok: true, headers: { get: () => null }, json: async () => ({ staff: [{ id: '1', role: 'Admin' }], menu: [{ id: 'm1', name: 'Tea' }] }) }
+      ];
+      const rStaffRetry = await resyncSb.runPendingCleanUpgradeResync();
+      assert.strictEqual(rStaffRetry.resynced, true, 'Upgrade resync must recover on retry after clearing expired staff token');
+      assert.strictEqual(hydratedCount, 1, 'Cloud store data must still hydrate after applyAppUpdate()');
+      assert.strictEqual(shopWiped, 0, 'Staff token expiry during upgrade resync must NEVER wipe shop login');
+      assert.strictEqual(staffCleared, 1);
+      assert.strictEqual(lockedTerminal, 1, 'Must lock to PIN pad after clearing expired staff token');
+      assert.strictEqual(lsResync.getItem('billnaw_terminal_locked'), 'true', 'Must persist billnaw_terminal_locked=true after staff token expiry');
+      assert.strictEqual(lsResync.getItem('billnaw_auth_token'), 'shop_jwt_valid_12345678901234567890');
+
+      // 3b. Non-revocation role 403 keeps shop signed in
+      lsResync.setItem('billnaw_pending_clean_resync', '4.5.12');
+      fetchQueue = [{ status: 403, ok: false, headers: { get: () => null }, clone: () => ({ json: async () => ({ reason: 'PERMISSION_DENIED' }) }) }];
+      const rRole403 = await resyncSb.runPendingCleanUpgradeResync();
+      assert.strictEqual(rRole403.reason, 'role_forbidden');
+      assert.strictEqual(shopWiped, 0, 'Role 403 during upgrade resync must NOT wipe shop login');
+
+      // 3c. Fatal 403 TENANT_MISMATCH MUST wipe shop login
+      lsResync.setItem('billnaw_pending_clean_resync', '4.5.12');
+      fetchQueue = [{ status: 403, ok: false, headers: { get: () => null }, clone: () => ({ json: async () => ({ reason: 'TENANT_MISMATCH' }) }) }];
+      const rTenant403 = await resyncSb.runPendingCleanUpgradeResync();
+      assert.strictEqual(rTenant403.reason, 'auth_rejected');
+      assert.strictEqual(shopWiped, 1, 'Fatal 403 TENANT_MISMATCH must wipe stale tenant cache');
+
+      // 3d. Real Shop JWT 401 MUST wipe shop login
+      lsResync.setItem('billnaw_pending_clean_resync', '4.5.12');
+      lsResync.setItem('billnaw_auth_mode', 'authenticated');
+      lsResync.setItem('billnaw_auth_token', 'expired_shop_jwt_12345678901234567890');
+      fetchQueue = [{ status: 401, ok: false, headers: { get: () => null }, clone: () => ({ json: async () => ({ error: 'Token expired' }) }) }];
+      const rShop401 = await resyncSb.runPendingCleanUpgradeResync();
+      assert.strictEqual(rShop401.reason, 'auth_rejected');
+      assert.strictEqual(shopWiped, 2);
+
+      // 4. logoutStaff() explicitly signs out Firebase staff auth, sets billnaw_terminal_locked, locks to PIN pad & preserves shop login
+      const staffJs = fs.readFileSync(path.join(ROOT, 'js/staff.js'), 'utf8');
+      const lsStart = staffJs.indexOf('async function logoutStaff()');
+      const lsEnd = staffJs.indexOf('window.logoutStaff = logoutStaff;', lsStart);
+      assert.ok(lsStart !== -1 && lsEnd !== -1, 'Could not locate logoutStaff');
+      const lsStaff = makeMemStore({
+        billnaw_auth_token: 'shop_jwt_keep_me_12345678901234567890',
+        billnaw_store_code: 'SHOP-AMBER-TEST',
+        billnaw_active_staff: '{"id":"s1","role":"Cashier"}',
+        billnaw_current_session_id: 'sess_1',
+        billnaw_pin_verified_at: String(Date.now()),
+        billnaw_offline_sync_queue: JSON.stringify({ 'SHOP-AMBER-TEST': { storeCode: 'SHOP-AMBER-TEST', history: [{ id: 'ord_1' }] } })
+      });
+      let calledLogoutShop = 0;
+      let staffLockCalls = 0;
+      let fbLockSignOuts = 0;
+      let endedPayload = null;
+      const staffSb = {
+        Date, Promise, setTimeout, String,
+        currentStaff: { id: 's1', role: 'Cashier' },
+        currentRole: 'Cashier',
+        localStorage: lsStaff,
+        sessionStorage: makeMemStore({ billnaw_admin_pin_auth_until: '9999999999' }),
+        stopSessionHeartbeat: () => {},
+        stopStaffPresenceHeartbeat: () => {},
+        syncSessionRecordToCloud: async (p) => { endedPayload = p; },
+        clearSignedStaffTokens: () => {},
+        lockTerminal: () => { staffLockCalls++; },
+        enforcePermissions: () => {},
+        showToast: () => {},
+        window: {
+          currentSessionId: 'sess_1',
+          flushPendingBackendSyncs: async () => false,
+          signOutFirebaseForTerminalLock: async () => { fbLockSignOuts++; },
+          logoutShop: async () => { calledLogoutShop++; }
+        }
+      };
+      vm.createContext(staffSb);
+      vm.runInContext(staffJs.slice(lsStart, lsEnd), staffSb);
+      const staffLogoutOk = await staffSb.logoutStaff();
+      assert.strictEqual(staffLogoutOk, true, 'logoutStaff must still lock terminal even if offline bills remain queued');
+      assert.strictEqual(calledLogoutShop, 0, 'logoutStaff must NEVER call logoutShop() or wipe Cloud Shop login');
+      assert.strictEqual(staffLockCalls, 1);
+      assert.strictEqual(fbLockSignOuts, 1, 'logoutStaff must explicitly sign out Firebase staff auth');
+      assert.strictEqual(lsStaff.getItem('billnaw_terminal_locked'), 'true', 'logoutStaff must set billnaw_terminal_locked');
+      assert.strictEqual(endedPayload?.status, 'ENDED');
+      assert.strictEqual(lsStaff.getItem('billnaw_auth_token'), 'shop_jwt_keep_me_12345678901234567890', 'Shop JWT must remain intact after staff logout');
+      assert.strictEqual(lsStaff.getItem('billnaw_active_staff'), null);
+      assert.strictEqual(lsStaff.getItem('billnaw_pin_verified_at'), null);
+
+      // 5. Behavioral VM test: logoutShop() skips /api/auth/logout when activeToken is absent, and calls it with Bearer when present (including shop_session fallback)
+      const shopAuthJs = fs.readFileSync(path.join(ROOT, 'js/shop-auth.js'), 'utf8');
+      const shopOutStart = shopAuthJs.indexOf('async function logoutShop(options = {})');
+      const shopOutEnd = shopAuthJs.indexOf('window.logoutShop = logoutShop;', shopOutStart);
+      assert.ok(shopOutStart !== -1 && shopOutEnd !== -1, 'Could not locate logoutShop');
+      const logoutFetchCalls = [];
+      const lsOut = makeMemStore({ billnaw_auth_email: 'owner@amber.test' });
+      const shopOutSb = {
+        Date, Promise, setTimeout, clearTimeout, AbortController, String, JSON,
+        localStorage: lsOut,
+        sessionStorage: makeMemStore(),
+        document: { getElementById: () => null },
+        fetch: async (url, opts) => { logoutFetchCalls.push({ url, opts }); return { ok: true }; },
+        clearAllTenantLocalData: async () => {},
+        purgeDeviceCookiesAndCaches: async () => {},
+        updateShopAuthUI: () => {},
+        openShopAuthModal: () => {},
+        showToast: () => {},
+        window: { location: { origin: 'https://billnawpos.pages.dev', pathname: '/', replace: () => {} } }
+      };
+      vm.createContext(shopOutSb);
+      vm.runInContext(shopAuthJs.slice(shopOutStart, shopOutEnd), shopOutSb);
+      await shopOutSb.logoutShop({ systemInitiated: true });
+      assert.strictEqual(logoutFetchCalls.length, 0, 'logoutShop must skip /api/auth/logout when no shop token exists');
+
+      lsOut.setItem('billnaw_shop_session', JSON.stringify({ token: 'sess_fallback_jwt_12345678901234567890' }));
+      await shopOutSb.logoutShop({ systemInitiated: true });
+      assert.strictEqual(logoutFetchCalls.length, 1, 'logoutShop must call /api/auth/logout when token exists in billnaw_shop_session');
+      assert.strictEqual(logoutFetchCalls[0].opts.headers.Authorization, 'Bearer sess_fallback_jwt_12345678901234567890');
+    });
   } finally {
     global.fetch = origFetch;
     await new Promise(resolve => server.close(resolve));

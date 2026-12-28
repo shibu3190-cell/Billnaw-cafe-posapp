@@ -248,14 +248,14 @@ async function logoutShop() {
         window.unsubscribeFirestoreListeners();
     }
 
-    // 2. Notify backend to purge session and active OTP
+    // 2. Notify backend to purge session and active OTP only when a token exists (avoids spurious 401 noise)
     try {
-        if (typeof fetch === 'function') {
+        if (activeToken && typeof fetch === 'function') {
             fetch('/api/auth/logout', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    ...(activeToken ? { 'Authorization': `Bearer ${activeToken}` } : {})
+                    'Authorization': `Bearer ${activeToken}`
                 },
                 body: JSON.stringify({ token: activeToken, email: activeEmail })
             }).catch(() => {});
