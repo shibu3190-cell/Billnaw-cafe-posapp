@@ -258,7 +258,8 @@ async function test(name, fn) {
   await test('P0-4a: js/cloud-sync.js skips presence writes when hidden and uses >= 300000ms (5m) interval', () => {
     const hbIdx = cloudSyncCode.indexOf('function _startStaffPresenceHeartbeat');
     assert.ok(hbIdx > 0);
-    const block = cloudSyncCode.slice(hbIdx, hbIdx + 1600);
+    const hbEnd = cloudSyncCode.indexOf('function stopStaffPresenceHeartbeat', hbIdx);
+    const block = hbEnd > hbIdx ? cloudSyncCode.slice(hbIdx, hbEnd) : cloudSyncCode.slice(hbIdx, hbIdx + 2400);
     assert.ok(/if\s*\([^)]*visibilityState\s*===\s*['"]hidden['"][^)]*\)\s*return/.test(block) || /if\s*\(\s*isHidden\s*\)\s*return/.test(block), 'Must skip Firestore write when tab is hidden');
     assert.ok(block.includes('300000'), 'Presence heartbeat interval must be >= 300000ms (5 minutes)');
   });

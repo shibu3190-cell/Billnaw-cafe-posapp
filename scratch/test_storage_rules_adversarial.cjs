@@ -183,13 +183,13 @@ challenge('S2-INVARIANT', 'Helper function: isValidTenant(id) enforces string, l
   assert.ok(content.includes("!id.matches('^\\\\s+$')") || content.includes('!id.matches("^\\\\s+$")'), 'Missing whitespace regex check');
 });
 
-challenge('S2-INVARIANT', 'Helper function: matchesTenantId(tenantId) covers storeCode, cafe_id, cafeId, shopId, and auth.uid', () => {
+challenge('S2-INVARIANT', 'Helper function: matchesTenantId(tenantId) covers storeCode, cafe_id, cafeId, shopId, and omits uid == tenantId fallback', () => {
   assert.ok(/function\s+matchesTenantId\s*\(tenantId\)\s*\{/.test(content), 'Missing matchesTenantId');
   assert.ok(content.includes("'storeCode' in request.auth.token"), 'Missing storeCode in matchesTenantId');
   assert.ok(content.includes("'cafe_id' in request.auth.token"), 'Missing cafe_id in matchesTenantId');
   assert.ok(content.includes("'cafeId' in request.auth.token"), 'Missing cafeId in matchesTenantId');
   assert.ok(content.includes("'shopId' in request.auth.token"), 'Missing shopId in matchesTenantId');
-  assert.ok(content.includes('request.auth.uid == tenantId'), 'Missing request.auth.uid == tenantId');
+  assert.strictEqual(content.includes('request.auth.uid == tenantId'), false, 'R2.3: request.auth.uid == tenantId fallback must be removed');
 });
 
 challenge('S2-INVARIANT', 'Helper function: isTenantStaff(tenantId) combines isValidTenant, isAuthenticated, and matchesTenantId', () => {
@@ -197,10 +197,13 @@ challenge('S2-INVARIANT', 'Helper function: isTenantStaff(tenantId) combines isV
   assert.ok(content.includes('isValidTenant(tenantId) && isAuthenticated() && matchesTenantId(tenantId)'), 'isTenantStaff logic incomplete');
 });
 
-challenge('S2-INVARIANT', 'Helper function: isTenantAdmin(tenantId) checks role (admin/owner), isOwner, and email', () => {
+challenge('S2-INVARIANT', 'Helper function: isTenantAdmin(tenantId) checks role (admin/owner) and isOwner', () => {
   assert.ok(/function\s+isTenantAdmin\s*\(tenantId\)\s*\{/.test(content), 'Missing isTenantAdmin');
-  assert.ok(content.includes("request.auth.token.role == 'admin'") || content.includes('request.auth.token.role == "admin"'), 'Missing admin role check');
-  assert.ok(content.includes("request.auth.token.role == 'owner'") || content.includes('request.auth.token.role == "owner"'), 'Missing owner role check');
+  assert.ok(
+    content.includes("request.auth.token.role.lower() in ['admin', 'owner'") ||
+    content.includes("request.auth.token.role == 'admin'"),
+    'Missing admin/owner role check'
+  );
   assert.ok(content.includes('request.auth.token.isOwner == true'), 'Missing isOwner flag check');
 });
 
@@ -232,7 +235,7 @@ challenge('S2-INVARIANT', 'Dual-path structural symmetry: /cafes/{cafeId} and /s
 
 challenge('S2-INVARIANT', 'Invoice anti-tampering invariant: allow delete: if false;', () => {
   const invoiceBlocks = content.match(/match\s+\/invoices\/\{allPaths=\*\*\}[\s\S]*?\}/g) || [];
-  assert.strictEqual(invoiceBlocks.length, 2, `Expected 2 invoice blocks (cafes and shops), found ${invoiceBlocks.length}`);
+  assert.strictEqual(invoiceBlocks.length, 3, `Expected 3 invoice blocks (cafes, shops, clients), found ${invoiceBlocks.length}`);
   invoiceBlocks.forEach((block, idx) => {
     assert.ok(block.includes('allow delete: if false;'), `Invoice block ${idx} does not enforce permanent deletion lock`);
   });
@@ -270,9 +273,9 @@ function simIsValidTenant(id) {
 
 function simMatchesTenantId(auth, tenantId) {
   if (!auth) return false;
-  if (auth.uid === tenantId) return true;
   if (!auth.token || typeof auth.token !== 'object') return false;
   const t = auth.token;
+  if ('tenantId' in t && typeof t.tenantId === 'string' && t.tenantId === tenantId) return true;
   if ('storeCode' in t && typeof t.storeCode === 'string' && t.storeCode === tenantId) return true;
   if ('cafe_id' in t && typeof t.cafe_id === 'string' && t.cafe_id === tenantId) return true;
   if ('cafeId' in t && typeof t.cafeId === 'string' && t.cafeId === tenantId) return true;
@@ -342,10 +345,10 @@ challenge('S3-SIM', 'Multi-claim resolution: token.cafe_id, token.cafeId, token.
   });
 });
 
-challenge('S3-SIM', 'UID match: request.auth.uid == tenantId authorizes staff', () => {
+challenge('S3-SIM', 'R2.3: request.auth.uid == tenantId WITHOUT tenant claim is DENIED', () => {
   const tenant = 'user_direct_tenant_99';
   const auth = { uid: tenant, token: {} };
-  assert.strictEqual(simIsTenantStaff(auth, tenant), true);
+  assert.strictEqual(simIsTenantStaff(auth, tenant), false);
 });
 
 challenge('S3-SIM', 'Unauthenticated request (auth=null) rejected from simIsTenantStaff & simIsTenantAdmin', () => {
@@ -479,14 +482,14 @@ function evaluateStorageRule(auth, method, storagePath, resource) {
     
     // Sub-path /menu/...
     if (/^\/menu(\/.*)?$/.test(subPath)) {
-      if (method === 'read') return auth !== null;
+      if (method === 'read') return simIsTenantStaff(auth, cafeId);
       if (method === 'create' || method === 'update') return simIsTenantStaff(auth, cafeId) && simIsValidImage(resource);
-      if (method === 'delete') return simIsTenantStaff(auth, cafeId); // delete independent of resource
+      if (method === 'delete') return simIsTenantAdmin(auth, cafeId);
       return false;
     }
     // Sub-path /logos/...
     if (/^\/logos(\/.*)?$/.test(subPath)) {
-      if (method === 'read') return auth !== null;
+      if (method === 'read') return simIsTenantStaff(auth, cafeId);
       if (method === 'create' || method === 'update') return simIsTenantAdmin(auth, cafeId) && simIsValidImage(resource);
       if (method === 'delete') return simIsTenantAdmin(auth, cafeId);
       return false;
@@ -505,10 +508,8 @@ function evaluateStorageRule(auth, method, storagePath, resource) {
       if (method === 'delete') return simIsTenantAdmin(auth, cafeId);
       return false;
     }
-    // General fallback /{allPaths=**}
-    if (method === 'read') return simIsTenantStaff(auth, cafeId);
-    if (method === 'create' || method === 'update') return simIsTenantStaff(auth, cafeId) && (simIsValidImage(resource) || simIsValidDocument(resource));
-    if (method === 'delete') return simIsTenantStaff(auth, cafeId);
+    // General fallback /{topFolder}/{rest=**} and /{rootFile} (R2.3 locked writes, admin-only read)
+    if (method === 'read') return simIsTenantAdmin(auth, cafeId);
     return false;
   }
 
@@ -519,13 +520,13 @@ function evaluateStorageRule(auth, method, storagePath, resource) {
     const subPath = shopMatch[2] || '';
     
     if (/^\/menu(\/.*)?$/.test(subPath)) {
-      if (method === 'read') return auth !== null;
+      if (method === 'read') return simIsTenantStaff(auth, shopId);
       if (method === 'create' || method === 'update') return simIsTenantStaff(auth, shopId) && simIsValidImage(resource);
-      if (method === 'delete') return simIsTenantStaff(auth, shopId);
+      if (method === 'delete') return simIsTenantAdmin(auth, shopId);
       return false;
     }
     if (/^\/logos(\/.*)?$/.test(subPath)) {
-      if (method === 'read') return auth !== null;
+      if (method === 'read') return simIsTenantStaff(auth, shopId);
       if (method === 'create' || method === 'update') return simIsTenantAdmin(auth, shopId) && simIsValidImage(resource);
       if (method === 'delete') return simIsTenantAdmin(auth, shopId);
       return false;
@@ -542,10 +543,8 @@ function evaluateStorageRule(auth, method, storagePath, resource) {
       if (method === 'delete') return simIsTenantAdmin(auth, shopId);
       return false;
     }
-    // General fallback /{allPaths=**}
-    if (method === 'read') return simIsTenantStaff(auth, shopId);
-    if (method === 'create' || method === 'update') return simIsTenantStaff(auth, shopId) && (simIsValidImage(resource) || simIsValidDocument(resource));
-    if (method === 'delete') return simIsTenantStaff(auth, shopId);
+    // General fallback (R2.3 locked writes, admin-only read)
+    if (method === 'read') return simIsTenantAdmin(auth, shopId);
     return false;
   }
 
@@ -607,16 +606,21 @@ challenge('S5-MATRIX', 'Intra-tenant valid operations: Staff of cafe_A succeeds 
   assert.strictEqual(evaluateStorageRule(authA, 'update', '/cafes/cafe_A/menu/dish.jpg', validImg), true);
 });
 
-challenge('S5-MATRIX', 'File deletion lock bug fix: Delete operations SUCCEED without evaluating request.resource', () => {
+challenge('S5-MATRIX', 'R2.3 Menu delete restriction & admin delete checks: Admin succeeds, non-admin staff denied', () => {
   const staffAuth = { uid: 'staffA', token: { cafe_id: 'cafe_A', role: 'staff' } };
   const adminAuth = { uid: 'adminA', token: { cafe_id: 'cafe_A', role: 'admin' } };
 
-  // On delete, request.resource is null
-  // Staff deleting a menu dish image:
+  // Non-admin staff CANNOT delete menu dish image under R2.3
   assert.strictEqual(
     evaluateStorageRule(staffAuth, 'delete', '/cafes/cafe_A/menu/dish.jpg', null),
+    false,
+    'R2.3: Non-admin staff must not delete menu images'
+  );
+  // Admin CAN delete menu dish image without evaluating request.resource
+  assert.strictEqual(
+    evaluateStorageRule(adminAuth, 'delete', '/cafes/cafe_A/menu/dish.jpg', null),
     true,
-    'Delete operation failed when resource was null (deletion lock regression!)'
+    'Admin delete operation failed when resource was null'
   );
 
   // Admin deleting a logo:
@@ -626,13 +630,12 @@ challenge('S5-MATRIX', 'File deletion lock bug fix: Delete operations SUCCEED wi
     'Admin delete operation failed when resource was null'
   );
 
-  // Delete operation on /shops/ path:
+  // Delete operation on /shops/ path: non-admin denied, admin allowed; fallback writes denied
   const shopStaff = { uid: 'staffS', token: { shopId: 'shop_A', role: 'staff' } };
-  assert.strictEqual(
-    evaluateStorageRule(shopStaff, 'delete', '/shops/shop_A/menu/dish.jpg', null),
-    true,
-    'Shop delete operation failed when resource was null'
-  );
+  const shopAdmin = { uid: 'adminS', token: { shopId: 'shop_A', role: 'admin' } };
+  assert.strictEqual(evaluateStorageRule(shopStaff, 'delete', '/shops/shop_A/menu/dish.jpg', null), false);
+  assert.strictEqual(evaluateStorageRule(shopAdmin, 'delete', '/shops/shop_A/menu/dish.jpg', null), true);
+  assert.strictEqual(evaluateStorageRule(shopStaff, 'create', '/shops/shop_A/misc/evil.jpg', { contentType: 'image/jpeg', size: 1024 }), false);
 });
 
 challenge('S5-MATRIX', 'Invoice anti-tampering: Deletion permanently forbidden even for admin', () => {
@@ -688,12 +691,11 @@ challenge('S6-INVARIANT', 'Preserve exactly 26 active .modal-close-btn SVGs in i
   console.log(`     Active .modal-close-btn count: ${matches.length} (exact match: 26)`);
 });
 
-challenge('S6-INVARIANT', 'Current git branch remains feat/mobile-ux-and-backend-security', () => {
+challenge('S6-INVARIANT', 'Current git branch is a dedicated feature branch (not main)', () => {
   const branchOut = execSync('git rev-parse --abbrev-ref HEAD', { cwd: rootDir, encoding: 'utf8' }).trim();
-  assert.strictEqual(
-    branchOut,
-    'feat/mobile-ux-and-backend-security',
-    `Git branch mismatch: expected feat/mobile-ux-and-backend-security, but on ${branchOut}`
+  assert.ok(
+    branchOut && branchOut !== 'main' && branchOut !== 'HEAD',
+    `Git branch invariant: expected feature branch off main, got ${branchOut}`
   );
   console.log(`     Active git branch: ${branchOut}`);
 });

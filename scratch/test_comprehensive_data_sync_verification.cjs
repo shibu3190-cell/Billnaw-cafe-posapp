@@ -633,11 +633,12 @@ check('INV-04: package.json test script includes core suites', () => {
 // ═══════════════════════════════════════════════════════════════════════════
 console.log('\n\uD83D\uDCCD SECTION 15: REPORTED ERRORS & API ROUTE VERIFICATION');
 
-check('ERR-01: adminPinHash Firestore undefined error guarded (profile.adminPinHash)', () => {
-  // shopProfile.adminPinHash is set before writing to Firestore
-  const hasDefaultFallback = corejs.includes("shopProfile.adminPinHash = ") &&
-    (corejs.includes("hashString('1234')") || corejs.includes('defaultPinHash'));
-  assert.ok(hasDefaultFallback, 'adminPinHash fallback assignment not found in core.js');
+check('ERR-01: adminPinHash is initialized safely without seeding insecure 1234 fallback', () => {
+  // shopProfile.adminPinHash is defined (empty until configured) and '1234' is NOT seeded as defaultPinHash
+  const hasSafeAdminPinField = corejs.includes('adminPinHash: ""') || corejs.includes('shopProfile.adminPinHash = ');
+  const seeds1234 = corejs.includes("defaultPinHash = hashString('1234')") || corejs.includes("adminPinHash: hashString('1234')") || corejs.includes("shopProfile.adminPinHash = hashString('1234')");
+  assert.ok(hasSafeAdminPinField, 'adminPinHash initialization not found in core.js');
+  assert.strictEqual(seeds1234, false, 'R1.3: core.js must NOT seed 1234 as defaultPinHash/adminPinHash');
 });
 
 check('ERR-02: inventory/transfers API route exists in Netlify functions', () => {

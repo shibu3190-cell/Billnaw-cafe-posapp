@@ -170,8 +170,8 @@ async function runSuite() {
 
   try {
     // Seed Store A & B so auth lookups succeed without hitting external Firestore
-    resolveShopTenant(SHOP_A, 'Guard Cafe A', 'ownera@guard.test', 'uid_a', '1234');
-    resolveShopTenant(SHOP_B, 'Guard Cafe B', 'ownerb@guard.test', 'uid_b', '1234');
+    resolveShopTenant(SHOP_A, 'Guard Cafe A', 'ownera@guard.test', 'uid_a', '4829');
+    resolveShopTenant(SHOP_B, 'Guard Cafe B', 'ownerb@guard.test', 'uid_b', '5831');
 
     // Mock global.fetch to avoid external network dependency
     global.fetch = async (url) => {

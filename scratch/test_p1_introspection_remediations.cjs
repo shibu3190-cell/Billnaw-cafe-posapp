@@ -558,7 +558,7 @@ async function runTests() {
     assert.strictEqual(sb._hasPendingOfflineQueueForBgSync(), false, 'Stale SHOP_B bucket and foreign unsynced orders must NOT drive SHOP_A polling cadence');
   });
 
-  await test('P1-B4: All 6 direct Firestore SDK writers use _shouldDirectWriteFirestoreSdk()', () => {
+  await test('P1-B4: Direct Firestore SDK writers use _shouldDirectWriteFirestoreSdk() and expenses/staff route via backend Admin SDK', () => {
     const checkBlock = (src, fnSig) => {
       const start = src.indexOf(fnSig);
       assert.ok(start > 0, `Must locate ${fnSig}`);
@@ -567,11 +567,21 @@ async function runTests() {
       const slice = endMarker > start ? src.slice(start, endMarker) : src.slice(start, start + 5000);
       assert.ok(slice.includes('_shouldDirectWriteFirestoreSdk()'), `${fnSig} must guard Firestore SDK writes with _shouldDirectWriteFirestoreSdk()`);
     };
+    const checkBackendRouted = (src, fnSig) => {
+      const start = src.indexOf(fnSig);
+      assert.ok(start > 0, `Must locate ${fnSig}`);
+      const fnName = fnSig.replace('function ', '').trim();
+      const endMarker = src.indexOf(`window.${fnName}`, start);
+      const slice = endMarker > start ? src.slice(start, endMarker) : src.slice(start, start + 5000);
+      assert.ok(slice.includes('dispatchBackendStoreSync'), `${fnSig} must route via dispatchBackendStoreSync`);
+      assert.ok(!slice.includes('firestoreSetDoc('), `${fnSig} must not perform direct Firestore SDK writes`);
+    };
     checkBlock(coreJs, 'function broadcastTableDelta');
     checkBlock(coreJs, 'function persistCategories');
     checkBlock(coreJs, 'function persistProfile');
-    checkBlock(coreJs, 'function persistExpensesFirebase');
-    checkBlock(coreJs, 'function persistStaffToFirestore');
+    // R2.2/R2.4: expenses & staff subcollections are locked to Admin SDK; route via dispatchBackendStoreSync
+    checkBackendRouted(coreJs, 'function persistExpensesFirebase');
+    checkBackendRouted(coreJs, 'function persistStaffToFirestore');
     checkBlock(customersJs, 'function persistKhata');
   });
 

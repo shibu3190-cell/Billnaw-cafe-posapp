@@ -96,7 +96,8 @@ async function runTests() {
   assert.strictEqual(authService.verifyStaffPinHashServer('5678', { role: 'Manager', pin_hash: legacyHash }, {}), true, 'Legacy unsalted hashString PIN must match');
   assert.strictEqual(authService.verifyStaffPinHashServer('7777', { role: 'Floor Server', pin: '7777' }, {}), true, 'Legacy plaintext PIN must match');
   assert.strictEqual(authService.verifyStaffPinHashServer('2468', { role: 'Admin' }, { adminPinHash: authService.hashStringServer('2468') }), true, 'Admin profile adminPinHash must match');
-  assert.strictEqual(authService.verifyStaffPinHashServer('1234', { role: 'Admin' }, {}), true, 'Default 1234 Admin PIN allowed ONLY when unconfigured');
+  assert.strictEqual(authService.verifyStaffPinHashServer('1234', { role: 'Admin' }, {}), false, 'R1.3: Unconfigured 1234 Admin PIN MUST be rejected');
+  assert.strictEqual(authService.verifyStaffPinHashServer('1234', { role: 'Admin', pin_hash: authService.hashStringServer('1234') }, {}), true, 'R1.3: Already-persisted legacy 1234 hash in existing shop MUST still verify');
   assert.strictEqual(authService.verifyStaffPinHashServer('1234', { role: 'Admin' }, { adminPinHash: authService.hashStringServer('2468') }), false, 'Default 1234 MUST be rejected once custom Admin PIN is configured');
   console.log('  ✅ PASS: All existing customer PIN storage formats verified.');
 

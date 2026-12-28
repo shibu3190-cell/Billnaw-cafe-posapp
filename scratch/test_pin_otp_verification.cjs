@@ -140,9 +140,10 @@ async function run() {
   assert.strictEqual(resetSuccessRes.statusCode, 200, 'Valid reset with ticket must succeed with 200');
   const resetSuccessData = JSON.parse(resetSuccessRes.body);
   assert.strictEqual(resetSuccessData.success, true);
-  assert.ok(resetSuccessData.adminPinHash, 'Response must include updated adminPinHash');
-  assert.ok(resetSuccessData.pinSalt, 'Response must include cryptographic salt');
-  console.log('  ✅ PASS: Multi-container reset succeeded with valid cryptographic ticket.');
+  assert.strictEqual(resetSuccessData.hasCustomAdminPin, true, 'Response must indicate hasCustomAdminPin=true');
+  assert.strictEqual(resetSuccessData.adminPinHash, undefined, 'R1.5: HTTP response must strip raw adminPinHash');
+  assert.strictEqual(resetSuccessData.pinSalt, undefined, 'R1.5: HTTP response must strip raw pinSalt');
+  console.log('  ✅ PASS: Multi-container reset succeeded with valid cryptographic ticket (credentials stripped).');
 
   // ---------------------------------------------------------------
   // CHECK 5: Replay / Single-Use Prevention

@@ -1,3 +1,4 @@
+process.env.NODE_ENV = 'test';
 const { handler } = require('../netlify/functions/api.js');
 const assert = require('assert');
 const EXPECTED_APP_VERSION = require('../package.json').version;

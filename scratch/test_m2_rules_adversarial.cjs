@@ -135,14 +135,20 @@ test('STATIC', 'token.cafeId parity present in matchesTenantId', () => {
   assert.ok(fnBlock.includes('request.auth.token.shopId'));
 });
 
-test('STATIC', 'Sensitive subcollections (/quota, /reports, /daily_summaries, /marketing_logs, /menu_items, /recipes) restrict writes to isTenantAdmin', () => {
-  for (const col of ['reports', 'daily_summaries', 'marketing_logs', 'quota', 'menu_items', 'recipes']) {
-    const reCafe = new RegExp(`match /${col}/\\{\\w+\\}\\s*\\{\\s*allow read: if isTenantStaff\\(cafeId\\);\\s*allow write: if isTenantAdmin\\(cafeId\\);\\s*\\}`);
-    const reShop = new RegExp(`match /${col}/\\{\\w+\\}\\s*\\{\\s*allow read: if isTenantStaff\\(shopId\\);\\s*allow write: if isTenantAdmin\\(shopId\\);\\s*\\}`);
-    const reClient = new RegExp(`match /${col}/\\{\\w+\\}\\s*\\{\\s*allow read: if isTenantStaff\\(clientId\\);\\s*allow write: if isTenantAdmin\\(clientId\\);\\s*\\}`);
-    assert.ok(reCafe.test(cafeBlock), `/cafes/${col} must restrict write to isTenantAdmin`);
-    assert.ok(reShop.test(shopBlock), `/shops/${col} must restrict write to isTenantAdmin`);
-    assert.ok(reClient.test(clientBlock), `/clients/${col} must restrict write to isTenantAdmin`);
+test('STATIC', 'Sensitive & locked subcollections (/quota, /private, /devices, /sessions, /staffSessions, /history, /expenses, /reports, /daily_summaries, /marketing_logs, /menu_items, /recipes) enforce R2 lockdown', () => {
+  for (const [col, block, idVar] of [['cafes', cafeBlock, 'cafeId'], ['shops', shopBlock, 'shopId'], ['clients', clientBlock, 'clientId']]) {
+    for (const adminCol of ['reports', 'daily_summaries', 'marketing_logs', 'menu_items', 'recipes']) {
+      const re = new RegExp(`match /${adminCol}/\\{\\w+\\}\\s*\\{\\s*allow read: if isTenantStaff\\(${idVar}\\);\\s*allow write: if isTenantAdmin\\(${idVar}\\);\\s*\\}`);
+      assert.ok(re.test(block), `/${col}/${adminCol} must restrict write to isTenantAdmin`);
+    }
+    const reQuota = new RegExp(`match /quota/\\{\\w+\\}\\s*\\{\\s*allow read: if isTenantAdmin\\(${idVar}\\);\\s*allow write: if false;\\s*\\}`);
+    assert.ok(reQuota.test(block), `/${col}/quota must restrict read to isTenantAdmin and write to false`);
+    const rePrivate = new RegExp(`match /private/\\{\\w+\\}\\s*\\{\\s*allow read, write: if false;\\s*\\}`);
+    assert.ok(rePrivate.test(block), `/${col}/private must lock read, write to false`);
+    for (const lockedCol of ['devices', 'sessions', 'staffSessions', 'history', 'expenses']) {
+      const reLocked = new RegExp(`match /${lockedCol}/\\{\\w+\\}\\s*\\{\\s*allow read: if isTenantStaff\\(${idVar}\\);\\s*allow create, update, delete: if isTenantAdmin\\(${idVar}\\);\\s*\\}`);
+      assert.ok(reLocked.test(block), `/${col}/${lockedCol} must restrict create, update, delete to isTenantAdmin`);
+    }
   }
 });
 
@@ -183,7 +189,17 @@ function isValidTenant(id) {
 
 function hasVerifiedEmail(auth) {
   const t = auth && auth.token;
-  return Boolean(t && typeof t.email === 'string' && t.email.length > 0 && t.email_verified === true);
+  if (!t) return false;
+  return Boolean(
+    (typeof t.email === 'string' && t.email.length > 0 && t.email_verified === true) ||
+    (typeof t.shopEmail === 'string' && t.shopEmail.length > 0 && t.isOwner === true)
+  );
+}
+
+function effectiveAuthEmail(auth) {
+  const t = auth && auth.token;
+  if (!t) return '';
+  return (typeof t.email === 'string' && t.email.length > 0) ? t.email : (t.shopEmail || '');
 }
 
 function matchesTenantId(auth, tenantId) {
@@ -209,13 +225,13 @@ function hasAdminOrOwnerClaim(auth) {
 function matchesExistingOwnerEmail(auth, resource) {
   if (!hasVerifiedEmail(auth) || !resource || !resource.data) return false;
   const oe = resource.data.ownerEmail;
-  return typeof oe === 'string' && oe.length > 0 && oe.toLowerCase() === auth.token.email.toLowerCase();
+  return typeof oe === 'string' && oe.length > 0 && oe.toLowerCase() === effectiveAuthEmail(auth).toLowerCase();
 }
 
 function matchesCreateOwnerEmail(auth, resource, reqResource) {
   if (!hasVerifiedEmail(auth) || resource !== null || !reqResource || !reqResource.data) return false;
   const oe = reqResource.data.ownerEmail;
-  return typeof oe === 'string' && oe.length > 0 && oe.toLowerCase() === auth.token.email.toLowerCase();
+  return typeof oe === 'string' && oe.length > 0 && oe.toLowerCase() === effectiveAuthEmail(auth).toLowerCase();
 }
 
 function preservesOwnerEmailOnUpdate(auth, resource, reqResource) {
@@ -225,7 +241,7 @@ function preservesOwnerEmailOnUpdate(auth, resource, reqResource) {
     return typeof newEmail === 'string' && newEmail.toLowerCase() === oldEmail.toLowerCase();
   }
   if (!('ownerEmail' in reqResource.data)) return true;
-  if (hasVerifiedEmail(auth) && typeof newEmail === 'string' && newEmail.toLowerCase() === auth.token.email.toLowerCase()) return true;
+  if (hasVerifiedEmail(auth) && typeof newEmail === 'string' && newEmail.toLowerCase() === effectiveAuthEmail(auth).toLowerCase()) return true;
   const t = auth && auth.token;
   return Boolean(t && (t.isOwner === true || t.role === 'owner'));
 }
@@ -233,7 +249,7 @@ function preservesOwnerEmailOnUpdate(auth, resource, reqResource) {
 function docMatchesVerifiedOwnerEmail(auth, doc) {
   if (!doc || !doc.exists || !doc.data) return false;
   const oe = doc.data.ownerEmail;
-  return typeof oe === 'string' && oe.length > 0 && oe.toLowerCase() === auth.token.email.toLowerCase();
+  return typeof oe === 'string' && oe.length > 0 && oe.toLowerCase() === effectiveAuthEmail(auth).toLowerCase();
 }
 
 function matchesParentOwnerEmail(auth, tenantId, dbRoots) {
@@ -326,6 +342,7 @@ function evalInvoiceOp(op, tenantId, auth, resource, reqResource, reqTimeMs, dbR
     return true;
   }
   if (op === 'update') {
+    if (!isTenantAdmin(auth, tenantId, dbRoots)) return false;
     const oldD = resource.data;
     const newD = reqResource.data;
     if (!isWithin30DayEditWindow(oldD, reqTimeMs)) return false;
@@ -409,19 +426,21 @@ test('M2-INVOICE', 'Missing createdAt/created_at or non-timestamp createdAt is D
   assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', staff, stringCreatedAt, { data: { ...stringCreatedAt.data, ...baseVoid } }, now, victimRoots), false);
 });
 
-test('M2-INVOICE', '30-day window boundary: 29d23h ALLOWS void; 30d+1s DENIES void', () => {
+test('M2-INVOICE', '30-day window boundary: 29d23h ALLOWS void for Admin; 30d+1s DENIES void; non-admin Cashier DENIED direct void', () => {
   const now = Date.now();
-  const staff = { token: { storeCode: 'victim_cafe', role: 'cashier' } };
+  const admin = { token: { storeCode: 'victim_cafe', role: 'admin' } };
+  const cashier = { token: { storeCode: 'victim_cafe', role: 'cashier' } };
   const near = { data: { status: 'PAID', total: 200, createdAt: new MockTimestamp(now - (DAYS_30_MS - 3600000)) } };
   const expired = { data: { status: 'PAID', total: 200, createdAt: new MockTimestamp(now - (DAYS_30_MS + 1000)) } };
   const voidPayload = { status: 'VOID', void_audit: { void_reason: 'Customer left', voided_by_staff_id: 's1', voided_at: '2026-11-18T00:00:00Z' } };
-  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', staff, near, { data: { ...near.data, ...voidPayload } }, now, victimRoots), true);
-  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', staff, expired, { data: { ...expired.data, ...voidPayload } }, now, victimRoots), false);
+  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', admin, near, { data: { ...near.data, ...voidPayload } }, now, victimRoots), true);
+  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', cashier, near, { data: { ...near.data, ...voidPayload } }, now, victimRoots), false);
+  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', admin, expired, { data: { ...expired.data, ...voidPayload } }, now, victimRoots), false);
 });
 
 test('M2-INVOICE', 'Financial tampering during VOID (amount, total, items, billNo, createdAt, tax, final_payable_paise) is DENIED', () => {
   const now = Date.now();
-  const staff = { token: { storeCode: 'victim_cafe', role: 'cashier' } };
+  const admin = { token: { storeCode: 'victim_cafe', role: 'admin' } };
   const cur = {
     data: {
       status: 'SETTLED', total: 500, amount: 500, final_payable_paise: 50000,
@@ -435,11 +454,11 @@ test('M2-INVOICE', 'Financial tampering during VOID (amount, total, items, billN
     voided_at: '2026-11-18T00:00:00Z',
     updated_at: '2026-11-18T00:00:00Z'
   };
-  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', staff, cur, { data: { ...cur.data, ...validVoid } }, now, victimRoots), true);
-  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', staff, cur, { data: { ...cur.data, ...validVoid, total: 1 } }, now, victimRoots), false);
-  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', staff, cur, { data: { ...cur.data, ...validVoid, final_payable_paise: 0 } }, now, victimRoots), false);
-  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', staff, cur, { data: { ...cur.data, ...validVoid, items: [] } }, now, victimRoots), false);
-  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', staff, cur, { data: { ...cur.data, ...validVoid, billNo: 'B-999' } }, now, victimRoots), false);
+  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', admin, cur, { data: { ...cur.data, ...validVoid } }, now, victimRoots), true);
+  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', admin, cur, { data: { ...cur.data, ...validVoid, total: 1 } }, now, victimRoots), false);
+  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', admin, cur, { data: { ...cur.data, ...validVoid, final_payable_paise: 0 } }, now, victimRoots), false);
+  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', admin, cur, { data: { ...cur.data, ...validVoid, items: [] } }, now, victimRoots), false);
+  assert.strictEqual(evalInvoiceOp('update', 'victim_cafe', admin, cur, { data: { ...cur.data, ...validVoid, billNo: 'B-999' } }, now, victimRoots), false);
 });
 
 test('M2-INVOICE', 'Invoice create rejects VOID initial status and future-dated timestamps (> 5m)', () => {

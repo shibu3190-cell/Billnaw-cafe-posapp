@@ -476,7 +476,7 @@ runCheck('MATRIX-F', 'Windows OS fc /b binary parity execution', () => {
   assert.ok(out.includes('FC: no differences encountered') || out.includes('no differences'));
 });
 
-const rulesText = rawBuf1.toString('utf8');
+const rulesText = rawBuf1.toString('utf8').replace(/\r\n/g, '\n');
 
 runCheck('MATRIX-F', 'Security Invariant: "!isAuthenticated()" is 100% absent from rules files', () => {
   assert.strictEqual(rulesText.includes('!isAuthenticated()'), false);

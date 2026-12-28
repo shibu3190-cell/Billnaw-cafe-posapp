@@ -248,12 +248,12 @@ async function runTest(name, fn) {
     let attachedListener = false;
     let flushedOffline = false;
     const loginOverlay = { style: { display: 'flex' } };
-    const adminPinInput = { value: '1234' };
+    const adminPinInput = { value: '4829' };
     const sandbox = {
       window: {
         isTerminalLocked: true,
         currentStaff: null,
-        shopProfile: { storeCode: 'SHOP_ADMIN_UNLOCK', ownerName: 'Admin' },
+        shopProfile: { storeCode: 'SHOP_ADMIN_UNLOCK', ownerName: 'Admin', adminPinHash: 'h_4829' },
         activeStaffSessions: []
       },
       document: {
@@ -268,11 +268,12 @@ async function runTest(name, fn) {
       },
       localStorage: ls,
       sessionStorage: makeMemoryStorage({}),
-      staffList: [{ id: 1, name: 'Admin', role: 'Admin', status: 'Active' }],
-      shopProfile: { storeCode: 'SHOP_ADMIN_UNLOCK', ownerName: 'Admin' },
+      staffList: [{ id: 1, name: 'Admin', role: 'Admin', status: 'Active', pin_hash: 'h_4829' }],
+      shopProfile: { storeCode: 'SHOP_ADMIN_UNLOCK', ownerName: 'Admin', adminPinHash: 'h_4829' },
       currentStaff: null,
       currentRole: null,
-      verifyAdminPin: async (pin) => pin === '1234',
+      hashString: (s) => 'h_' + String(s),
+      verifyAdminPin: async (pin) => pin === '4829',
       clearSignedStaffTokens: () => {},
       enforcePermissions: () => {},
       updateStaffTopbarDisplay: () => {},

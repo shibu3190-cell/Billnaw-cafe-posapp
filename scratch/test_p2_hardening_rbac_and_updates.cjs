@@ -207,18 +207,38 @@ async function run() {
     assert.strictEqual(denied.ok, false);
     assert.strictEqual(denied.status, 403);
 
-    // Manager PIN authorizes short-lived 5-min elevatedVoid token preserving Cashier base role
-    const issued = authSvc.issueStaffSessionTokenForStore({
+    // Unauthenticated caller (no callerStaffToken) CANNOT escalate to Cashier via untrusted staffId: 2 (clamps to Floor Server)
+    const unauthEscalation = authSvc.issueStaffSessionTokenForStore({
       authResult: authRes,
       storeState,
       pin: '4321',
       staffId: 2,
       elevateVoid: true
     });
+    assert.strictEqual(unauthEscalation.ok, true);
+    assert.strictEqual(unauthEscalation.staff.role, 'Floor Server', 'R1.1: Missing callerStaffToken must clamp unauthenticated caller to Floor Server');
+
+    // Legitimate verified Cashier callerStaffToken + Manager PIN authorizes short-lived 5-min elevatedVoid token preserving Cashier base role
+    const cashierSess = authSvc.issueStaffSessionTokenForStore({
+      authResult: authRes,
+      storeState,
+      pin: '2222',
+      staffId: 2
+    });
+    assert.strictEqual(cashierSess.ok, true);
+    const issued = authSvc.issueStaffSessionTokenForStore({
+      authResult: authRes,
+      storeState,
+      pin: '4321',
+      staffId: 2,
+      callerStaffToken: cashierSess.staffToken,
+      elevateVoid: true
+    });
     assert.strictEqual(issued.ok, true);
     assert.strictEqual(issued.elevatedVoid, true);
     assert.strictEqual(issued.expiresIn, 300);
     assert.strictEqual(issued.staff.role, 'Cashier');
+    assert.strictEqual(String(issued.approvedBy?.id), '1');
 
     // Grants void_invoice
     const voidCheck = authSvc.verifyEndpointAccess({

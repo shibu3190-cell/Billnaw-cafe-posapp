@@ -183,11 +183,15 @@ async function main() {
       assert.strictEqual(res.success, true);
       assert.strictEqual(res.staff.length, 1);
       assert.strictEqual(res.profile.name, 'Mask Cafe');
-      assert.strictEqual(seenUrls.length, 1, 'Must make exactly 1 lightweight Firestore GET (no stock subdoc)');
-      assert.ok(seenUrls[0].includes('mask.fieldPaths=staff'), `URL must mask staff: ${seenUrls[0]}`);
-      assert.ok(seenUrls[0].includes('mask.fieldPaths=profile'), `URL must mask profile: ${seenUrls[0]}`);
-      assert.ok(seenUrls[0].includes('mask.fieldPaths=deletedStaffIds'), `URL must mask deletedStaffIds: ${seenUrls[0]}`);
-      assert.ok(!seenUrls[0].includes('inventory_stock'), 'Must not fetch inventory_stock');
+      assert.strictEqual(seenUrls.length, 2, 'Must make exactly 2 lightweight Firestore GETs (masked root + private/auth_secrets, no stock subdoc)');
+      const rootUrl = seenUrls.find((u) => u.includes('mask.fieldPaths='));
+      const secretsUrl = seenUrls.find((u) => u.includes('/private/auth_secrets'));
+      assert.ok(rootUrl, `Missing masked root URL in: ${JSON.stringify(seenUrls)}`);
+      assert.ok(secretsUrl, `Missing /private/auth_secrets URL in: ${JSON.stringify(seenUrls)}`);
+      assert.ok(rootUrl.includes('mask.fieldPaths=staff'), `URL must mask staff: ${rootUrl}`);
+      assert.ok(rootUrl.includes('mask.fieldPaths=profile'), `URL must mask profile: ${rootUrl}`);
+      assert.ok(rootUrl.includes('mask.fieldPaths=deletedStaffIds'), `URL must mask deletedStaffIds: ${rootUrl}`);
+      assert.ok(seenUrls.every((u) => !u.includes('inventory_stock')), 'Must not fetch inventory_stock');
     } finally {
       global.fetch = origFetch;
     }
