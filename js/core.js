@@ -9231,8 +9231,24 @@ function applyStationProfileRestrictions() {
     const effectiveIsChef = normRole ? (normRole === 'Kitchen Chef' || normRole === 'Chef') : (profile === STATION_PROFILES.KDS);
     const effectiveIsFloorServer = normRole ? (normRole === 'Floor Server' || normRole === 'Server' || normRole === 'Waiter') : (profile === STATION_PROFILES.WAITER_MOBILE);
 
-    const _syncTableBarAfterRole = () => {
+    const _syncTableBarAfterRole = (asFloorServer = false) => {
         try {
+            const tofbBtn = document.getElementById('tofbCheckoutBtn');
+            if (tofbBtn) {
+                if (asFloorServer) {
+                    tofbBtn.innerHTML = '<span>Ready for Billing</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg>';
+                    tofbBtn.title = 'Mark Table Ready for Billing & Notify Cashier';
+                    tofbBtn.onclick = () => {
+                        if (typeof handleReadyForBilling === 'function') handleReadyForBilling();
+                    };
+                } else {
+                    tofbBtn.innerHTML = '<span>CHECKOUT</span><svg width="14" height="14" viewBox="0 0 24 24"><use href="#icon-arrow-right"></use></svg>';
+                    tofbBtn.title = 'Proceed to Checkout & Settle';
+                    tofbBtn.onclick = () => {
+                        if (typeof checkoutFromTableView === 'function') checkoutFromTableView();
+                    };
+                }
+            }
             if (typeof updateTableOrderFloatingBar === 'function') {
                 const bar = document.getElementById('tableOrderFloatingBar');
                 if (bar && bar.style.display && bar.style.display !== 'none') {
@@ -9260,12 +9276,12 @@ function applyStationProfileRestrictions() {
             dBtn.innerHTML = '<span>CHECKOUT</span><span id="desktopCheckoutBtnSub" style="display: inline-flex; align-items: center;"><svg width="14" height="14" viewBox="0 0 24 24"><use href="#icon-arrow-right"></use></svg></span>';
             dBtn.onclick = () => { if (typeof openCheckoutModal === 'function') openCheckoutModal(); };
         }
-        const mBtn = document.querySelector('.sc-right');
+        const mBtn = document.querySelector('#floatingCart .sc-right') || document.querySelector('.sc-right');
         if (mBtn) {
             mBtn.innerHTML = '<span>CHECKOUT</span><svg width="14" height="14" viewBox="0 0 24 24"><use href="#icon-arrow-right"></use></svg>';
             mBtn.onclick = () => { if (typeof openCheckoutModal === 'function') openCheckoutModal(); };
         }
-        _syncTableBarAfterRole();
+        _syncTableBarAfterRole(false);
         if (typeof enforcePermissions === 'function') enforcePermissions();
         return;
     }
@@ -9305,12 +9321,12 @@ function applyStationProfileRestrictions() {
             dBtn.onclick = handleReadyForBilling;
         }
 
-        const mBtn = document.querySelector('.sc-right');
+        const mBtn = document.querySelector('#floatingCart .sc-right') || document.querySelector('.sc-right');
         if (mBtn) {
             mBtn.innerHTML = '<span>Ready for Billing</span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M13.73 21a2 2 0 0 1-3.46 0"></path></svg>';
             mBtn.onclick = handleReadyForBilling;
         }
-        _syncTableBarAfterRole();
+        _syncTableBarAfterRole(true);
         if (typeof enforcePermissions === 'function') enforcePermissions();
     } else {
         // Cashier Profile: Full CHECKOUT on desktop, mobile cart & Tables floating bar (never overridden by WAITER_MOBILE device tag)
@@ -9330,12 +9346,12 @@ function applyStationProfileRestrictions() {
             dBtn.innerHTML = '<span>CHECKOUT</span><span id="desktopCheckoutBtnSub" style="display: inline-flex; align-items: center;"><svg width="14" height="14" viewBox="0 0 24 24"><use href="#icon-arrow-right"></use></svg></span>';
             dBtn.onclick = () => { if (typeof openCheckoutModal === 'function') openCheckoutModal(); };
         }
-        const mBtn = document.querySelector('.sc-right');
+        const mBtn = document.querySelector('#floatingCart .sc-right') || document.querySelector('.sc-right');
         if (mBtn) {
             mBtn.innerHTML = '<span>CHECKOUT</span><svg width="14" height="14" viewBox="0 0 24 24"><use href="#icon-arrow-right"></use></svg>';
             mBtn.onclick = () => { if (typeof openCheckoutModal === 'function') openCheckoutModal(); };
         }
-        _syncTableBarAfterRole();
+        _syncTableBarAfterRole(false);
         if (typeof enforcePermissions === 'function') enforcePermissions();
     }
 }

@@ -184,7 +184,8 @@ export function normalizeBackendRole(role) {
     clean === 'floor server' || clean === 'server' || clean === 'servers' ||
     clean === 'waiter' || clean === 'waiters' || clean === 'floor_server' ||
     clean === 'floor-server' || clean === 'floorserver' || clean === 'floor staff' ||
-    clean === 'floor_staff' || clean === 'floor-staff' || clean === 'steward' ||
+    clean === 'floor_staff' || clean === 'floor-staff' || clean === 'store staff' ||
+    clean === 'store_staff' || clean === 'store-staff' || clean === 'steward' ||
     clean === 'runner' || clean === 'table server' || clean === 'captain' ||
     clean === 'waitstaff' || clean === 'dining server' || clean === 'staff'
   ) return 'Floor Server';
@@ -646,17 +647,36 @@ export function issueStaffSessionTokenForStore({
     return verifyStaffPinHashServer(cleanPin, candidate, profile, { storeHasCustomAdminPin });
   };
 
-  // 1. Check requested staffId first if provided (active staff only)
-  if (safeRequestedStaffId) {
-    const target = activeStaffList.find(s => String(s.id ?? s.staffId ?? '') === safeRequestedStaffId);
-    if (target && _matchesStaffCandidate(target)) {
-      matchedStaff = target;
-    }
+  // 1. Check requested staffId first if provided (fail closed if deleted/inactive; active staff only)
+  const rawRequestedTarget = safeRequestedStaffId
+    ? rawStaffList.find(s => String(s?.id ?? s?.staffId ?? '') === safeRequestedStaffId)
+    : null;
+  if (safeRequestedStaffId && (deletedStaffIdSet.has(safeRequestedStaffId) || (rawRequestedTarget && !isStaffRecordActive(rawRequestedTarget)))) {
+    return { ok: false, status: 401, error: 'Selected staff account is inactive or removed.' };
+  }
+  const requestedTarget = safeRequestedStaffId
+    ? activeStaffList.find(s => String(s.id ?? s.staffId ?? '') === safeRequestedStaffId)
+    : null;
+  const isExplicitAdminRequest = Boolean(
+    safeRequestedStaffId && (
+      safeRequestedStaffId.toLowerCase() === 'admin' ||
+      (safeRequestedStaffId === '1' && !requestedTarget) ||
+      (requestedTarget && ['Admin', 'Owner', 'SuperAdmin'].includes(normalizeBackendRole(requestedTarget.role)))
+    )
+  );
+  const isExplicitNonAdminRequest = Boolean(safeRequestedStaffId && !isExplicitAdminRequest);
+
+  if (requestedTarget && _matchesStaffCandidate(requestedTarget)) {
+    matchedStaff = requestedTarget;
   }
 
-  // 2. Auto-recognition scan across active store staff list
-  if (!matchedStaff) {
+  // 2. Auto-recognition scan across active store staff list (NEVER cross-match another profile when an explicit non-admin staffId was selected,
+  //    and restrict explicit admin requests to Admin/Owner/SuperAdmin records)
+  if (!matchedStaff && !isExplicitNonAdminRequest) {
     for (const candidate of activeStaffList) {
+      if (isExplicitAdminRequest && !['Admin', 'Owner', 'SuperAdmin'].includes(normalizeBackendRole(candidate.role))) {
+        continue;
+      }
       if (_matchesStaffCandidate(candidate)) {
         matchedStaff = candidate;
         break;
@@ -664,8 +684,8 @@ export function issueStaffSessionTokenForStore({
     }
   }
 
-  // 3. Master Admin PIN fallback (never falls back to unconfigured '1234')
-  if (!matchedStaff) {
+  // 3. Master Admin PIN fallback (never falls back to unconfigured '1234', and never overrides an explicit non-admin staffId)
+  if (!matchedStaff && !isExplicitNonAdminRequest) {
     const existingAdmin = activeStaffList.find(s => {
       const r = normalizeBackendRole(s.role);
       return r === 'Admin' || r === 'Owner' || r === 'SuperAdmin';
@@ -682,9 +702,6 @@ export function issueStaffSessionTokenForStore({
   }
 
   if (!matchedStaff) {
-    const requestedTarget = safeRequestedStaffId
-      ? activeStaffList.find(s => String(s.id ?? s.staffId ?? '') === safeRequestedStaffId)
-      : null;
     const requestedNormRole = requestedTarget ? normalizeBackendRole(requestedTarget.role) : '';
     const isAdminUnlockAttempt = !safeRequestedStaffId ||
       requestedNormRole === 'Admin' ||

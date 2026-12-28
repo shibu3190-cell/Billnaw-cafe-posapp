@@ -1850,6 +1850,196 @@ async function main() {
       assert.strictEqual(logoutFetchCalls.length, 1, 'logoutShop must call /api/auth/logout when token exists in billnaw_shop_session');
       assert.strictEqual(logoutFetchCalls[0].opts.headers.Authorization, 'Bearer sess_fallback_jwt_12345678901234567890');
     });
+
+    await runTest('20. Post-relogin Floor Server Ready-for-Billing: Store Staff alias, strict staffId PIN matching, all 3 buttons & activateStaffProfileSession UI sync', async () => {
+      // 1. Role normalization: Store Staff aliases map to Floor Server on both backend & client
+      assert.strictEqual(authService.normalizeBackendRole('Store Staff'), 'Floor Server');
+      assert.strictEqual(authService.normalizeBackendRole('store_staff'), 'Floor Server');
+      assert.strictEqual(authService.normalizeBackendRole('store-staff'), 'Floor Server');
+
+      const staffJs = fs.readFileSync(path.join(ROOT, 'js/staff.js'), 'utf8');
+      const roleStart = staffJs.indexOf('const ROLES = {');
+      const roleEnd = staffJs.indexOf('window.isFloorServerRole = isFloorServerRole;', roleStart);
+      assert.ok(roleStart !== -1 && roleEnd !== -1, 'Could not locate ROLES / normalizeRole');
+      const roleSb = { window: {} };
+      vm.createContext(roleSb);
+      vm.runInContext(staffJs.slice(roleStart, roleEnd), roleSb);
+      assert.strictEqual(roleSb.normalizeRole('Store Staff'), 'Floor Server');
+      assert.strictEqual(roleSb.normalizeRole('store_staff'), 'Floor Server');
+      assert.strictEqual(roleSb.isFloorServerRole({ role: 'Store Staff' }), true);
+
+      // 2. Backend issueStaffSessionTokenForStore: explicit non-admin staffId must NOT fall through to match Cashier/Admin PIN!
+      const crypto = require('crypto');
+      const makePinHash = (pin, salt) => crypto.createHash('sha256').update(`${pin}:${salt}:billnaw_pin_v2`).digest('hex');
+      const saltAdmin = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const saltCashier = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      const saltFloor = 'cccccccccccccccccccccccccccccccc';
+      const storeDataForPin = {
+        storeCode: 'SHOP-READY-TEST',
+        profile: { adminPinSalt: saltAdmin, adminSaltedPinHash: makePinHash('9988', saltAdmin) },
+        staff: [
+          { id: '1', name: 'Owner', role: 'Admin', pinSalt: saltAdmin, pinHash: makePinHash('9988', saltAdmin), status: 'Active' },
+          { id: 'stf_cash_1', name: 'Cashier A', role: 'Cashier', pinSalt: saltCashier, pinHash: makePinHash('5544', saltCashier), status: 'Active' },
+          { id: 'stf_floor_1', name: 'Ravi', role: 'Store Staff', pinSalt: saltFloor, pinHash: makePinHash('7766', saltFloor), status: 'Active' }
+        ]
+      };
+      const authCtx = {
+        authorized: true,
+        storeCode: 'SHOP-READY-TEST',
+        user: { email: 'owner@ready.test', storeCode: 'SHOP-READY-TEST', role: 'Owner' }
+      };
+
+      // Entering Cashier's PIN while selecting Floor Server card MUST fail closed (401), never return Cashier!
+      const crossCashier = authService.issueStaffSessionTokenForStore({
+        authResult: authCtx,
+        storeState: storeDataForPin,
+        pin: '5544',
+        staffId: 'stf_floor_1'
+      });
+      assert.strictEqual(crossCashier.ok, false, 'Wrong PIN for selected Floor Server must not fall through to Cashier');
+      assert.strictEqual(crossCashier.status, 401);
+
+      // Entering Admin's PIN while selecting Floor Server card MUST also fail closed (401), never return Admin!
+      const crossAdmin = authService.issueStaffSessionTokenForStore({
+        authResult: authCtx,
+        storeState: storeDataForPin,
+        pin: '9988',
+        staffId: 'stf_floor_1'
+      });
+      assert.strictEqual(crossAdmin.ok, false, 'Admin PIN for selected Floor Server must not fall through to Admin');
+      assert.strictEqual(crossAdmin.status, 401);
+
+      // Entering Floor Server's actual PIN returns Floor Server (normalized from 'Store Staff')
+      const validFloor = authService.issueStaffSessionTokenForStore({
+        authResult: authCtx,
+        storeState: storeDataForPin,
+        pin: '7766',
+        staffId: 'stf_floor_1'
+      });
+      assert.strictEqual(validFloor.ok, true);
+      assert.strictEqual(validFloor.staff.role, 'Floor Server');
+
+      // PIN-only auto-recognition (no staffId) still matches Cashier cleanly
+      const autoCashier = authService.issueStaffSessionTokenForStore({
+        authResult: authCtx,
+        storeState: storeDataForPin,
+        pin: '5544'
+      });
+      assert.strictEqual(autoCashier.ok, true);
+      assert.strictEqual(autoCashier.staff.role, 'Cashier');
+
+      // Revoked/inactive staffId '1' MUST fail closed (401) even if Cashier PIN or Master Admin PIN is supplied
+      const revokedOneStore = {
+        ...storeDataForPin,
+        staff: [
+          { id: '1', name: 'Old Staff', role: 'Cashier', pinSalt: saltCashier, pinHash: makePinHash('5544', saltCashier), status: 'Revoked' },
+          { id: 'stf_cash_1', name: 'Cashier A', role: 'Cashier', pinSalt: saltCashier, pinHash: makePinHash('5544', saltCashier), status: 'Active' }
+        ]
+      };
+      const revokedOneRes = authService.issueStaffSessionTokenForStore({
+        authResult: authCtx,
+        storeState: revokedOneStore,
+        pin: '5544',
+        staffId: '1'
+      });
+      assert.strictEqual(revokedOneRes.ok, false, 'Revoked staffId 1 must fail closed and never fall through');
+      assert.strictEqual(revokedOneRes.status, 401);
+
+      // 3. applyStationProfileRestrictions() updates ALL 3 buttons (#desktopCheckoutBtn, #floatingCart .sc-right, AND hidden #tofbCheckoutBtn)
+      const coreJs = fs.readFileSync(path.join(ROOT, 'js/core.js'), 'utf8');
+      const applyStart = coreJs.indexOf('function applyStationProfileRestrictions()');
+      const applyEnd = coreJs.indexOf('window.applyStationProfileRestrictions = applyStationProfileRestrictions;', applyStart);
+      assert.ok(applyStart !== -1 && applyEnd !== -1, 'Could not locate applyStationProfileRestrictions');
+
+      const dBtn = { innerHTML: '<span>CHECKOUT</span>', onclick: null, style: {} };
+      const mBtn = { innerHTML: '<span>CHECKOUT</span>', onclick: null, style: {} };
+      const tofbBtn = { innerHTML: '<span>CHECKOUT</span>', title: '', onclick: null, style: {} };
+      const hiddenBar = { style: { display: 'none' } };
+      let readyClicks = 0;
+      let checkoutClicks = 0;
+      const applySb = {
+        STATION_PROFILES: { BILLING_COUNTER: 'BILLING_COUNTER', KDS: 'KDS', WAITER_MOBILE: 'WAITER_MOBILE', GENERAL_STATION: 'GENERAL_STATION' },
+        localStorage: { getItem: () => 'BILLING_COUNTER' },
+        normalizeRole: roleSb.normalizeRole,
+        handleReadyForBilling: () => { readyClicks++; },
+        openCheckoutModal: () => { checkoutClicks++; },
+        checkoutFromTableView: () => { checkoutClicks++; },
+        enforcePermissions: () => {},
+        updateTableOrderFloatingBar: () => {},
+        document: {
+          getElementById: (id) => {
+            if (id === 'desktopCheckoutBtn') return dBtn;
+            if (id === 'tofbCheckoutBtn') return tofbBtn;
+            if (id === 'tableOrderFloatingBar') return hiddenBar;
+            return null;
+          },
+          querySelector: (sel) => (sel === '#floatingCart .sc-right' || sel === '.sc-right') ? mBtn : null
+        },
+        window: {
+          currentStaff: { id: 'stf_floor_1', name: 'Ravi', role: 'Store Staff' },
+          handleReadyForBilling: () => { readyClicks++; }
+        }
+      };
+      vm.createContext(applySb);
+      vm.runInContext(coreJs.slice(applyStart, applyEnd), applySb);
+      applySb.applyStationProfileRestrictions();
+      assert.ok(dBtn.innerHTML.includes('Ready for Billing'), 'Desktop button must show Ready for Billing for Floor Server');
+      assert.ok(mBtn.innerHTML.includes('Ready for Billing'), 'Mobile POS cart button must show Ready for Billing for Floor Server');
+      assert.ok(tofbBtn.innerHTML.includes('Ready for Billing'), 'Tables bar button (#tofbCheckoutBtn) must update to Ready for Billing even while hidden');
+      tofbBtn.onclick();
+      assert.strictEqual(readyClicks, 1, 'Clicking #tofbCheckoutBtn as Floor Server must trigger handleReadyForBilling');
+
+      // Switching to Cashier restores all 3 buttons to CHECKOUT
+      applySb.window.currentStaff = { id: 'stf_cash_1', name: 'Cashier A', role: 'Cashier' };
+      applySb.applyStationProfileRestrictions();
+      assert.ok(dBtn.innerHTML.includes('CHECKOUT'));
+      assert.ok(mBtn.innerHTML.includes('CHECKOUT'));
+      assert.ok(tofbBtn.innerHTML.includes('CHECKOUT'));
+      tofbBtn.onclick();
+      assert.strictEqual(checkoutClicks, 1, 'Clicking #tofbCheckoutBtn as Cashier must trigger checkoutFromTableView');
+
+      // 4. activateStaffProfileSession() (post-relogin PIN unlock) routes Floor Server to 'tables' & refreshes cart/table pills
+      const cloudSyncJs = fs.readFileSync(path.join(ROOT, 'js/cloud-sync.js'), 'utf8');
+      const actStart = cloudSyncJs.indexOf('function activateStaffProfileSession(staff, options = {})');
+      const actEnd = cloudSyncJs.indexOf('// 3. REAL-TIME STAFF PRESENCE', actStart);
+      assert.ok(actStart !== -1 && actEnd !== -1, 'Could not locate activateStaffProfileSession');
+
+      const actLs = new Map();
+      const actCalls = { switchedTo: null, applied: 0, enforced: 0, cartUpdated: 0, tableSynced: 0, barUpdated: 0 };
+      const actSb = {
+        Date, Math, String, JSON, Promise,
+        localStorage: { getItem: (k) => actLs.has(k) ? actLs.get(k) : null, setItem: (k, v) => actLs.set(k, String(v)), removeItem: (k) => actLs.delete(k) },
+        sessionStorage: { removeItem: () => {} },
+        document: { getElementById: () => null },
+        _cancelStaffPinEntry: () => {},
+        hideStaffProfileSelector: () => {},
+        clearSignedStaffTokens: () => {},
+        normalizeRole: roleSb.normalizeRole,
+        syncSessionRecordToCloud: () => {},
+        startSessionHeartbeat: () => {},
+        registerStaffSessionCloud: () => {},
+        updateStaffTopbarDisplay: () => {},
+        switchView: (v) => { actCalls.switchedTo = v; },
+        applyStationProfileRestrictions: () => { actCalls.applied++; },
+        enforcePermissions: () => { actCalls.enforced++; },
+        updateCartUI: () => { actCalls.cartUpdated++; },
+        syncTableUI: () => { actCalls.tableSynced++; },
+        updateTableOrderFloatingBar: () => { actCalls.barUpdated++; },
+        attachFirestoreListener: () => {},
+        showToast: () => {},
+        window: {}
+      };
+      vm.createContext(actSb);
+      vm.runInContext(cloudSyncJs.slice(actStart, actEnd), actSb);
+      actSb.activateStaffProfileSession({ id: 'stf_floor_1', name: 'Ravi', role: 'Store Staff' }, { preserveStaffToken: true });
+      assert.strictEqual(actSb.window.currentStaff.role, 'Floor Server');
+      assert.strictEqual(actCalls.switchedTo, 'tables', 'Floor Server post-relogin unlock must route to tables view');
+      assert.strictEqual(actCalls.applied, 1);
+      assert.strictEqual(actCalls.enforced, 1);
+      assert.strictEqual(actCalls.cartUpdated, 1);
+      assert.strictEqual(actCalls.tableSynced, 1);
+      assert.strictEqual(actCalls.barUpdated, 1);
+    });
   } finally {
     global.fetch = origFetch;
     await new Promise(resolve => server.close(resolve));

@@ -1645,12 +1645,21 @@ function updateCartUI() {
             desktopBtn.disabled = true;
             if (desktopBtnSub) desktopBtnSub.innerText = `(Empty)`;
         }
-        // Self-healing RBAC guard: ensure Floor Server never sees CHECKOUT after reload/update
-        if (typeof isFloorServerRole === 'function' && isFloorServerRole() && typeof applyStationProfileRestrictions === 'function') {
-            const btnTxt = String(desktopBtn.textContent || '').toUpperCase();
-            if (btnTxt.includes('CHECKOUT')) {
-                applyStationProfileRestrictions();
-            }
+    }
+    // Self-healing RBAC guard: ensure Floor Server never sees CHECKOUT on desktop, mobile cart pill, or tables bar
+    if (typeof isFloorServerRole === 'function' && isFloorServerRole() && typeof applyStationProfileRestrictions === 'function') {
+        const mobileBarBtn = (typeof document !== 'undefined' && typeof document.querySelector === 'function')
+            ? document.querySelector('#floatingCart .sc-right')
+            : null;
+        const tofbBtn = (typeof document !== 'undefined' && typeof document.getElementById === 'function')
+            ? document.getElementById('tofbCheckoutBtn')
+            : null;
+        const hasStaleCheckoutLabel =
+            (desktopBtn && String(desktopBtn.textContent || '').toUpperCase().includes('CHECKOUT')) ||
+            (mobileBarBtn && String(mobileBarBtn.textContent || '').toUpperCase().includes('CHECKOUT')) ||
+            (tofbBtn && String(tofbBtn.textContent || '').toUpperCase().includes('CHECKOUT'));
+        if (hasStaleCheckoutLabel) {
+            applyStationProfileRestrictions();
         }
     }
     

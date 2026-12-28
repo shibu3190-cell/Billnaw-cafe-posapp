@@ -260,7 +260,8 @@ function normalizeRole(roleInput) {
         clean === 'waiter' || clean === 'server' || clean === 'servers' ||
         clean === 'floor server' || clean === 'waiters' || clean === 'floor_server' ||
         clean === 'floor-server' || clean === 'floorserver' || clean === 'floor staff' ||
-        clean === 'floor_staff' || clean === 'floor-staff' || clean === 'steward' ||
+        clean === 'floor_staff' || clean === 'floor-staff' || clean === 'store staff' ||
+        clean === 'store_staff' || clean === 'store-staff' || clean === 'steward' ||
         clean === 'runner' || clean === 'table server' || clean === 'captain' ||
         clean === 'waitstaff' || clean === 'dining server' || clean === 'staff'
     ) return ROLES.SERVER;

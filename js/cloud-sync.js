@@ -667,11 +667,30 @@ function activateStaffProfileSession(staff, options = {}) {
     const slideStaff = document.getElementById('slideStaffName');
     if (slideStaff) slideStaff.innerText = staff.name;
 
+    // 3b. Route to role-appropriate initial view & refresh cart/table action pills after relogin PIN unlock
+    const initialView = (typeof resolveInitialViewForStation === 'function')
+        ? resolveInitialViewForStation(derivedStationProfile, normRole)
+        : (normRole === 'Kitchen Chef' ? 'kds' : (normRole === 'Floor Server' ? 'tables' : 'pos'));
+    if (typeof switchView === 'function') {
+        try { switchView(initialView); } catch (_) {}
+    } else if (typeof switchTab === 'function') {
+        try { switchTab(initialView); } catch (_) {}
+    }
+
     if (typeof applyStationProfileRestrictions === 'function') {
         applyStationProfileRestrictions();
     }
     if (typeof enforcePermissions === 'function') {
         enforcePermissions();
+    }
+    if (typeof updateCartUI === 'function') {
+        try { updateCartUI(); } catch (_) {}
+    }
+    if (typeof syncTableUI === 'function') {
+        try { syncTableUI(); } catch (_) {}
+    }
+    if (typeof updateTableOrderFloatingBar === 'function') {
+        try { updateTableOrderFloatingBar(); } catch (_) {}
     }
     if (typeof attachFirestoreListener === 'function') {
         try { attachFirestoreListener(); } catch (_) {}
