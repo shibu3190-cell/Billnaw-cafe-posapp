@@ -134,9 +134,9 @@ window.promptAdminAuthorizeTerminal = async function() {
     if (!pin) return;
     const cleanPin = pin.trim();
     const hasStoredAdminPin = Boolean(
-        (typeof shopProfile !== 'undefined' && shopProfile?.adminPinHash) ||
+        (typeof shopProfile !== 'undefined' && (shopProfile?.adminPinHash || shopProfile?.adminSaltedPinHash)) ||
         localStorage.getItem('billnaw_admin_pin_hash') ||
-        (typeof staffList !== 'undefined' && Array.isArray(staffList) && staffList.some(s => s && s.role === 'Admin' && (s.pin_hash || s.pinHash || s.pin)))
+        (typeof staffList !== 'undefined' && Array.isArray(staffList) && staffList.some(s => s && (s.role === 'Admin' || s.role === 'Owner') && (s.pin_hash || s.pinHash || s.pin)))
     );
     let isAdminPin = false;
     if (typeof verifyAdminPin === 'function') {
@@ -145,13 +145,11 @@ window.promptAdminAuthorizeTerminal = async function() {
         const storedHash = (typeof shopProfile !== 'undefined' && shopProfile?.adminPinHash) || localStorage.getItem('billnaw_admin_pin_hash');
         if (storedHash && typeof hashString === 'function' && hashString(cleanPin) === storedHash) {
             isAdminPin = true;
-        } else if (!hasStoredAdminPin && cleanPin === '1234') {
-            isAdminPin = true;
         }
     }
     if (!isAdminPin && typeof staffList !== 'undefined' && Array.isArray(staffList)) {
         for (const s of staffList) {
-            if (s && s.role === 'Admin') {
+            if (s && (s.role === 'Admin' || s.role === 'Owner')) {
                 if (typeof verifyStaffPin === 'function' && await verifyStaffPin(s, cleanPin)) {
                     isAdminPin = true;
                     break;
@@ -160,6 +158,42 @@ window.promptAdminAuthorizeTerminal = async function() {
                     break;
                 }
             }
+        }
+    }
+    if (!isAdminPin && !hasStoredAdminPin && typeof fetch === 'function' && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        const authToken = localStorage.getItem('billnaw_auth_token') || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_auth_token') : null);
+        const storeCode = String((typeof shopProfile !== 'undefined' && shopProfile?.storeCode) || localStorage.getItem('billnaw_store_code') || '').trim().toUpperCase();
+        if (authToken && storeCode) {
+            try {
+                const res = await fetch('/api/auth/staff-token', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': `Bearer ${authToken}`,
+                        'x-auth-token': authToken,
+                        'x-shop-id': storeCode,
+                        'x-store-code': storeCode
+                    },
+                    body: JSON.stringify({ storeCode, pin: cleanPin })
+                });
+                const data = res ? await res.json().catch(() => null) : null;
+                const staffRole = String(data?.staff?.role || '').trim().toLowerCase();
+                if (res && res.ok && data && data.success && (staffRole === 'admin' || staffRole === 'owner')) {
+                    isAdminPin = true;
+                    if (data.staffToken) {
+                        try {
+                            localStorage.setItem('billnaw_staff_token', data.staffToken);
+                            if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('billnaw_staff_token', data.staffToken);
+                        } catch (_) {}
+                    }
+                    if (typeof hashString === 'function') {
+                        try { localStorage.setItem('billnaw_admin_pin_hash', hashString(cleanPin)); } catch (_) {}
+                    }
+                } else if (data && data.adminPinSetupRequired && typeof showToast === 'function') {
+                    showToast('Admin PIN is not configured yet. Please set one via Forgot PIN or Settings.', 'warning');
+                    return;
+                }
+            } catch (_) {}
         }
     }
 

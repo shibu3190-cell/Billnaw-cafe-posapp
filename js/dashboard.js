@@ -2379,24 +2379,13 @@ async function saveDailyClosingSummary(targetDate = null) {
         }
     }
 
-    // 2. Direct Firestore Subcollection Persistence: /shops/{storeCode}/reports/{YYYY-MM-DD}
-    if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
-        try {
-            const reportDocRef = (typeof getStoreSubdocRef === 'function')
-                ? getStoreSubdocRef('reports', todayISO)
-                : null;
-            if (reportDocRef) {
-                await window.firestoreSetDoc(reportDocRef, closingSummary, { merge: true });
-                console.log(`[REPORT] Daily closing summary synced to Firestore reports/${todayISO}`);
-            }
-        } catch (fErr) {
-            console.warn('[REPORT] Firestore reports save notice:', fErr?.message || fErr);
-        }
-    }
-
-    // 3. Backend REST sync for multi-tenant backup
+    // 2. Backend Admin SDK REST sync (persists /reports/{YYYY-MM-DD} & daily_summaries server-side)
     if (typeof dispatchBackendStoreSync === 'function') {
-        dispatchBackendStoreSync({ dailyReport: closingSummary }, true);
+        try {
+            await dispatchBackendStoreSync({ dailyReport: closingSummary }, true);
+        } catch (rErr) {
+            console.warn('[REPORT] Backend reports sync notice:', rErr?.message || rErr);
+        }
     }
 
     window.dispatchEvent(new CustomEvent('billnaw:daily-report-saved', { detail: { report: closingSummary } }));

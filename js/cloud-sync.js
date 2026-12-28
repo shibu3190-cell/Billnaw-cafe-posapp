@@ -292,6 +292,72 @@ function backspaceGatewayPin() {
     }
 }
 
+function _hasLocalStaffPinMaterial(staff) {
+    return Boolean(staff && (staff.pin_hash || staff.pinHash || staff.hash || staff.pin || staff.otpHash || staff.initialOtp));
+}
+
+function _hasLocalAdminPinMaterial() {
+    const list = (typeof window !== 'undefined' && Array.isArray(window.staffList)) ? window.staffList : [];
+    return Boolean(
+        (typeof shopProfile !== 'undefined' && (shopProfile?.adminPinHash || shopProfile?.adminSaltedPinHash)) ||
+        (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_admin_pin_hash')) ||
+        list.some(s => s && (s.role === 'Admin' || s.role === 'Owner') && _hasLocalStaffPinMaterial(s))
+    );
+}
+
+async function _cacheLocalVerifiedStaffPin(staff, rawPin) {
+    if (!staff || !rawPin) return;
+    try {
+        const cleanPin = String(rawPin).trim();
+        if (typeof generatePinSalt === 'function' && typeof hashPin === 'function') {
+            const salt = generatePinSalt();
+            const hash = await hashPin(cleanPin, salt);
+            staff.pin_salt = salt;
+            staff.pin_hash = hash;
+            staff.pinSalt = salt;
+            staff.pinHash = hash;
+            delete staff.pin;
+        }
+        if (typeof window !== 'undefined' && Array.isArray(window.staffList)) {
+            const idx = window.staffList.findIndex(s => s && String(s.id) === String(staff.id));
+            if (idx >= 0) {
+                window.staffList[idx] = { ...window.staffList[idx], ...staff };
+            } else {
+                window.staffList.push({ ...staff });
+            }
+            try { localStorage.setItem('billnaw_store_staff', JSON.stringify(window.staffList)); } catch (_) {}
+            if (typeof idb !== 'undefined' && idb.set) idb.set('cafe_staff', window.staffList).catch(() => {});
+        }
+        if ((staff.role === 'Admin' || staff.role === 'Owner') && typeof hashString === 'function') {
+            const legacyAdminHash = hashString(cleanPin);
+            if (typeof window !== 'undefined' && window.shopProfile) {
+                window.shopProfile.adminPinHash = legacyAdminHash;
+            }
+            if (typeof shopProfile !== 'undefined' && shopProfile) {
+                shopProfile.adminPinHash = legacyAdminHash;
+            }
+            try { localStorage.setItem('billnaw_admin_pin_hash', legacyAdminHash); } catch (_) {}
+        }
+        if (typeof saveToLocal === 'function') saveToLocal();
+    } catch (_) {}
+}
+
+function _clearStaleStaffTokens() {
+    try {
+        if (typeof localStorage !== 'undefined') localStorage.removeItem('billnaw_staff_token');
+        if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem('billnaw_staff_token');
+    } catch (_) {}
+}
+
+function _refreshFirebaseAfterStaffAuth() {
+    if (typeof window === 'undefined') return;
+    if (typeof window.forceRefreshFirebaseAuthForStaffChange === 'function') {
+        window.forceRefreshFirebaseAuthForStaffChange().catch(() => {});
+    } else if (typeof window.hydrateFirebaseAuthSessionFromBackend === 'function') {
+        window.hydrateFirebaseAuthSessionFromBackend(true).catch(() => {});
+    }
+}
+
 let _gatewayPinInFlight = false;
 async function confirmStaffProfilePin() {
     if (_gatewayPinInFlight) return;
@@ -308,28 +374,127 @@ async function confirmStaffProfilePin() {
     try {
         let isValid = false;
         let targetStaff = null;
+        const staffSource = (typeof window !== 'undefined' && Array.isArray(window.staffList)) ? window.staffList : [];
+        const isAdminSelection = (_pendingSelectedStaff.role === 'Admin' || _pendingSelectedStaff.id === 'admin');
+        const matched = isAdminSelection
+            ? (staffSource.find(s => s && (s.role === 'Admin' || s.role === 'Owner' || s.id === 'admin' || s.id === 1)) || _pendingSelectedStaff)
+            : staffSource.find(s => String(s.id) === String(_pendingSelectedStaff.id));
+        const hasLocalHash = isAdminSelection ? _hasLocalAdminPinMaterial() : _hasLocalStaffPinMaterial(matched);
+        const isOnlineNow = (typeof navigator === 'undefined' || navigator.onLine !== false);
 
-        if (_pendingSelectedStaff.role === 'Admin' || _pendingSelectedStaff.id === 'admin') {
-            if (typeof verifyAdminPin === 'function') {
+        // 1. Local hash / sandbox verification first (preserves offline shift & VM unit sandboxes without fetch)
+        if (isAdminSelection) {
+            if (typeof verifyAdminPin === 'function' && (hasLocalHash || typeof fetch !== 'function' || !isOnlineNow)) {
                 isValid = await verifyAdminPin(enteredPin);
-            } else {
-                isValid = (enteredPin === '1234');
+            } else if (!hasLocalHash && typeof hashString === 'function') {
+                const storedHash = (typeof shopProfile !== 'undefined' && shopProfile?.adminPinHash)
+                    || (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_admin_pin_hash'));
+                if (storedHash && hashString(enteredPin) === storedHash) {
+                    isValid = true;
+                }
             }
             if (isValid) {
-                const list = (typeof window !== 'undefined' && Array.isArray(window.staffList)) ? window.staffList : [];
-                targetStaff = list.find(s => s && (s.role === 'Admin' || s.id === 'admin' || s.id === 1)) || _pendingSelectedStaff;
+                targetStaff = matched || _pendingSelectedStaff;
             }
-        } else {
-            const staffSource = (typeof window !== 'undefined' && Array.isArray(window.staffList)) ? window.staffList : [];
-            const matched = staffSource.find(s => String(s.id) === String(_pendingSelectedStaff.id));
-            if (matched) {
-                if (typeof verifyStaffPin === 'function') {
-                    isValid = await verifyStaffPin(matched, enteredPin);
-                } else if (typeof verifyPin === 'function' && (matched.pin_salt || matched.pinSalt) && (matched.pin_hash || matched.pinHash)) {
-                    isValid = await verifyPin(enteredPin, matched.pin_salt || matched.pinSalt, matched.pin_hash || matched.pinHash);
-                }
-                if (isValid) {
-                    targetStaff = matched;
+        } else if (matched) {
+            if (typeof verifyStaffPin === 'function' && (hasLocalHash || typeof fetch !== 'function' || !isOnlineNow)) {
+                isValid = await verifyStaffPin(matched, enteredPin);
+            } else if (typeof verifyPin === 'function' && (matched.pin_salt || matched.pinSalt) && (matched.pin_hash || matched.pinHash)) {
+                isValid = await verifyPin(enteredPin, matched.pin_salt || matched.pinSalt, matched.pin_hash || matched.pinHash);
+            }
+            if (isValid) {
+                targetStaff = matched;
+            }
+        }
+
+        // 2. Dual-path online fallback via POST /api/auth/staff-token when local hashes are stripped/absent
+        if (!isValid && !hasLocalHash && typeof fetch === 'function' && isOnlineNow) {
+            const activeShopToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token'))
+                || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
+                || '';
+            const storeCode = String(
+                (typeof window !== 'undefined' && window.shopProfile && window.shopProfile.storeCode)
+                || (typeof localStorage !== 'undefined' && (localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_shop_code')))
+                || ''
+            ).trim().toUpperCase();
+
+            if (activeShopToken && storeCode) {
+                let authPromise = null;
+                try {
+                    authPromise = fetch('/api/auth/staff-token', {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Authorization': `Bearer ${activeShopToken}`,
+                            'x-auth-token': activeShopToken,
+                            'x-shop-id': storeCode,
+                            'x-store-code': storeCode
+                        },
+                        body: JSON.stringify({
+                            storeCode,
+                            pin: enteredPin,
+                            staffId: (matched && matched.id !== undefined && matched.id !== 'admin') ? matched.id : undefined,
+                            elevateMenu: false,
+                            elevateVoid: false
+                        })
+                    });
+                    if (typeof window !== 'undefined') window._staffTokenInFlightPromise = authPromise;
+                    const res = await authPromise;
+                    const data = res ? await res.json().catch(() => null) : null;
+                    if (res && res.ok && data && data.success) {
+                        if (data.requiresFirstLoginPinChange) {
+                            const onboardingStaff = { ...(matched || _pendingSelectedStaff), ...(data.staff || {}), mustChangePin: true, otpConsumed: false };
+                            _cancelStaffPinEntry();
+                            hideStaffProfileSelector(true);
+                            if (typeof openFirstLoginPinModal === 'function') {
+                                openFirstLoginPinModal(onboardingStaff, enteredPin);
+                            } else {
+                                activateStaffProfileSession(onboardingStaff);
+                            }
+                            return;
+                        }
+                        if (data.staffToken) {
+                            const resolvedStaff = { ...(matched || _pendingSelectedStaff), ...(data.staff || {}) };
+                            try {
+                                if (typeof localStorage !== 'undefined') localStorage.setItem('billnaw_staff_token', data.staffToken);
+                                if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('billnaw_staff_token', data.staffToken);
+                            } catch (_) {}
+                            await _cacheLocalVerifiedStaffPin(resolvedStaff, enteredPin);
+                            activateStaffProfileSession(resolvedStaff, { preserveStaffToken: true });
+                            _refreshFirebaseAfterStaffAuth();
+                            if (typeof flushOfflineSyncQueue === 'function') {
+                                flushOfflineSyncQueue(true).catch(() => {});
+                            }
+                            return;
+                        }
+                    } else if (res && (res.status === 401 || res.status === 403)) {
+                        _clearStaleStaffTokens();
+                        if (data && data.adminPinSetupRequired) {
+                            if (typeof showToast === 'function') {
+                                showToast("Admin PIN is not configured yet. Please set an Admin PIN via Forgot PIN or Settings.", "warning");
+                            }
+                            clearGatewayPin();
+                            return;
+                        }
+                    } else if (!res || !res.ok) {
+                        console.warn('[CloudSync] Backend PIN check failed with HTTP', res ? res.status : 'unknown');
+                        if (typeof showToast === 'function') {
+                            showToast("Unable to verify PIN with server right now. Please try again.", "warning");
+                        }
+                        clearGatewayPin();
+                        return;
+                    }
+                } catch (netErr) {
+                    console.warn('[CloudSync] Backend PIN check network error:', netErr?.message || netErr);
+                    if (typeof showToast === 'function') {
+                        showToast("Network error while verifying PIN. Please check your connection and try again.", "warning");
+                    }
+                    clearGatewayPin();
+                    return;
+                } finally {
+                    if (typeof window !== 'undefined' && window._staffTokenInFlightPromise === authPromise) {
+                        window._staffTokenInFlightPromise = null;
+                    }
                 }
             }
         }
@@ -348,11 +513,45 @@ async function confirmStaffProfilePin() {
             }
             activateStaffProfileSession(targetStaff);
             if (typeof requestSignedStaffToken === 'function') {
-                Promise.resolve(requestSignedStaffToken(targetStaff, enteredPin)).then(() => {
+                Promise.resolve(requestSignedStaffToken(targetStaff, enteredPin)).then((tokResult) => {
+                    const hasToken = Boolean(tokResult && (typeof tokResult === 'string' || tokResult.ok !== false));
+                    if (!hasToken) {
+                        const errMeta = (tokResult && typeof tokResult === 'object')
+                            ? tokResult
+                            : ((typeof window !== 'undefined' && window._lastStaffTokenResult) ? window._lastStaffTokenResult : null);
+                        if (errMeta && (errMeta.status === 401 || errMeta.status === 403 || tokResult?.ok === false)) {
+                            _clearStaleStaffTokens();
+                        }
+                        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+                            console.warn('[CloudSync] Staff token acquisition failed:', errMeta || 'No token returned');
+                            if (typeof showToast === 'function') {
+                                const msg = (errMeta && errMeta.status === 401)
+                                    ? 'Staff session rejected by server (401). Please re-enter your PIN or sign in again.'
+                                    : 'Signed staff token could not be refreshed; cloud sync may require re-authentication.';
+                                showToast(msg, 'warning');
+                            }
+                        } else {
+                            console.info('[CloudSync] Offline shift active; signed staff token deferred until back online.');
+                        }
+                        return;
+                    }
+                    _refreshFirebaseAfterStaffAuth();
                     if (typeof flushOfflineSyncQueue === 'function') {
                         flushOfflineSyncQueue(true).catch(() => {});
                     }
-                }).catch(() => {});
+                }).catch((err) => {
+                    if (err && (err.status === 401 || err.status === 403)) {
+                        _clearStaleStaffTokens();
+                    }
+                    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+                        console.warn('[CloudSync] Staff token acquisition error:', err?.message || err);
+                        if (typeof showToast === 'function') {
+                            showToast('Staff token acquisition failed: ' + (err?.message || 'Please check connection and retry.'), 'warning');
+                        }
+                    } else {
+                        console.info('[CloudSync] Offline shift active; signed staff token deferred.');
+                    }
+                });
             }
         } else {
             if (typeof showToast === 'function') showToast("Incorrect PIN / OTP. Please try again.", "error");
@@ -501,6 +700,58 @@ function _clearStaffPresenceInitRetry() {
     }
 }
 
+async function _sendStaffPresenceBackend(action, payload = {}, { keepalive = false } = {}) {
+    if (typeof fetch !== 'function') return false;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+    const activeToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token'))
+        || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
+        || '';
+    const storeCode = String(
+        (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null)
+        || (typeof window !== 'undefined' && window.shopProfile && window.shopProfile.storeCode)
+        || (typeof localStorage !== 'undefined' && (localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_shop_code')))
+        || ''
+    ).trim().toUpperCase();
+    if (!activeToken || !storeCode) return false;
+    if (!keepalive && typeof window !== 'undefined' && window._staffTokenInFlightPromise) {
+        try { await Promise.resolve(window._staffTokenInFlightPromise).catch(() => null); } catch (_) {}
+    }
+    const staffToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
+        || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
+        || '';
+    const headers = {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${activeToken}`,
+        'x-auth-token': activeToken,
+        'x-shop-id': storeCode,
+        'x-store-code': storeCode
+    };
+    if (staffToken) headers['x-staff-token'] = staffToken;
+    try {
+        const res = await fetch('/api/staff-sessions/presence', {
+            method: 'POST',
+            keepalive: Boolean(keepalive),
+            headers,
+            body: JSON.stringify({
+                storeCode,
+                action,
+                ...payload
+            })
+        });
+        return Boolean(res && res.ok);
+    } catch (_) {
+        return false;
+    }
+}
+
+function _hasAuthenticatedBackendPresenceContext() {
+    if (typeof fetch !== 'function') return false;
+    const activeToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token'))
+        || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
+        || '';
+    return Boolean(activeToken);
+}
+
 async function registerStaffSessionCloud(staff) {
     if (!staff || !staff.id) return;
     _clearStaffPresenceInitRetry();
@@ -534,17 +785,21 @@ async function registerStaffSessionCloud(staff) {
 
     const _writeOnlinePresence = async () => {
         if (!_isStillCurrentSession()) return false;
+        const payloadNow = { ...sessionPayload, lastHeartbeat: new Date().toISOString() };
+        if (_hasAuthenticatedBackendPresenceContext()) {
+            return await _sendStaffPresenceBackend('online', payloadNow);
+        }
         if (!window.firestoreDB || !window.firestoreDoc || !window.firestoreSetDoc) return false;
         // Wait for Firebase Auth hydration when window.auth is present so rules never reject with permission-denied
         if (window.auth && !window.auth.currentUser) return false;
         const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
         const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', expectedStaffId);
         if (!docRef) return false;
-        await window.firestoreSetDoc(docRef, { ...sessionPayload, lastHeartbeat: new Date().toISOString() }, { merge: true });
+        await window.firestoreSetDoc(docRef, payloadNow, { merge: true });
         return true;
     };
 
-    // Write to Firestore /{rootCollection}/{shopId}/staffSessions/{staffId}
+    // Route presence through Admin SDK backend endpoint (/api/staff-sessions/presence) when authenticated
     let wroteNow = false;
     try {
         wroteNow = await _writeOnlinePresence();
@@ -608,17 +863,21 @@ function _startStaffPresenceHeartbeat(shopId, staffId, sessionEpoch) {
         const status = 'online';
         const elapsedMins = Math.floor((Date.now() - _sessionStartTime) / 60000);
         const totalMinutes = _cachedActiveMinutes + elapsedMins;
+        const hbPayload = {
+            staffId: String(staffId),
+            status: status,
+            lastHeartbeat: new Date().toISOString(),
+            totalActiveMinutesToday: totalMinutes
+        };
 
         try {
-            if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
+            if (_hasAuthenticatedBackendPresenceContext()) {
+                await _sendStaffPresenceBackend('heartbeat', hbPayload);
+            } else if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
                 const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
                 const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', staffId);
                 if (docRef) {
-                    await window.firestoreSetDoc(docRef, {
-                        status: status,
-                        lastHeartbeat: new Date().toISOString(),
-                        totalActiveMinutesToday: totalMinutes
-                    }, { merge: true });
+                    await window.firestoreSetDoc(docRef, hbPayload, { merge: true });
                 }
             }
         } catch(e) {
@@ -636,15 +895,20 @@ function stopStaffPresenceHeartbeat() {
     }
 
     if (_currentSessionStaffId) {
+        const offlineStaffId = String(_currentSessionStaffId);
         const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (window.shopProfile && window.shopProfile.id);
-        if (shopId && window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
+        const offlinePayload = {
+            staffId: offlineStaffId,
+            status: 'offline',
+            lastHeartbeat: new Date().toISOString()
+        };
+        if (_hasAuthenticatedBackendPresenceContext()) {
+            _sendStaffPresenceBackend('offline', offlinePayload, { keepalive: true }).catch(() => {});
+        } else if (shopId && window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
             const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
-            const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', String(_currentSessionStaffId));
+            const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', offlineStaffId);
             if (docRef) {
-                window.firestoreSetDoc(docRef, {
-                    status: 'offline',
-                    lastHeartbeat: new Date().toISOString()
-                }, { merge: true }).catch(() => {});
+                window.firestoreSetDoc(docRef, offlinePayload, { merge: true }).catch(() => {});
             }
         }
         _currentSessionStaffId = null;
@@ -659,16 +923,23 @@ if (typeof window !== 'undefined') {
 
     document.addEventListener('visibilitychange', () => {
         if (_currentSessionStaffId) {
-            const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (window.shopProfile && window.shopProfile.id);
-            if (shopId && window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
-                const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
-                const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', String(_currentSessionStaffId));
-                if (docRef) {
-                    const status = document.visibilityState === 'hidden' ? 'away' : 'online';
-                    window.firestoreSetDoc(docRef, {
-                        status: status,
-                        lastHeartbeat: new Date().toISOString()
-                    }, { merge: true }).catch(() => {});
+            const visStaffId = String(_currentSessionStaffId);
+            const status = document.visibilityState === 'hidden' ? 'away' : 'online';
+            const visPayload = {
+                staffId: visStaffId,
+                status: status,
+                lastHeartbeat: new Date().toISOString()
+            };
+            if (_hasAuthenticatedBackendPresenceContext()) {
+                _sendStaffPresenceBackend(status, visPayload, { keepalive: status === 'away' }).catch(() => {});
+            } else {
+                const shopId = (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) || (window.shopProfile && window.shopProfile.id);
+                if (shopId && window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
+                    const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
+                    const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', visStaffId);
+                    if (docRef) {
+                        window.firestoreSetDoc(docRef, visPayload, { merge: true }).catch(() => {});
+                    }
                 }
             }
         }

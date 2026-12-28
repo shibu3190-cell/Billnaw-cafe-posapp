@@ -2106,7 +2106,7 @@ function _getLocalHardwarePrinterSummary() {
 
 function publishDevicePrinterCapability(force = false) {
     try {
-        if (typeof window === 'undefined' || !window.firestoreDB || !window.firestoreDoc || !window.firestoreSetDoc) return;
+        if (typeof window === 'undefined') return;
         // Guard: NEVER create a skeleton /devices/{devId} doc before device pairing/authorization finishes!
         const devStatus = (typeof localStorage !== 'undefined') ? localStorage.getItem('billnaw_device_status') : null;
         if (devStatus !== 'AUTHORIZED') return;
@@ -2121,15 +2121,17 @@ function publishDevicePrinterCapability(force = false) {
         const sig = `${shopId}|${devId}|${canServeAsRelayHost}|${summary.transport || ''}|${summary.isMasterHub}|${summary.staffRole}`;
         if (!force && sig === _lastPublishedPrinterCapabilitySig) return;
         _lastPublishedPrinterCapabilitySig = sig;
-        const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
-        const devRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'devices', devId);
-        window.firestoreSetDoc(devRef, {
-            printerConnected: canServeAsRelayHost,
-            printerTransport: canServeAsRelayHost ? summary.transport : null,
-            isPrintHub: Boolean(summary.isMasterHub && canServeAsRelayHost),
-            printerStaffRole: summary.staffRole || 'Counter',
-            printerUpdatedAt: new Date().toISOString()
-        }, { merge: true }).catch(() => {});
+        if (typeof window.dispatchBackendDeviceSync === 'function') {
+            window.dispatchBackendDeviceSync('printer_capability', {
+                storeCode: shopId,
+                deviceId: devId,
+                printerConnected: canServeAsRelayHost,
+                printerTransport: canServeAsRelayHost ? summary.transport : null,
+                isPrintHub: Boolean(summary.isMasterHub && canServeAsRelayHost),
+                printerStaffRole: summary.staffRole || 'Counter',
+                printerUpdatedAt: new Date().toISOString()
+            }).catch(() => {});
+        }
     } catch (_) {}
 }
 window.publishDevicePrinterCapability = publishDevicePrinterCapability;

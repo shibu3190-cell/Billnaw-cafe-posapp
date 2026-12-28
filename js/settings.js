@@ -487,32 +487,56 @@ function saveSettings() {
     }
     
     const adminPinSetup = document.getElementById('adminPinSetup');
-    if (adminPinSetup && adminPinSetup.value.length >= 4) {
-        const enteredPinVal = adminPinSetup.value.trim();
+    const enteredPinVal = adminPinSetup ? String(adminPinSetup.value || '').trim() : '';
+    if (enteredPinVal.length > 0) {
+        if (!/^\d{4}$/.test(enteredPinVal)) {
+            if (typeof showToast === 'function') showToast('Admin PIN must be exactly 4 numeric digits.', 'error');
+            if (adminPinSetup) adminPinSetup.focus();
+            return;
+        }
+        const isTrivialAdminPin = (typeof isTrivialPinClient === 'function')
+            ? isTrivialPinClient(enteredPinVal)
+            : (/^(\d)\1{3}$/.test(enteredPinVal) || ['1234', '4321', '0123', '9876'].includes(enteredPinVal));
+        if (isTrivialAdminPin) {
+            if (typeof showToast === 'function') showToast('Admin PIN cannot be trivial (1234, 0000, 1111, etc.). Please choose a stronger 4-digit PIN.', 'error');
+            if (adminPinSetup) {
+                adminPinSetup.value = '';
+                adminPinSetup.focus();
+            }
+            return;
+        }
         shopProfile.adminPinHash = hashString(enteredPinVal);
         try {
             localStorage.setItem('billnaw_admin_pin_hash', shopProfile.adminPinHash);
         } catch(e) {}
         adminPinSetup.value = '';
 
-        // Synchronize Admin in staffList as well
+        // Synchronize Admin in staffList as well and route through backend API
         const sList = (typeof staffList !== 'undefined' && Array.isArray(staffList)) ? staffList : (window.staffList || []);
-        const adminStaff = sList.find(s => s.role === 'Admin');
-        if (adminStaff) {
-            if (typeof generatePinSalt === 'function' && typeof hashPin === 'function') {
-                const salt = generatePinSalt();
-                adminStaff.pin_salt = salt;
-                adminStaff.pinSalt = salt;
-                hashPin(enteredPinVal, salt).then(h => {
+        const adminStaff = sList.find(s => s && s.role === 'Admin');
+        if (typeof generatePinSalt === 'function' && typeof hashPin === 'function') {
+            const salt = generatePinSalt();
+            hashPin(enteredPinVal, salt).then(h => {
+                shopProfile.adminPinSalt = salt;
+                shopProfile.adminSaltedPinHash = h;
+                if (adminStaff) {
+                    adminStaff.pin_salt = salt;
+                    adminStaff.pinSalt = salt;
                     adminStaff.pin_hash = h;
                     adminStaff.pinHash = h;
                     delete adminStaff.pin;
-                    if (typeof saveToLocal === 'function') saveToLocal();
-                    if (typeof idb !== 'undefined' && idb.set) idb.set('cafe_staff', sList).catch(() => {});
-                    try { localStorage.setItem('billnaw_store_staff', JSON.stringify(sList)); } catch(e) {}
-                    if (typeof persistStaffToFirestore === 'function') persistStaffToFirestore(adminStaff);
-                }).catch(() => {});
-            }
+                }
+                if (typeof saveToLocal === 'function') saveToLocal();
+                if (typeof idb !== 'undefined' && idb.set) idb.set('cafe_staff', sList).catch(() => {});
+                try { localStorage.setItem('billnaw_store_staff', JSON.stringify(sList)); } catch(e) {}
+                if (typeof dispatchBackendStoreSync === 'function') {
+                    dispatchBackendStoreSync({ profile: shopProfile, staff: sList }, true);
+                } else if (adminStaff && typeof persistStaffToFirestore === 'function') {
+                    persistStaffToFirestore(adminStaff);
+                }
+            }).catch(() => {});
+        } else if (adminStaff && typeof persistStaffToFirestore === 'function') {
+            persistStaffToFirestore(adminStaff);
         }
     }
     
@@ -2068,6 +2092,9 @@ function factoryReset() {
         if (typeof window.stopBackgroundSync === 'function') try { window.stopBackgroundSync(); } catch (e) {}
         if (typeof window.stopSessionHeartbeat === 'function') try { window.stopSessionHeartbeat(); } catch (e) {}
         if (typeof window.stopStaffPresenceHeartbeat === 'function') try { window.stopStaffPresenceHeartbeat(); } catch (e) {}
+        if (typeof window !== 'undefined' && window.auth && typeof window.firebaseSignOut === 'function') {
+            window.firebaseSignOut(window.auth).catch(() => {});
+        }
         indexedDB.deleteDatabase('CafePOS_DB');
         localStorage.clear();
         location.reload();
@@ -2199,7 +2226,7 @@ async function confirmClearAllData() {
             if (typeof dispatchBackendStoreSync === 'function') {
                 await dispatchBackendStoreSync(cleanPayload, true);
             }
-            if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc && typeof getStoreDocRef === 'function') {
+            if ((typeof dispatchBackendStoreSync !== 'function' || window.BILLNAW_ALLOW_DUAL_SDK_WRITE === true) && window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc && typeof getStoreDocRef === 'function') {
                 const storeDocRef = getStoreDocRef();
                 if (storeDocRef) {
                     await window.firestoreSetDoc(storeDocRef, cleanPayload, { merge: true }).catch(() => {});
@@ -2694,15 +2721,16 @@ async function confirmApproveDevicePairing(e) {
         return;
     }
 
-    // 2. Verify Master Admin PIN (do not fall back to '1234' when a custom Admin PIN hash exists)
+    // 2. Verify Master Admin PIN (never fall back to '1234'; verify via backend when local hashes are stripped)
     const hasStoredAdminPin = Boolean(
         shopProfile?.adminPinHash ||
+        shopProfile?.adminSaltedPinHash ||
         localStorage.getItem('billnaw_admin_pin_hash') ||
-        (Array.isArray(staffList) && staffList.some(s => s && s.role === 'Admin' && (s.pin_hash || s.pinHash || s.pin)))
+        (Array.isArray(staffList) && staffList.some(s => s && (s.role === 'Admin' || s.role === 'Owner') && (s.pin_hash || s.pinHash || s.pin)))
     );
     let isPinValid = (typeof verifyAdminPin === 'function')
         ? await verifyAdminPin(enteredAdminPin)
-        : ((typeof hashString === 'function' && (shopProfile?.adminPinHash || localStorage.getItem('billnaw_admin_pin_hash')) && hashString(enteredAdminPin) === (shopProfile?.adminPinHash || localStorage.getItem('billnaw_admin_pin_hash'))) || (!hasStoredAdminPin && enteredAdminPin === '1234'));
+        : (typeof hashString === 'function' && Boolean(shopProfile?.adminPinHash || localStorage.getItem('billnaw_admin_pin_hash')) && hashString(enteredAdminPin) === (shopProfile?.adminPinHash || localStorage.getItem('billnaw_admin_pin_hash')));
     if (!isPinValid && Array.isArray(staffList)) {
         for (const s of staffList) {
             if (s.role === 'Admin') {
@@ -2716,6 +2744,30 @@ async function confirmApproveDevicePairing(e) {
                     break;
                 }
             }
+        }
+    }
+    if (!isPinValid && !hasStoredAdminPin && enteredAdminPin && typeof fetch === 'function' && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        const authToken = localStorage.getItem('billnaw_auth_token') || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_auth_token') : null);
+        const storeCode = String((typeof shopProfile !== 'undefined' && shopProfile?.storeCode) || localStorage.getItem('billnaw_store_code') || '').trim().toUpperCase();
+        if (authToken && storeCode) {
+            try {
+                const res = await fetch('/api/auth/staff-token', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': `Bearer ${authToken}`,
+                        'x-auth-token': authToken,
+                        'x-shop-id': storeCode,
+                        'x-store-code': storeCode
+                    },
+                    body: JSON.stringify({ storeCode, pin: enteredAdminPin })
+                });
+                const data = res ? await res.json().catch(() => null) : null;
+                const staffRole = String(data?.staff?.role || '').trim().toLowerCase();
+                if (res && res.ok && data && data.success && (staffRole === 'admin' || staffRole === 'owner')) {
+                    isPinValid = true;
+                }
+            } catch (_) {}
         }
     }
 
@@ -2736,6 +2788,51 @@ async function confirmApproveDevicePairing(e) {
     });
 }
 window.confirmApproveDevicePairing = confirmApproveDevicePairing;
+
+async function _syncDeviceUpdateToBackend(action, deviceId, updates) {
+    const payload = { deviceId, ...updates };
+    if (typeof window !== 'undefined' && typeof window.dispatchBackendDeviceSync === 'function') {
+        return await window.dispatchBackendDeviceSync(action, payload);
+    }
+    const activeToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token'))
+        || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
+        || '';
+    const storeCode = String(
+        (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null)
+        || (typeof shopProfile !== 'undefined' && shopProfile?.storeCode)
+        || (typeof localStorage !== 'undefined' && (localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_shop_code')))
+        || ''
+    ).trim().toUpperCase();
+    if (typeof fetch === 'function' && activeToken && storeCode && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        const staffToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
+            || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
+            || '';
+        const res = await fetch('/api/devices/sync', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${activeToken}`,
+                'x-auth-token': activeToken,
+                'x-shop-id': storeCode,
+                'x-store-code': storeCode,
+                ...(staffToken ? { 'x-staff-token': staffToken } : {})
+            },
+            body: JSON.stringify({ storeCode, action, deviceId, device: payload, ...payload })
+        });
+        if (!res.ok) {
+            const errJson = await res.json().catch(() => null);
+            throw new Error((errJson && errJson.error) || `Device sync failed (${res.status})`);
+        }
+        return await res.json().catch(() => ({ success: true }));
+    }
+    if (typeof setTenantDevice === 'function') {
+        return await setTenantDevice(deviceId, updates);
+    }
+    if (window.firestoreDB && window.firestoreSetDoc && typeof getStoreSubdocRef === 'function') {
+        const devRef = getStoreSubdocRef('devices', deviceId);
+        if (devRef) return await window.firestoreSetDoc(devRef, updates, { merge: true });
+    }
+}
 
 async function approveDevicePairing(deviceId, options = {}) {
     if (!_requireAdminAccess('approve devices', 'authorizedDevicesModal')) return;
@@ -2770,14 +2867,9 @@ async function approveDevicePairing(deviceId, options = {}) {
     }
     renderAuthorizedDevicesHub();
 
-    // 2. Cloud update to Firestore
+    // 2. Cloud update via Admin SDK backend (/api/devices/sync)
     try {
-        if (typeof setTenantDevice === 'function') {
-            await setTenantDevice(deviceId, updates);
-        } else if (window.firestoreDB && window.firestoreSetDoc && typeof getStoreSubdocRef === 'function') {
-            const devRef = getStoreSubdocRef('devices', deviceId);
-            if (devRef) await window.firestoreSetDoc(devRef, updates, { merge: true });
-        }
+        await _syncDeviceUpdateToBackend('approve_pair', deviceId, updates);
         if (typeof showToast === 'function') showToast(`Terminal "${stationName}" approved successfully.`, 'success');
     } catch (err) {
         console.error('Error approving device:', err);
@@ -2816,14 +2908,9 @@ async function revokeAuthorizedDevice(deviceId) {
     }
     renderAuthorizedDevicesHub();
 
-    // 2. Cloud update to Firestore
+    // 2. Cloud update via Admin SDK backend (/api/devices/sync)
     try {
-        if (typeof setTenantDevice === 'function') {
-            await setTenantDevice(deviceId, updates);
-        } else if (window.firestoreDB && window.firestoreSetDoc && typeof getStoreSubdocRef === 'function') {
-            const devRef = getStoreSubdocRef('devices', deviceId);
-            if (devRef) await window.firestoreSetDoc(devRef, updates, { merge: true });
-        }
+        await _syncDeviceUpdateToBackend('revoke', deviceId, updates);
         if (typeof showToast === 'function') showToast('Terminal access revoked.');
     } catch (err) {
         console.error('Error revoking device:', err);
@@ -2852,12 +2939,7 @@ async function resumeAuthorizedDevice(deviceId) {
     renderAuthorizedDevicesHub();
 
     try {
-        if (typeof setTenantDevice === 'function') {
-            await setTenantDevice(deviceId, updates);
-        } else if (window.firestoreDB && window.firestoreSetDoc && typeof getStoreSubdocRef === 'function') {
-            const devRef = getStoreSubdocRef('devices', deviceId);
-            if (devRef) await window.firestoreSetDoc(devRef, updates, { merge: true });
-        }
+        await _syncDeviceUpdateToBackend('resume', deviceId, updates);
         if (typeof showToast === 'function') showToast(`Terminal "${dev ? dev.deviceName : deviceId}" access resumed!`, 'success');
     } catch (err) {
         console.error('Error resuming device:', err);
@@ -2875,12 +2957,7 @@ async function rejectPendingDevice(deviceId) {
     }
     renderAuthorizedDevicesHub();
     try {
-        if (typeof setTenantDevice === 'function') {
-            await setTenantDevice(deviceId, updates);
-        } else if (window.firestoreDB && window.firestoreSetDoc && typeof getStoreSubdocRef === 'function') {
-            const devRef = getStoreSubdocRef('devices', deviceId);
-            if (devRef) await window.firestoreSetDoc(devRef, updates, { merge: true });
-        }
+        await _syncDeviceUpdateToBackend('revoke', deviceId, updates);
     } catch (e) {}
 }
 window.rejectPendingDevice = rejectPendingDevice;
@@ -2953,6 +3030,9 @@ async function switchActiveShopCloudStore(newCode) {
     if (typeof window.stopBackgroundSync === 'function') try { window.stopBackgroundSync(); } catch (e) {}
     if (typeof window.stopSessionHeartbeat === 'function') try { window.stopSessionHeartbeat(); } catch (e) {}
     if (typeof window.stopStaffPresenceHeartbeat === 'function') try { window.stopStaffPresenceHeartbeat(); } catch (e) {}
+    if (typeof window !== 'undefined' && window.auth && typeof window.firebaseSignOut === 'function') {
+        await window.firebaseSignOut(window.auth).catch(() => {});
+    }
 
     if (typeof clearAllTenantLocalData === 'function') {
         await clearAllTenantLocalData();

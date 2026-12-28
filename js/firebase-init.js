@@ -155,6 +155,7 @@ async function initFirebaseFromBackend() {
     let _firebaseTokenBackoffMs = 5000;
     let _firebaseTokenBackoffUntil = 0;
     let _firebaseTokenRefreshTimer = null;
+    let _isTransitioningStaffFirebaseAuth = false;
     function clearFirebaseTokenRefreshTimer() {
         if (_firebaseTokenRefreshTimer) {
             clearTimeout(_firebaseTokenRefreshTimer);
@@ -164,14 +165,15 @@ async function initFirebaseFromBackend() {
     window.clearFirebaseTokenRefreshTimer = clearFirebaseTokenRefreshTimer;
     function _recordFirebaseTokenBackoff() {
         _firebaseTokenBackoffUntil = Date.now() + _firebaseTokenBackoffMs;
-        _firebaseTokenBackoffMs = Math.min(_firebaseTokenBackoffMs * 2, 1800000); // up to 30m cap
+        _firebaseTokenBackoffMs = Math.min(_firebaseTokenBackoffMs * 2, 300000); // up to 5m cap
     }
-    function scheduleFirebaseTokenRefresh() {
+    function scheduleFirebaseTokenRefresh(delayMs = 50 * 60 * 1000) {
         clearFirebaseTokenRefreshTimer();
+        const safeDelay = Math.max(1000, Number(delayMs) || (50 * 60 * 1000));
         _firebaseTokenRefreshTimer = setTimeout(() => {
             _firebaseTokenRefreshTimer = null;
             hydrateFirebaseAuthSessionFromBackend(true).catch(() => false);
-        }, 50 * 60 * 1000);
+        }, safeDelay);
         if (typeof _firebaseTokenRefreshTimer?.unref === 'function') {
             _firebaseTokenRefreshTimer.unref();
         }
@@ -182,12 +184,18 @@ async function initFirebaseFromBackend() {
             clearFirebaseTokenRefreshTimer();
             return false;
         }
+        if (typeof window !== 'undefined' && window._staffTokenInFlightPromise) {
+            try { await Promise.resolve(window._staffTokenInFlightPromise).catch(() => null); } catch (_) {}
+        }
         if (auth.currentUser && !force) {
             scheduleFirebaseTokenRefresh();
             return true;
         }
         if (!force && Date.now() < _firebaseTokenBackoffUntil) return false;
-        if (_firebaseTokenHydrationInFlight) return _firebaseTokenHydrationInFlight;
+        if (_firebaseTokenHydrationInFlight) {
+            if (!force) return _firebaseTokenHydrationInFlight;
+            try { await _firebaseTokenHydrationInFlight.catch(() => false); } catch (_) {}
+        }
         const nowMs = Date.now();
         if (!force && (nowMs - _firebaseTokenHydrationLastAttemptAt) < 15000) return false;
 
@@ -199,20 +207,35 @@ async function initFirebaseFromBackend() {
         _firebaseTokenHydrationInFlight = (async () => {
             try {
                 const requestStoreCode = localStorage.getItem('billnaw_store_code') || sessionStorage.getItem('billnaw_store_code') || '';
+                const requestStaffToken = localStorage.getItem('billnaw_staff_token') || sessionStorage.getItem('billnaw_staff_token') || '';
                 const headers = { 'Authorization': `Bearer ${activeToken}` };
                 if (requestStoreCode) headers['x-store-code'] = requestStoreCode;
+                if (requestStaffToken) headers['x-staff-token'] = requestStaffToken;
                 const res = await fetch('/api/auth/firebase-token', { method: 'GET', headers });
                 if (!res || !res.ok) {
-                    _recordFirebaseTokenBackoff();
+                    if (res && (res.status === 401 || res.status === 403)) {
+                        clearFirebaseTokenRefreshTimer();
+                        _recordFirebaseTokenBackoff();
+                    } else {
+                        const retryDelay = _firebaseTokenBackoffMs;
+                        _recordFirebaseTokenBackoff();
+                        scheduleFirebaseTokenRefresh(retryDelay);
+                    }
                     return false;
                 }
                 const data = await res.json();
                 if (data && data.firebaseAuthReady === false) {
+                    const retryDelay = _firebaseTokenBackoffMs;
                     _recordFirebaseTokenBackoff();
+                    scheduleFirebaseTokenRefresh(retryDelay);
                     return false;
                 }
                 const currentStoreAfterFetch = localStorage.getItem('billnaw_store_code') || sessionStorage.getItem('billnaw_store_code') || '';
                 if (requestStoreCode && currentStoreAfterFetch && currentStoreAfterFetch !== requestStoreCode) {
+                    clearFirebaseTokenRefreshTimer();
+                    if (auth.currentUser && typeof signOut === 'function') {
+                        await signOut(auth).catch(() => {});
+                    }
                     return false;
                 }
                 if (window._billnawLoggingOut || !(localStorage.getItem('billnaw_auth_token') || sessionStorage.getItem('billnaw_auth_token'))) {
@@ -226,8 +249,13 @@ async function initFirebaseFromBackend() {
                     scheduleFirebaseTokenRefresh();
                     return true;
                 }
-            } catch (err) {
+                const retryDelay = _firebaseTokenBackoffMs;
                 _recordFirebaseTokenBackoff();
+                scheduleFirebaseTokenRefresh(retryDelay);
+            } catch (err) {
+                const retryDelay = _firebaseTokenBackoffMs;
+                _recordFirebaseTokenBackoff();
+                scheduleFirebaseTokenRefresh(retryDelay);
                 console.warn('[Firebase Auth] RS256 custom token sign-in skipped:', err?.code || err?.message || err);
             } finally {
                 _firebaseTokenHydrationInFlight = null;
@@ -237,9 +265,42 @@ async function initFirebaseFromBackend() {
         return _firebaseTokenHydrationInFlight;
     }
     window.hydrateFirebaseAuthSessionFromBackend = hydrateFirebaseAuthSessionFromBackend;
+    async function forceRefreshFirebaseAuthForStaffChange() {
+        if (!auth || typeof signInWithCustomToken !== 'function') return false;
+        if (window._billnawLoggingOut) {
+            clearFirebaseTokenRefreshTimer();
+            return false;
+        }
+        _isTransitioningStaffFirebaseAuth = true;
+        try {
+            if (typeof window !== 'undefined' && window._staffTokenInFlightPromise) {
+                await Promise.resolve(window._staffTokenInFlightPromise).catch(() => null);
+            }
+            if (auth.currentUser && typeof signOut === 'function') {
+                await signOut(auth).catch(() => {});
+            }
+            return await hydrateFirebaseAuthSessionFromBackend(true);
+        } finally {
+            _isTransitioningStaffFirebaseAuth = false;
+        }
+    }
+    window.forceRefreshFirebaseAuthForStaffChange = forceRefreshFirebaseAuthForStaffChange;
+    async function signOutFirebaseForTerminalLock() {
+        clearFirebaseTokenRefreshTimer();
+        _isTransitioningStaffFirebaseAuth = true;
+        try {
+            if (auth && auth.currentUser && typeof signOut === 'function') {
+                await signOut(auth).catch(() => {});
+            }
+            window.currentAuthUser = null;
+        } finally {
+            _isTransitioningStaffFirebaseAuth = false;
+        }
+    }
+    window.signOutFirebaseForTerminalLock = signOutFirebaseForTerminalLock;
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
         window.addEventListener('online', () => {
-            if (auth && !auth.currentUser && !window._billnawLoggingOut) {
+            if (auth && !auth.currentUser && !window._billnawLoggingOut && !_isTransitioningStaffFirebaseAuth) {
                 hydrateFirebaseAuthSessionFromBackend(true).catch(() => {});
             }
         });
@@ -270,6 +331,8 @@ async function initFirebaseFromBackend() {
                     const currentAuthMode = localStorage.getItem('billnaw_auth_mode');
                     const activeToken = localStorage.getItem('billnaw_auth_token') || sessionStorage.getItem('billnaw_auth_token');
                     const isExplicitDemo = currentAuthMode === 'demo';
+                    const isLockedNow = (typeof window !== 'undefined' && window.isTerminalLocked === true) ||
+                        (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true');
 
                     if (typeof updateCloudStoreTopbar === 'function') {
                         updateCloudStoreTopbar(null, false, isExplicitDemo ? 'demo' : (currentAuthMode || 'unauthenticated'));
@@ -279,7 +342,8 @@ async function initFirebaseFromBackend() {
                     }
 
                     // Auto-upgrade existing authenticated shop sessions to live RS256 Firebase SDK auth
-                    if (activeToken && !isExplicitDemo) {
+                    // Guard against racing with an explicit signOut-then-rehydrate staff transition or terminal lock
+                    if (activeToken && !isExplicitDemo && !_isTransitioningStaffFirebaseAuth && !isLockedNow && !window._billnawLoggingOut) {
                         hydrateFirebaseAuthSessionFromBackend().catch(() => {});
                     }
 

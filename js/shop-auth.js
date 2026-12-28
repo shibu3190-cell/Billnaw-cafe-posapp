@@ -294,8 +294,8 @@
             showValidationMsg('signupAdminPinFeedback', '', '');
         } else if (!/^\d{4}$/.test(clean)) {
             showValidationMsg('signupAdminPinFeedback', 'Must be exactly 4 digits', 'error');
-        } else if (clean === '0000' || clean === '1234') {
-            showValidationMsg('signupAdminPinFeedback', 'PIN cannot be trivial (0000, 1234)', 'error');
+        } else if ((typeof isTrivialPinClient === 'function' && isTrivialPinClient(clean)) || /^(\d)\1{3}$/.test(clean) || ['1234', '4321', '0123', '9876'].includes(clean)) {
+            showValidationMsg('signupAdminPinFeedback', 'PIN cannot be trivial (0000, 1111, 1234, etc.)', 'error');
         } else {
             showValidationMsg('signupAdminPinFeedback', 'Valid Admin PIN ✓', 'success');
         }
@@ -1301,8 +1301,8 @@
             alert('Admin PIN must be exactly 4 numeric digits');
             return;
         }
-        if (adminPin === '0000' || adminPin === '1234') {
-            alert('Admin PIN cannot be trivial (0000, 1234)');
+        if ((typeof isTrivialPinClient === 'function' && isTrivialPinClient(adminPin)) || /^(\d)\1{3}$/.test(adminPin) || ['1234', '4321', '0123', '9876'].includes(adminPin)) {
+            alert('Admin PIN cannot be trivial (0000, 1111, 1234, etc.)');
             return;
         }
         if (adminPin !== confirmAdminPin) {
@@ -1526,24 +1526,6 @@
                         localStorage.setItem('billnaw_device_status', 'AUTHORIZED');
                         localStorage.setItem('billnaw_station_profile', 'BILLING_COUNTER');
                         localStorage.setItem('billnaw_device_auth_timestamp', Date.now().toString());
-                        const masterDevId = typeof getOrCreateDeviceId === 'function' ? getOrCreateDeviceId() : 'DEV_MASTER';
-                        if (typeof window.firestoreDB !== 'undefined' && typeof window.firestoreDoc !== 'undefined') {
-                            const masterDocRef = typeof getStoreSubdocRef === 'function' ? getStoreSubdocRef('devices', masterDevId) : null;
-                            if (masterDocRef && window.firestoreSetDoc) {
-                                window.firestoreSetDoc(masterDocRef, {
-                                    deviceId: masterDevId,
-                                    pairingCode: '000000',
-                                    deviceName: 'Master Admin Terminal',
-                                    stationProfile: 'BILLING_COUNTER',
-                                    status: 'AUTHORIZED',
-                                    isMaster: true,
-                                    registeredAt: new Date().toISOString(),
-                                    approvedAt: new Date().toISOString(),
-                                    revokedAt: null,
-                                    lastSeenAt: new Date().toISOString()
-                                }, { merge: true }).catch(err => console.warn('Master device write notice:', err));
-                            }
-                        }
                         if (data.token) localStorage.setItem('billnaw_auth_token', data.token);
                         if (resolvedEmail) {
                             localStorage.setItem('billnaw_auth_email', resolvedEmail);
@@ -1555,6 +1537,45 @@
                         if (data.storeCode) {
                             localStorage.setItem('billnaw_store_code', data.storeCode);
                             localStorage.setItem('billnaw_last_store_code', data.storeCode);
+                        }
+                        const masterDevId = typeof getOrCreateDeviceId === 'function' ? getOrCreateDeviceId() : 'DEV_MASTER';
+                        const masterDevicePayload = {
+                            deviceId: masterDevId,
+                            pairingCode: '000000',
+                            deviceName: 'Master Admin Terminal',
+                            stationProfile: 'BILLING_COUNTER',
+                            status: 'AUTHORIZED',
+                            isMaster: true,
+                            registeredAt: new Date().toISOString(),
+                            approvedAt: new Date().toISOString(),
+                            revokedAt: null,
+                            lastSeenAt: new Date().toISOString()
+                        };
+                        if (typeof window.dispatchBackendDeviceSync === 'function') {
+                            window.dispatchBackendDeviceSync('register', masterDevicePayload).catch(err => console.warn('Master device sync notice:', err));
+                        } else if (typeof fetch === 'function' && data.token && data.storeCode) {
+                            fetch('/api/devices/sync', {
+                                method: 'POST',
+                                headers: {
+                                    'Content-Type': 'application/json',
+                                    'Authorization': `Bearer ${data.token}`,
+                                    'x-auth-token': data.token,
+                                    'x-shop-id': data.storeCode,
+                                    'x-store-code': data.storeCode
+                                },
+                                body: JSON.stringify({
+                                    storeCode: data.storeCode,
+                                    action: 'register',
+                                    deviceId: masterDevId,
+                                    device: masterDevicePayload,
+                                    ...masterDevicePayload
+                                })
+                            }).catch(err => console.warn('Master device sync notice:', err));
+                        } else if (typeof window.firestoreDB !== 'undefined' && typeof window.firestoreDoc !== 'undefined') {
+                            const masterDocRef = typeof getStoreSubdocRef === 'function' ? getStoreSubdocRef('devices', masterDevId) : null;
+                            if (masterDocRef && window.firestoreSetDoc) {
+                                window.firestoreSetDoc(masterDocRef, masterDevicePayload, { merge: true }).catch(err => console.warn('Master device write notice:', err));
+                            }
                         }
                         localStorage.setItem('billnaw_shop_session', JSON.stringify({
                             token: data.token,
@@ -2663,15 +2684,15 @@
 
             let queueDrained = true;
             if (typeof window.flushPendingBackendSyncs === 'function') {
-                queueDrained = await Promise.race([
+                queueDrained = Boolean(await Promise.race([
                     window.flushPendingBackendSyncs().catch(() => false),
                     new Promise(resolve => setTimeout(() => resolve(false), 4500))
-                ]);
+                ]));
             } else if (typeof window.flushOfflineSyncQueue === 'function') {
-                await Promise.race([
+                queueDrained = Boolean(await Promise.race([
                     window.flushOfflineSyncQueue().catch(() => false),
-                    new Promise(resolve => setTimeout(resolve, 3500))
-                ]);
+                    new Promise(resolve => setTimeout(() => resolve(false), 3500))
+                ]));
             }
 
             if (window.culinaryInventory && typeof window.culinaryInventory.flushPendingPosDeductQueue === 'function') {

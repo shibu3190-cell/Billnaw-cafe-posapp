@@ -264,8 +264,12 @@ document.addEventListener('click', function(e) {
                         /^\/(?:api\/|\.netlify\/functions\/api\/)?inventory\/(?:recipes|save-recipe|auto-fill)(?:\/|$)/.test(reqPathname) ||
                         isMenuSyncPayload
                     );
+                    const isVoidElevation = Boolean(
+                        /^\/(?:api\/|\.netlify\/functions\/api\/)?invoices\/void(?:\/|$)/.test(reqPathname) ||
+                        isVoidSyncPayload
+                    );
                     const applyMenuElevation = isPinElevated && isMenuElevationEndpoint && Boolean(elevatedStaffToken);
-                    const applyVoidElevation = isVoidElevated && isVoidSyncPayload && Boolean(elevatedVoidToken);
+                    const applyVoidElevation = isVoidElevated && isVoidElevation && Boolean(elevatedVoidToken);
                     const activeStaffRaw = localStorage.getItem('billnaw_active_staff') || sessionStorage.getItem('billnaw_active_staff');
                     if (activeStaffRaw) {
                         const activeStaff = JSON.parse(activeStaffRaw);
@@ -525,7 +529,7 @@ function closeMoreHub() {
 window.closeMoreHub = closeMoreHub;
 
 // Global Terminal State
-const defaultPinHash = hashString("1234");
+const defaultPinHash = "";
 let shopProfile = { 
     name: "billnaw", 
     address: "", 
@@ -539,7 +543,7 @@ let shopProfile = {
     tableNamingPrefix: "Table ",
     customTableNames: {}, 
     logo: "", 
-    adminPinHash: defaultPinHash, 
+    adminPinHash: "", 
     startInvoiceNo: 1001, 
     openAiKey: "", 
     upiId: "", 
@@ -3344,7 +3348,9 @@ function handleRemoteFirestoreUpdate(data) {
 
     const incomingProfile = (data.profile && typeof data.profile === 'object') ? data.profile : {};
     if (data.profile || data.upiId || data.logo || data.name || data.qrMode) {
-        const existingPinHash = shopProfile?.adminPinHash || localStorage.getItem('billnaw_admin_pin_hash');
+        const existingPinHash = shopProfile?.adminPinHash || (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_admin_pin_hash') : '') || '';
+        const existingSaltedPinHash = shopProfile?.adminSaltedPinHash || (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_admin_salted_pin_hash') : '') || '';
+        const existingPinSalt = shopProfile?.adminPinSalt || (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_admin_pin_salt') : '') || '';
         const existingLogo = shopProfile?.logo || localStorage.getItem('billnaw_shop_logo');
         const existingUpi = shopProfile?.upiId || localStorage.getItem('billnaw_shop_upi_id');
         const existingShowQr = (shopProfile?.showQr !== undefined) ? shopProfile.showQr : (localStorage.getItem('billnaw_shop_show_qr') === 'true');
@@ -3401,7 +3407,13 @@ function handleRemoteFirestoreUpdate(data) {
         if (!shopProfile.adminPinHash && existingPinHash) {
             shopProfile.adminPinHash = existingPinHash;
         } else if (!shopProfile.adminPinHash) {
-            shopProfile.adminPinHash = (typeof hashString === 'function' ? hashString('1234') : defaultPinHash);
+            shopProfile.adminPinHash = '';
+        }
+        if (!shopProfile.adminSaltedPinHash && existingSaltedPinHash) {
+            shopProfile.adminSaltedPinHash = existingSaltedPinHash;
+        }
+        if (!shopProfile.adminPinSalt && existingPinSalt) {
+            shopProfile.adminPinSalt = existingPinSalt;
         }
         if (!shopProfile.startInvoiceNo) shopProfile.startInvoiceNo = 1001;
         window.shopProfile = shopProfile;
@@ -3425,6 +3437,8 @@ function handleRemoteFirestoreUpdate(data) {
             if (shopProfile.upiId) _setLocalStorageIfChanged('billnaw_shop_upi_id', shopProfile.upiId);
             if (shopProfile.logo && shopProfile.logo.length < 2000000) _setLocalStorageIfChanged('billnaw_shop_logo', shopProfile.logo);
             if (shopProfile.adminPinHash) _setLocalStorageIfChanged('billnaw_admin_pin_hash', shopProfile.adminPinHash);
+            if (shopProfile.adminSaltedPinHash) _setLocalStorageIfChanged('billnaw_admin_salted_pin_hash', shopProfile.adminSaltedPinHash);
+            if (shopProfile.adminPinSalt) _setLocalStorageIfChanged('billnaw_admin_pin_salt', shopProfile.adminPinSalt);
             _setLocalStorageIfChanged('billnaw_shop_show_qr', shopProfile.showQr ? 'true' : 'false');
             _setLocalStorageIfChanged('billnaw_shop_qr_mode', shopProfile.qrMode === 'normal' ? 'normal' : 'dynamic');
             _setLocalStorageIfChanged('billnaw_gst_mode', shopProfile.gstMode || 'inclusive');
@@ -3456,13 +3470,48 @@ function handleRemoteFirestoreUpdate(data) {
         }
 
         // Authoritative Cloud Isolation: Remote Firestore is the single source of truth for the active tenant's staff roster.
-        // Auto-derive canonical permissions & allowedTabs for existing shops that only store { id, name, role }.
-        staffList = cleanRemoteStaff.map(s => {
-            if (typeof buildStaffAccessProfile === 'function') {
-                const access = buildStaffAccessProfile(s);
-                return { ...s, role: access.role, permissions: access.permissions, allowedTabs: access.allowedTabs };
+        // Auto-derive canonical permissions & allowedTabs for existing shops that only store { id, name, role },
+        // while preserving locally-cached offline-fallback PIN hashes/salts when remote payloads omit them.
+        const prevStaffById = new Map();
+        const _seedPrevStaff = (arr) => {
+            if (!Array.isArray(arr)) return;
+            arr.forEach(m => {
+                if (!m || typeof m !== 'object') return;
+                const k = (m.id !== undefined && m.id !== null) ? String(m.id) : ((m.staffId !== undefined && m.staffId !== null) ? String(m.staffId) : '');
+                if (k && !prevStaffById.has(k)) prevStaffById.set(k, m);
+            });
+        };
+        _seedPrevStaff(typeof staffList !== 'undefined' ? staffList : null);
+        try {
+            if (typeof localStorage !== 'undefined') {
+                const rawLsStaff = localStorage.getItem('billnaw_store_staff');
+                if (rawLsStaff) _seedPrevStaff(JSON.parse(rawLsStaff));
             }
-            return s;
+        } catch (_) {}
+
+        staffList = cleanRemoteStaff.map(s => {
+            const sIdKey = s && (s.id !== undefined && s.id !== null ? String(s.id) : (s.staffId !== undefined && s.staffId !== null ? String(s.staffId) : ''));
+            const prevLocal = sIdKey ? prevStaffById.get(sIdKey) : null;
+            const mergedMember = { ...s };
+            if (prevLocal && mergedMember.hasPin !== false) {
+                const incHash = mergedMember.pin_hash || mergedMember.pinHash;
+                const incSalt = mergedMember.pin_salt || mergedMember.pinSalt;
+                const locHash = prevLocal.pin_hash || prevLocal.pinHash;
+                const locSalt = prevLocal.pin_salt || prevLocal.pinSalt;
+                if (!incHash && locHash) {
+                    mergedMember.pin_hash = locHash;
+                    mergedMember.pinHash = locHash;
+                }
+                if (!incSalt && locSalt) {
+                    mergedMember.pin_salt = locSalt;
+                    mergedMember.pinSalt = locSalt;
+                }
+            }
+            if (typeof buildStaffAccessProfile === 'function') {
+                const access = buildStaffAccessProfile(mergedMember);
+                return { ...mergedMember, role: access.role, permissions: access.permissions, allowedTabs: access.allowedTabs };
+            }
+            return mergedMember;
         });
         window.staffList = staffList;
         _changed.staff = true;
@@ -4641,8 +4690,20 @@ function subscribeStaffCloudListener(targetStoreCode = null) {
                                 status: newStatus || member.status,
                                 isLocked: newLocked
                             };
-                            if (newHash) { mergedMember.pinHash = newHash; mergedMember.pin_hash = newHash; }
-                            if (newSalt) { mergedMember.pinSalt = newSalt; mergedMember.pin_salt = newSalt; }
+                            if (newHash) {
+                                mergedMember.pinHash = newHash;
+                                mergedMember.pin_hash = newHash;
+                            } else if (oldHash && subDoc.hasPin !== false) {
+                                mergedMember.pinHash = oldHash;
+                                mergedMember.pin_hash = oldHash;
+                            }
+                            if (newSalt) {
+                                mergedMember.pinSalt = newSalt;
+                                mergedMember.pin_salt = newSalt;
+                            } else if (oldSalt && subDoc.hasPin !== false) {
+                                mergedMember.pinSalt = oldSalt;
+                                mergedMember.pin_salt = oldSalt;
+                            }
                             if (subDoc.updatedAt) mergedMember.updatedAt = subDoc.updatedAt;
                             return normalizeStaffMember(mergedMember);
                         }
@@ -5387,6 +5448,104 @@ async function syncBundledMenuFromCloud(storeCode, expectedVersion = null) {
 }
 window.syncBundledMenuFromCloud = syncBundledMenuFromCloud;
 
+function _resolveBackendSyncContext(explicitStoreCode = null) {
+    const storeCode = explicitStoreCode ||
+        (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null) ||
+        (typeof localStorage !== 'undefined' ? (localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_shop_code')) : null) ||
+        (typeof shopProfile !== 'undefined' && shopProfile ? (shopProfile.storeCode || shopProfile.id) : null) ||
+        '';
+    const cleanCode = String(storeCode || '').trim();
+    const isDemo = (typeof window !== 'undefined' && window.IS_DEMO_MODE === true) ||
+        (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'demo');
+    let activeToken = '';
+    try {
+        activeToken = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_auth_token') : '') ||
+                      (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_auth_token') : '') || '';
+    } catch (_) {}
+    const headers = {
+        'Content-Type': 'application/json',
+        'x-shop-id': cleanCode,
+        'x-store-code': cleanCode
+    };
+    if (activeToken) {
+        headers['Authorization'] = 'Bearer ' + activeToken;
+        headers['x-auth-token'] = activeToken;
+    }
+    return { storeCode: cleanCode, isDemo, activeToken, headers };
+}
+
+async function dispatchBackendDeviceSync(action = 'register', devicePayload = {}) {
+    try {
+        const payloadObj = (devicePayload && typeof devicePayload === 'object' && !Array.isArray(devicePayload)) ? devicePayload : {};
+        const { storeCode, isDemo, headers } = _resolveBackendSyncContext(payloadObj.storeCode || null);
+        if (!storeCode || (isDemo && !headers['x-auth-token']) || typeof fetch !== 'function') {
+            return { success: false, skipped: true };
+        }
+        const cleanAction = String(action || 'register').trim() || 'register';
+        const body = {
+            ...payloadObj,
+            storeCode,
+            action: cleanAction,
+            deviceId: payloadObj.deviceId || payloadObj.id || '',
+            device: payloadObj
+        };
+        const res = await fetch('/api/devices/sync', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(body)
+        });
+        let respJson = null;
+        if (res && typeof res.json === 'function') {
+            try { respJson = await res.json(); } catch (_) {}
+        }
+        return {
+            ...(respJson && typeof respJson === 'object' ? respJson : {}),
+            success: Boolean(res && res.ok && (!respJson || respJson.success !== false)),
+            status: res ? Number(res.status || 0) : 0
+        };
+    } catch (err) {
+        console.warn('[DeviceSync] Backend device sync notice:', err?.message || err);
+        return { success: false, error: err?.message || 'Device sync failed' };
+    }
+}
+if (typeof window !== 'undefined') window.dispatchBackendDeviceSync = dispatchBackendDeviceSync;
+
+async function dispatchBackendSessionSync(action = 'upsert', sessionPayload = {}) {
+    try {
+        const payloadObj = (sessionPayload && typeof sessionPayload === 'object' && !Array.isArray(sessionPayload)) ? sessionPayload : {};
+        const { storeCode, isDemo, headers } = _resolveBackendSyncContext(payloadObj.storeCode || null);
+        if (!storeCode || (isDemo && !headers['x-auth-token']) || typeof fetch !== 'function') {
+            return { success: false, skipped: true };
+        }
+        const cleanAction = String(action || 'upsert').trim() || 'upsert';
+        const body = {
+            ...payloadObj,
+            storeCode,
+            action: cleanAction,
+            sessionId: payloadObj.sessionId || payloadObj.id || '',
+            session: payloadObj
+        };
+        const res = await fetch('/api/sessions/sync', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(body)
+        });
+        let respJson = null;
+        if (res && typeof res.json === 'function') {
+            try { respJson = await res.json(); } catch (_) {}
+        }
+        return {
+            ...(respJson && typeof respJson === 'object' ? respJson : {}),
+            success: Boolean(res && res.ok && (!respJson || respJson.success !== false)),
+            status: res ? Number(res.status || 0) : 0
+        };
+    } catch (err) {
+        console.warn('[SessionSync] Backend session sync notice:', err?.message || err);
+        return { success: false, error: err?.message || 'Session sync failed' };
+    }
+}
+if (typeof window !== 'undefined') window.dispatchBackendSessionSync = dispatchBackendSessionSync;
+
 async function syncDeviceRecordToCloud(deviceRecord, targetStoreCode = null) {
     if (!deviceRecord || !deviceRecord.deviceId) return;
     try {
@@ -5397,15 +5556,13 @@ async function syncDeviceRecordToCloud(deviceRecord, targetStoreCode = null) {
                 console.warn('IndexedDB defer:', err.message);
             }
         }
-        if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
-            const subdocRef = getStoreSubdocRef('devices', deviceRecord.deviceId, targetStoreCode);
-            if (subdocRef) {
-                await window.firestoreSetDoc(subdocRef, {
-                    ...deviceRecord,
-                    lastSeenAt: new Date().toISOString()
-                }, { merge: true });
-            }
-        }
+        const payload = {
+            ...deviceRecord,
+            ...(targetStoreCode ? { storeCode: targetStoreCode } : {}),
+            lastSeenAt: new Date().toISOString()
+        };
+        const action = deviceRecord.action || (deviceRecord.status === 'PENDING' ? 'pair_request' : 'register');
+        await dispatchBackendDeviceSync(action, payload);
     } catch (e) {
         console.warn('syncDeviceRecordToCloud offline fallback:', e.message);
     }
@@ -5422,15 +5579,16 @@ async function syncSessionRecordToCloud(sessionRecord, targetStoreCode = null) {
                 console.warn('IndexedDB defer:', err.message);
             }
         }
-        if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
-            const subdocRef = getStoreSubdocRef('sessions', sessionRecord.sessionId, targetStoreCode);
-            if (subdocRef) {
-                await window.firestoreSetDoc(subdocRef, {
-                    ...sessionRecord,
-                    lastActiveAt: new Date().toISOString()
-                }, { merge: true });
-            }
-        }
+        const payload = {
+            ...sessionRecord,
+            ...(targetStoreCode ? { storeCode: targetStoreCode } : {}),
+            lastActiveAt: new Date().toISOString()
+        };
+        const action = sessionRecord.action || (
+            (sessionRecord.status === 'LOCKED' || sessionRecord.isLocked === true) ? 'remote_lock' :
+            (sessionRecord.status === 'ENDED' ? 'end' : 'upsert')
+        );
+        await dispatchBackendSessionSync(action, payload);
     } catch (e) {
         console.warn('syncSessionRecordToCloud offline fallback:', e.message);
     }
@@ -5450,21 +5608,11 @@ async function syncStaffRecordToCloud(staffRecord, targetStoreCode = null) {
                 console.warn('IndexedDB defer:', err.message);
             }
         }
-        if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
-            const subdocRef = getStoreSubdocRef('staff', String(safeStaffRecord.id || safeStaffRecord.staffId), storeCode);
-            if (subdocRef) {
-                await window.firestoreSetDoc(subdocRef, {
-                    ...safeStaffRecord,
-                    storeCode,
-                    updatedAt: new Date().toISOString()
-                }, { merge: true });
-            }
-        }
     } catch (e) {
         console.warn('syncStaffRecordToCloud offline fallback:', e.message);
     }
 
-    // High-Reliability Dual Layer: Server REST Sync
+    // High-Reliability Admin SDK Backend REST Sync (no direct client Firestore /staff write)
     try {
         let activeToken = '';
         try {
@@ -5476,11 +5624,13 @@ async function syncStaffRecordToCloud(staffRecord, targetStoreCode = null) {
             syncHeaders['Authorization'] = 'Bearer ' + activeToken;
             syncHeaders['x-auth-token'] = activeToken;
         }
-        await fetch('/api/sync/staff', {
-            method: 'POST',
-            headers: syncHeaders,
-            body: JSON.stringify({ storeCode, staff: [{ ...safeStaffRecord, storeCode }] })
-        }).catch(() => {});
+        if (typeof fetch === 'function') {
+            await fetch('/api/sync/staff', {
+                method: 'POST',
+                headers: syncHeaders,
+                body: JSON.stringify({ storeCode, staff: [{ ...safeStaffRecord, storeCode }] })
+            }).catch(() => {});
+        }
     } catch (e) {}
 }
 window.syncStaffRecordToCloud = syncStaffRecordToCloud;
@@ -5824,6 +5974,8 @@ if (typeof module !== 'undefined' && module.exports) {
     module.exports.syncDeviceRecordToCloud = syncDeviceRecordToCloud;
     module.exports.syncSessionRecordToCloud = syncSessionRecordToCloud;
     module.exports.syncStaffRecordToCloud = syncStaffRecordToCloud;
+    module.exports.dispatchBackendDeviceSync = dispatchBackendDeviceSync;
+    module.exports.dispatchBackendSessionSync = dispatchBackendSessionSync;
     module.exports.dispatchBackendStoreSync = dispatchBackendStoreSync;
     module.exports.pruneClientTransactionalCache = pruneClientTransactionalCache;
     module.exports.subscribeInvoicesCloudListener = subscribeInvoicesCloudListener;
@@ -6182,7 +6334,13 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
             const histByKey = new Map();
             prev.history.forEach(h => { if (h) histByKey.set(String(h.id || h.billNo || Math.random()), h); });
             next.history.forEach(h => { if (h) histByKey.set(String(h.id || h.billNo || Math.random()), h); });
-            merged.history = Array.from(histByKey.values()).slice(0, 50);
+            merged.history = Array.from(histByKey.values());
+        }
+        if (Array.isArray(prev.expenses) && Array.isArray(next.expenses)) {
+            const expByKey = new Map();
+            prev.expenses.forEach(e => { if (e) expByKey.set(String(e.id || Math.random()), e); });
+            next.expenses.forEach(e => { if (e) expByKey.set(String(e.id || Math.random()), e); });
+            merged.expenses = Array.from(expByKey.values());
         }
         return merged;
     };
@@ -6223,7 +6381,8 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
         }
         if (Array.isArray(nextQ.history) && Array.isArray(committedPayload.history)) {
             const committedIds = new Set(committedPayload.history.map(h => h && String(h.id || h.billNo || '')).filter(Boolean));
-            const remHist = nextQ.history.filter(h => h && !committedIds.has(String(h.id || h.billNo || '')));
+            const committedRefs = new Set(committedPayload.history);
+            const remHist = nextQ.history.filter(h => h && !committedRefs.has(h) && !((h.id || h.billNo) && committedIds.has(String(h.id || h.billNo || ''))));
             if (remHist.length > 0) nextQ.history = remHist;
             else delete nextQ.history;
         }
@@ -6612,6 +6771,46 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
             finalPayload.dailyReport !== undefined
         );
 
+        const OFFLINE_HISTORY_BATCH_SIZE = 50;
+        const fullPreBatchHistory = Array.isArray(finalPayload.history) ? finalPayload.history : null;
+        const hasMoreQueuedBatches = Boolean(fullPreBatchHistory && fullPreBatchHistory.length > OFFLINE_HISTORY_BATCH_SIZE);
+        if (hasMoreQueuedBatches) {
+            finalPayload.history = fullPreBatchHistory.slice(0, OFFLINE_HISTORY_BATCH_SIZE);
+        }
+
+        const _recordSyncDeadLetterEntry = ({ storeCode = targetStoreCode, status = 403, reason = '', error = '', payload = null } = {}) => {
+            try {
+                if (typeof localStorage !== 'undefined') {
+                    let dlq = [];
+                    try {
+                        const rawDlq = localStorage.getItem('billnaw_sync_dead_letter_queue');
+                        const parsedDlq = rawDlq ? JSON.parse(rawDlq) : [];
+                        if (Array.isArray(parsedDlq)) dlq = parsedDlq;
+                    } catch (_) { dlq = []; }
+                    dlq.push({
+                        id: `dlq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+                        timestamp: new Date().toISOString(),
+                        storeCode: String(storeCode || ''),
+                        status: Number(status || 403),
+                        reason: String(reason || ''),
+                        error: String(error || 'Sync rejected with HTTP 403'),
+                        payload
+                    });
+                    const boundedDlq = dlq.slice(-200);
+                    localStorage.setItem('billnaw_sync_dead_letter_queue', JSON.stringify(boundedDlq));
+                }
+            } catch (_) {}
+            if (payload && Array.isArray(payload.history) && payload.history.length > 0 && typeof _markOrdersSyncedFromLocalLedger === 'function') {
+                _markOrdersSyncedFromLocalLedger(payload.history);
+            }
+            console.warn(`[BACKEND SYNC] Dead-lettered 403-rejected payload for ${storeCode}:`, reason || error || '403');
+            try {
+                if (typeof showToast === 'function') {
+                    showToast('⚠️ Offline sync rejected (403). Affected items moved to dead-letter recovery log.', 'warning');
+                }
+            } catch (_) {}
+        };
+
         if (typeof window !== 'undefined') {
             window._inFlightBackendSyncCount = (Number(window._inFlightBackendSyncCount) || 0) + 1;
         }
@@ -6638,15 +6837,35 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
             }
             if (typeof window !== 'undefined') window._lastBackendSyncStatus = res ? Number(res.status || 0) : 0;
             if (res && res.ok) {
+                const rawContentType = (res.headers && typeof res.headers.get === 'function')
+                    ? res.headers.get('content-type')
+                    : null;
+                const hasContentTypeHeader = typeof rawContentType === 'string' && rawContentType.trim() !== '';
+                const isRealFetchResponse = typeof Response !== 'undefined' && res instanceof Response;
+                if (isRealFetchResponse || hasContentTypeHeader) {
+                    if (!String(rawContentType || '').toLowerCase().includes('application/json')) {
+                        const ctErr = new Error(`Unexpected sync response content-type: ${rawContentType || 'missing'}`);
+                        ctErr.httpStatus = Number(res.status || 200);
+                        throw ctErr;
+                    }
+                }
                 let respJson = null;
                 if (typeof res.json === 'function') {
-                    try { respJson = await res.json(); } catch (e) {}
+                    try {
+                        respJson = await res.json();
+                    } catch (jsonErr) {
+                        const parseErr = new Error(`Invalid JSON sync response: ${jsonErr?.message || 'parse failed'}`);
+                        parseErr.httpStatus = Number(res.status || 200);
+                        throw parseErr;
+                    }
                 }
                 if (!_isSyncContextValid(mySyncEpoch)) {
                     return false;
                 }
-                if (respJson && respJson.success === false) {
-                    throw new Error(respJson.error || 'Sync rejected by server');
+                if (!respJson || typeof respJson !== 'object' || respJson.success !== true) {
+                    const rejectErr = new Error((respJson && respJson.error) || 'Sync rejected or unacknowledged by server');
+                    rejectErr.httpStatus = Number(res.status || 200);
+                    throw rejectErr;
                 }
                 if (typeof window !== 'undefined') {
                     window._cloudQuotaFallbackActive = Boolean(respJson && respJson.quotaFallback === true);
@@ -6684,7 +6903,7 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
                 const qKeyAfter = Object.keys(qMapAfter).find(k =>
                     _isSafeSyncKey(k) && _normalizeSyncStoreKey(qMapAfter[k]?.storeCode || k) === normTargetKey
                 ) || existingQueueKey || targetStoreCode;
-                if (latestGen === dispatchGen) {
+                if (latestGen === dispatchGen && !hasMoreQueuedBatches) {
                     Object.keys(qMapAfter).forEach(k => {
                         if (_isSafeSyncKey(k) && Object.hasOwn(qMapAfter, k) && _normalizeSyncStoreKey(qMapAfter[k]?.storeCode || k) === normTargetKey) {
                             delete qMapAfter[k];
@@ -6695,7 +6914,9 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
                     }
                     writeOfflineSyncQueueMap(qMapAfter);
                 } else {
-                    const liveAfterBucket = (_isSafeSyncKey(qKeyAfter) && Object.hasOwn(qMapAfter, qKeyAfter)) ? qMapAfter[qKeyAfter] : null;
+                    const liveAfterBucket = (_isSafeSyncKey(qKeyAfter) && Object.hasOwn(qMapAfter, qKeyAfter))
+                        ? qMapAfter[qKeyAfter]
+                        : (hasMoreQueuedBatches ? { ...finalPayload, history: fullPreBatchHistory } : null);
                     const remainder = _subtractCommittedFromQueue(liveAfterBucket, finalPayload);
                     const hasRem = Object.keys(remainder).some(k => k !== 'storeCode' && k !== 'ownerEmail');
                     if ((hasRem || preservedRestrictedFields) && _isSafeSyncKey(qKeyAfter)) {
@@ -6787,21 +7008,53 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
                     const latestGenErr = (typeof window !== 'undefined' && window._syncQueueGenByStore)
                         ? (window._syncQueueGenByStore[normTargetKey] || 0)
                         : dispatchGen;
-                    const concurrentRemainder = (latestGenErr !== dispatchGen && existingBucket)
-                        ? _subtractCommittedFromQueue(existingBucket, finalPayload)
+                    if (rejectReason === 'TENANT_MISMATCH') {
+                        const fullPreBatchPayload = {
+                            ...(latestGenErr === dispatchGen && existingBucket && typeof existingBucket === 'object' ? existingBucket : {}),
+                            ...(preservedRestrictedFields || {}),
+                            ...finalPayload,
+                            ...(hasMoreQueuedBatches ? { history: fullPreBatchHistory } : {})
+                        };
+                        const tenantConcurrentRem = (latestGenErr !== dispatchGen && existingBucket)
+                            ? _subtractCommittedFromQueue(existingBucket, fullPreBatchPayload)
+                            : null;
+                        const hasTenantConcurrentRem = Boolean(
+                            tenantConcurrentRem &&
+                            Object.keys(tenantConcurrentRem).some(k => k !== 'storeCode' && k !== 'ownerEmail')
+                        );
+                        _recordSyncDeadLetterEntry({
+                            storeCode: targetStoreCode,
+                            status: 403,
+                            reason: rejectReason,
+                            error: errBody?.error || 'Tenant mismatch (403)',
+                            payload: fullPreBatchPayload
+                        });
+                        if (hasTenantConcurrentRem && _isSafeSyncKey(qKey)) {
+                            qMapErr[qKey] = { ...tenantConcurrentRem, storeCode: targetStoreCode };
+                        }
+                        writeOfflineSyncQueueMap(qMapErr);
+                        return false;
+                    }
+                    const liveErrBucket = (latestGenErr !== dispatchGen && existingBucket)
+                        ? existingBucket
+                        : (hasMoreQueuedBatches ? { storeCode: targetStoreCode, history: fullPreBatchHistory } : null);
+                    const concurrentRemainder = liveErrBucket
+                        ? _subtractCommittedFromQueue(liveErrBucket, finalPayload)
                         : null;
                     const hasConcurrentRem = Boolean(
                         concurrentRemainder &&
                         Object.keys(concurrentRemainder).some(k => k !== 'storeCode' && k !== 'ownerEmail')
                     );
-                    if (rejectReason === 'TENANT_MISMATCH') {
-                        console.warn(`[BACKEND SYNC] Tenant mismatch (403) for ${targetStoreCode} - dropping unrecoverable queue entry to stop retry loop.`);
-                        writeOfflineSyncQueueMap(qMapErr);
-                        return false;
-                    }
                     if (!sentHadRestrictedKeys) {
-                        // Even operational-only payload was rejected with 403: preserve any concurrently queued newer work
-                        // and any deferred restricted fields, but do not infinitely loop the rejected payload itself.
+                        // Even operational-only payload was rejected with 403: dead-letter rejected payload,
+                        // purge any dead-lettered history from billnaw_unsynced_orders, and preserve remaining batches / concurrently queued newer work.
+                        _recordSyncDeadLetterEntry({
+                            storeCode: targetStoreCode,
+                            status: 403,
+                            reason: rejectReason || 'FORBIDDEN',
+                            error: errBody?.error || 'Operational payload rejected (403)',
+                            payload: finalPayload
+                        });
                         if (_isSafeSyncKey(qKey)) {
                             if (hasConcurrentRem && preservedRestrictedFields) {
                                 qMapErr[qKey] = { ...preservedRestrictedFields, ...concurrentRemainder, storeCode: targetStoreCode };
@@ -6814,8 +7067,24 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
                         writeOfflineSyncQueueMap(qMapErr);
                         return false;
                     }
+                    const restrictedDrop = {};
+                    ['staff', 'replaceStaff', 'deletedStaffId', 'deletedStaffIds', 'profile', 'menu', 'categories', 'menuVersion', 'deletedMenuIds', 'deletedMenuNames', 'stockModifiedIds', 'replaceMenu', 'expenses', 'dailyReport'].forEach(rk => {
+                        if (finalPayload[rk] !== undefined) restrictedDrop[rk] = finalPayload[rk];
+                    });
+                    if (Object.keys(restrictedDrop).length > 0) {
+                        _recordSyncDeadLetterEntry({
+                            storeCode: targetStoreCode,
+                            status: 403,
+                            reason: rejectReason || 'PERMISSION_DENIED',
+                            error: errBody?.error || 'Restricted sync payload rejected (403)',
+                            payload: { storeCode: targetStoreCode, ...restrictedDrop }
+                        });
+                    }
+                    const preBatchSafeBase = hasMoreQueuedBatches
+                        ? { ...stripRestrictedSyncPayloadKeys(finalPayload), history: fullPreBatchHistory }
+                        : stripRestrictedSyncPayloadKeys(finalPayload);
                     const safeQueuedPart = stripRestrictedSyncPayloadKeys({
-                        ...stripRestrictedSyncPayloadKeys(finalPayload),
+                        ...preBatchSafeBase,
                         ...(existingBucket && typeof existingBucket === 'object' ? stripRestrictedSyncPayloadKeys(existingBucket) : {})
                     });
                     const hasSafeOps = Boolean(
@@ -6960,25 +7229,43 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
 window.dispatchBackendStoreSync = dispatchBackendStoreSync;
 
 async function flushPendingBackendSyncs() {
-    const storeKeys = Object.keys(pendingBackendSyncByStore || {});
-    for (const sc of storeKeys) {
-        if (backendSyncTimers[sc]) {
-            clearTimeout(backendSyncTimers[sc]);
-            delete backendSyncTimers[sc];
-        }
-        const pending = pendingBackendSyncByStore[sc];
-        if (pending && Object.keys(pending).length > 0) {
-            await dispatchBackendStoreSync(pending, true).catch(() => false);
-        }
-    }
-    if (typeof flushOfflineSyncQueue === 'function') {
-        await flushOfflineSyncQueue(true).catch(() => false);
-    }
     try {
-        const q = readOfflineSyncQueueMap();
-        return Object.keys(q || {}).length === 0;
+        let allOk = true;
+        const storeKeys = Object.keys(pendingBackendSyncByStore || {});
+        for (const sc of storeKeys) {
+            if (backendSyncTimers[sc]) {
+                clearTimeout(backendSyncTimers[sc]);
+                delete backendSyncTimers[sc];
+            }
+            const pending = pendingBackendSyncByStore[sc];
+            if (pending && Object.keys(pending).length > 0) {
+                const ok = await dispatchBackendStoreSync(pending, true).catch(() => false);
+                if (ok === false) allOk = false;
+            }
+        }
+        if (typeof flushOfflineSyncQueue === 'function') {
+            const flushOk = await flushOfflineSyncQueue(true).catch(() => false);
+            if (flushOk === false) allOk = false;
+        }
+        const q = (typeof readOfflineSyncQueueMap === 'function') ? readOfflineSyncQueueMap() : {};
+        if (q && Object.keys(q).length > 0) {
+            return false;
+        }
+        if (typeof localStorage !== 'undefined') {
+            const rawUnsynced = localStorage.getItem('billnaw_unsynced_orders');
+            if (rawUnsynced) {
+                const parsedUnsynced = JSON.parse(rawUnsynced);
+                if (Array.isArray(parsedUnsynced) && parsedUnsynced.length > 0) {
+                    return false;
+                }
+            }
+        }
+        if (typeof _inMemoryUnsyncedOrders !== 'undefined' && Array.isArray(_inMemoryUnsyncedOrders) && _inMemoryUnsyncedOrders.length > 0) {
+            return false;
+        }
+        return allOk;
     } catch (_) {
-        return true;
+        return false;
     }
 }
 window.flushPendingBackendSyncs = flushPendingBackendSyncs;
@@ -7058,7 +7345,9 @@ async function _flushUnsyncedOfflineOrders(activeStoreCode) {
         }
         if (!Array.isArray(list) || list.length === 0) return true;
         const scUpper = String(activeStoreCode).trim().toUpperCase();
-        const mine = list.filter(o => !o._storeCode || String(o._storeCode).trim().toUpperCase() === scUpper);
+        const mine = list
+            .filter(o => !o._storeCode || String(o._storeCode).trim().toUpperCase() === scUpper)
+            .sort((a, b) => _getOrderSortTimestamp(a) - _getOrderSortTimestamp(b));
         if (mine.length === 0) return true;
         let allOk = true;
         for (let i = 0; i < mine.length; i += 50) {
@@ -7068,6 +7357,7 @@ async function _flushUnsyncedOfflineOrders(activeStoreCode) {
                 _markOrdersSyncedFromLocalLedger(batch);
             } else {
                 allOk = false;
+                break;
             }
         }
         return allOk;
@@ -7097,7 +7387,7 @@ async function _executeOfflineSyncQueueFlush() {
                 }
             } catch (_) {}
         }
-        const matchedKey = Object.keys(qMap).find(k => {
+        let matchedKey = Object.keys(qMap).find(k => {
             const entry = qMap[k];
             if (!entry || typeof entry !== 'object') return false;
             const entryCode = String(entry.storeCode || k || '').trim().toUpperCase();
@@ -7118,10 +7408,36 @@ async function _executeOfflineSyncQueueFlush() {
             return unsyncedOk;
         }
 
-        const matchedEntry = qMap[matchedKey];
+        let matchedEntry = qMap[matchedKey];
         if (matchedEntry && typeof matchedEntry === 'object' && Object.keys(matchedEntry).length > 0) {
             console.info(`[OFFLINE SYNC] Resuming connectivity: flushing queued changes for ${activeStoreCode} to cloud...`);
-            const syncResult = await dispatchBackendStoreSync({ ...matchedEntry, storeCode: activeStoreCode }, true, { fromQueue: true });
+            let syncResult = false;
+            let flushedMenuMetaEntry = (matchedEntry.menu || matchedEntry.menuVersion || matchedEntry.categories) ? matchedEntry : null;
+            for (let batchPass = 0; batchPass < 100; batchPass++) {
+                const prevHistLen = Array.isArray(matchedEntry.history) ? matchedEntry.history.length : 0;
+                syncResult = await dispatchBackendStoreSync({ ...matchedEntry, storeCode: activeStoreCode }, true, { fromQueue: true });
+                if (!syncResult) break;
+                if (prevHistLen > 50) {
+                    const nextQMap = readOfflineSyncQueueMap();
+                    const nextKey = Object.keys(nextQMap).find(k => {
+                        const entry = nextQMap[k];
+                        if (!entry || typeof entry !== 'object') return false;
+                        const entryCode = String(entry.storeCode || k || '').trim().toUpperCase();
+                        return entryCode !== '' && entryCode === String(activeStoreCode).trim().toUpperCase();
+                    });
+                    const nextEntry = nextKey ? nextQMap[nextKey] : null;
+                    const nextHistLen = Array.isArray(nextEntry?.history) ? nextEntry.history.length : 0;
+                    if (nextKey && nextEntry && nextHistLen > 0 && nextHistLen < prevHistLen) {
+                        matchedKey = nextKey;
+                        matchedEntry = nextEntry;
+                        if (!flushedMenuMetaEntry && (matchedEntry.menu || matchedEntry.menuVersion || matchedEntry.categories)) {
+                            flushedMenuMetaEntry = matchedEntry;
+                        }
+                        continue;
+                    }
+                }
+                break;
+            }
             if (syncResult) {
                 const unsyncedOk = await _flushUnsyncedOfflineOrders(activeStoreCode);
                 if (unsyncedOk) {
@@ -7139,11 +7455,12 @@ async function _executeOfflineSyncQueueFlush() {
                 const normStaffRole = activeStaffObj && activeStaffObj.role ? String(activeStaffObj.role).trim().toLowerCase() : '';
                 const pinAuthUntil = Number((typeof window !== 'undefined' && window._menuAdminPinAuthorizedUntil) || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_admin_pin_auth_until')) || 0);
                 const canPublishMenu = normStaffRole === 'admin' || normStaffRole === 'owner' || normStaffRole === 'manager' || normStaffRole === 'cashier' || (pinAuthUntil > Date.now()) || (activeStaffObj && typeof canCurrentStaffManageMenu === 'function' && canCurrentStaffManageMenu());
-                // If menu/catalog was part of the flushed payload, ensure menu_meta/version and peer mesh are notified
-                if (canPublishMenu && (matchedEntry.menu || matchedEntry.menuVersion || matchedEntry.categories)) {
-                    const flushedVer = Number(matchedEntry.menuVersion || localStorage.getItem('billnaw_menu_version') || 1);
-                    const flushedMenu = Array.isArray(matchedEntry.menu) ? matchedEntry.menu : (window.menuItems || []);
-                    if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
+                const isStrictAdminRole = normStaffRole === 'admin' || normStaffRole === 'owner' || normStaffRole === 'superadmin';
+                // If menu/catalog was part of the flushed payload, ensure menu_meta/version (Admin SDK handles non-admin) and peer mesh are notified
+                if (canPublishMenu && flushedMenuMetaEntry) {
+                    const flushedVer = Number(flushedMenuMetaEntry.menuVersion || localStorage.getItem('billnaw_menu_version') || 1);
+                    const flushedMenu = Array.isArray(flushedMenuMetaEntry.menu) ? flushedMenuMetaEntry.menu : (window.menuItems || []);
+                    if (isStrictAdminRole && window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
                         try {
                             const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(activeStoreCode) : 'shops';
                             const metaDocRef = window.firestoreDoc(window.firestoreDB, rootCol, activeStoreCode, 'menu_meta', 'version');
@@ -7164,9 +7481,9 @@ async function _executeOfflineSyncQueueFlush() {
                                 storeCode: activeStoreCode || '',
                                 version: flushedVer,
                                 menu: flushedMenu,
-                                deletedIds: matchedEntry.deletedMenuIds || [],
-                                deletedNames: matchedEntry.deletedMenuNames || [],
-                                categories: matchedEntry.categories || (typeof menuCategories !== 'undefined' ? menuCategories : undefined)
+                                deletedIds: flushedMenuMetaEntry.deletedMenuIds || [],
+                                deletedNames: flushedMenuMetaEntry.deletedMenuNames || [],
+                                categories: flushedMenuMetaEntry.categories || (typeof menuCategories !== 'undefined' ? menuCategories : undefined)
                             });
                         } catch(e) {}
                     }
@@ -7305,14 +7622,25 @@ async function persistAllToFirestore() {
         updatedAt: new Date().toISOString()
     };
 
-    // Layer 1: Client SDK (if connected and authorized)
+    // Layer 1: Client SDK (guarded strictly to tables-only for non-admin staff per Firestore rules)
     if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
         try {
             const storeDocRef = getStoreDocRef();
             if (storeDocRef) {
-                await window.firestoreSetDoc(storeDocRef, fullPayload, { merge: true });
-                lastCloudSyncTime = Date.now();
-                setCloudSyncStatus('synced', 'Real-Time Synced');
+                const activeStaffForPersist = (typeof window !== 'undefined' && 'currentStaff' in window)
+                    ? window.currentStaff
+                    : (typeof currentStaff !== 'undefined' ? currentStaff : null);
+                const effPersistRole = (typeof _resolveEffectiveSyncRole === 'function')
+                    ? _resolveEffectiveSyncRole(activeStaffForPersist?.role || '')
+                    : String(activeStaffForPersist?.role || '').trim().toLowerCase();
+                const isAdminPersist = effPersistRole === 'admin' || effPersistRole === 'owner' || effPersistRole === 'superadmin';
+                if (isAdminPersist && _shouldDirectWriteFirestoreSdk()) {
+                    await window.firestoreSetDoc(storeDocRef, fullPayload, { merge: true });
+                    lastCloudSyncTime = Date.now();
+                    setCloudSyncStatus('synced', 'Real-Time Synced');
+                } else if (fullPayload.tables && typeof fullPayload.tables === 'object') {
+                    await window.firestoreSetDoc(storeDocRef, { tables: fullPayload.tables, updatedAt: fullPayload.updatedAt }, { merge: true });
+                }
             }
         } catch (e) {
             console.info("⚡ Client SDK write fallback to backend REST sync:", e.message);
@@ -7875,8 +8203,8 @@ function persistProfile() {
     _profilePersistGeneration++;
     if (!shopProfile) shopProfile = {};
     if (!shopProfile.adminPinHash) {
-        const savedHash = localStorage.getItem('billnaw_admin_pin_hash');
-        shopProfile.adminPinHash = savedHash || (typeof hashString === 'function' ? hashString('1234') : defaultPinHash);
+        const savedHash = (typeof localStorage !== 'undefined') ? localStorage.getItem('billnaw_admin_pin_hash') : '';
+        shopProfile.adminPinHash = savedHash || '';
     }
     window.shopProfile = shopProfile;
     idb.set('cafe_profile', shopProfile); 
@@ -8035,9 +8363,15 @@ function _trackUnsyncedOfflineOrder(order) {
 function _markOrdersSyncedFromLocalLedger(ordersBatch) {
     if (!Array.isArray(ordersBatch) || ordersBatch.length === 0 || typeof localStorage === 'undefined') return;
     try {
-        const syncedIds = new Set(ordersBatch.map(o => o && String(o.id)));
+        const syncedIds = new Set(ordersBatch.map(o => o && String(o.id ?? o.billNo ?? '')).filter(Boolean));
+        const isMatchedOrder = (o) => {
+            if (!o) return false;
+            const k1 = o.id !== undefined && o.id !== null ? String(o.id) : '';
+            const k2 = o.billNo !== undefined && o.billNo !== null ? String(o.billNo) : '';
+            return Boolean((k1 && syncedIds.has(k1)) || (k2 && syncedIds.has(k2)));
+        };
         if (Array.isArray(_inMemoryUnsyncedOrders)) {
-            const nextMem = _inMemoryUnsyncedOrders.filter(o => o && !syncedIds.has(String(o.id)));
+            const nextMem = _inMemoryUnsyncedOrders.filter(o => o && !isMatchedOrder(o));
             _inMemoryUnsyncedOrders = nextMem.length > 0 ? nextMem : null;
         }
         const raw = localStorage.getItem('billnaw_unsynced_orders');
@@ -8045,7 +8379,7 @@ function _markOrdersSyncedFromLocalLedger(ordersBatch) {
         if (raw) {
             const list = JSON.parse(raw);
             if (Array.isArray(list) && list.length > 0) {
-                remaining = list.filter(o => o && !syncedIds.has(String(o.id)));
+                remaining = list.filter(o => o && !isMatchedOrder(o));
                 if (remaining.length > 0) localStorage.setItem('billnaw_unsynced_orders', JSON.stringify(remaining));
                 else localStorage.removeItem('billnaw_unsynced_orders');
             }
@@ -8053,7 +8387,7 @@ function _markOrdersSyncedFromLocalLedger(ordersBatch) {
         if (typeof idb !== 'undefined' && idb && typeof idb.get === 'function' && typeof idb.set === 'function') {
             idb.get('billnaw_unsynced_orders_backup').then(backupList => {
                 if (Array.isArray(backupList) && backupList.length > 0) {
-                    const nextBackup = backupList.filter(o => o && !syncedIds.has(String(o.id)));
+                    const nextBackup = backupList.filter(o => o && !isMatchedOrder(o));
                     idb.set('billnaw_unsynced_orders_backup', nextBackup).catch(() => {});
                 }
             }).catch(() => {});
@@ -8131,7 +8465,7 @@ async function persistCheckoutPacket({ tableId = null, tableData = null, newOrde
                 const hMap = new Map();
                 prev.history.forEach(h => { if (h) hMap.set(String(h.id || h.billNo || Math.random()), h); });
                 packet.history.forEach(h => { if (h) hMap.set(String(h.id || h.billNo || Math.random()), h); });
-                mergedPacket.history = Array.from(hMap.values()).slice(0, 50);
+                mergedPacket.history = Array.from(hMap.values());
             }
             qMap[existingKey] = mergedPacket;
             writeOfflineSyncQueueMap(qMap);
@@ -8175,8 +8509,39 @@ async function persistCheckoutPacket({ tableId = null, tableData = null, newOrde
 
     if (typeof dispatchBackendStoreSync === 'function') {
         const syncOk = await dispatchBackendStoreSync(packet, true, { fromQueue: true });
-        if (syncOk && packet.history) {
-            _markOrdersSyncedFromLocalLedger(packet.history);
+        if (syncOk && Array.isArray(packet.history) && packet.history.length > 0) {
+            let queuedHist = null;
+            try {
+                const postQMap = (typeof readOfflineSyncQueueMap === 'function') ? readOfflineSyncQueueMap() : {};
+                const scPost = (typeof getActiveStoreIdentifier === 'function') ? getActiveStoreIdentifier() : '';
+                const normScPost = scPost ? _normalizeSyncStoreKey(scPost) : '';
+                if (normScPost && postQMap && typeof postQMap === 'object') {
+                    const postKey = Object.keys(postQMap).find(k =>
+                        _isSafeSyncKey(k) && _normalizeSyncStoreKey(postQMap[k]?.storeCode || k) === normScPost
+                    );
+                    if (postKey && Array.isArray(postQMap[postKey]?.history)) {
+                        queuedHist = postQMap[postKey].history;
+                    }
+                }
+            } catch (_) {}
+            const stillQueuedIds = new Set();
+            if (Array.isArray(queuedHist)) {
+                queuedHist.forEach(h => {
+                    if (!h) return;
+                    if (h.id !== undefined && h.id !== null && String(h.id) !== '') stillQueuedIds.add(String(h.id));
+                    if (h.billNo !== undefined && h.billNo !== null && String(h.billNo) !== '') stillQueuedIds.add(String(h.billNo));
+                });
+            }
+            const flushedOrders = packet.history.filter(o => {
+                if (!o) return false;
+                const k1 = (o.id !== undefined && o.id !== null && String(o.id) !== '') ? String(o.id) : '';
+                const k2 = (o.billNo !== undefined && o.billNo !== null && String(o.billNo) !== '') ? String(o.billNo) : '';
+                if (!k1 && !k2) return !Array.isArray(queuedHist) || queuedHist.length === 0;
+                return !((k1 && stillQueuedIds.has(k1)) || (k2 && stillQueuedIds.has(k2)));
+            });
+            if (flushedOrders.length > 0) {
+                _markOrdersSyncedFromLocalLedger(flushedOrders);
+            }
         }
         return syncOk;
     }
@@ -8206,10 +8571,43 @@ async function persistHistoryFirebase(newOrder = null, options = {}) {
     const cappedRootHistory = Array.isArray(orderHistory) ? orderHistory.slice(0, MAX_ROOT_ORDERS) : [];
     const skipBackendSync = Boolean(options && options.skipBackendSync === true);
 
-    // For privileged VOID transitions, require explicit backend clearance BEFORE touching Firestore SDK / BroadcastChannel
+    // For privileged VOID transitions, require explicit backend clearance via /api/invoices/void (with /api/sync/store-data fallback)
+    // BEFORE touching BroadcastChannel/UI state (no direct client Firestore void writes — Admin SDK only).
     let syncPromise = skipBackendSync ? Promise.resolve(true) : null;
     if (!skipBackendSync && newOrder && isOrderVoided(newOrder) && typeof dispatchBackendStoreSync === 'function') {
-        const syncOk = await dispatchBackendStoreSync({ history: deltaHistoryPayload }, true);
+        let syncOk = false;
+        let handledByVoidRoute = false;
+        if (typeof fetch === 'function') {
+            try {
+                const { storeCode: voidStoreCode, isDemo: isVoidDemo, headers: voidHeaders } = _resolveBackendSyncContext();
+                if (voidStoreCode && !(isVoidDemo && !voidHeaders['x-auth-token'])) {
+                    const voidRes = await fetch('/api/invoices/void', {
+                        method: 'POST',
+                        headers: voidHeaders,
+                        body: JSON.stringify({
+                            storeCode: voidStoreCode,
+                            invoiceId: String(newOrder.id || newOrder.billNo || ''),
+                            billNo: newOrder.billNo || undefined,
+                            order: newOrder,
+                            void_reason: newOrder.void_reason || newOrder.void_audit?.void_reason || 'Cancelled by Manager/Admin',
+                            void_audit: newOrder.void_audit || undefined
+                        })
+                    });
+                    if (voidRes && voidRes.status !== 404 && voidRes.status !== 405) {
+                        handledByVoidRoute = true;
+                        if (typeof window !== 'undefined') window._lastBackendSyncStatus = Number(voidRes.status || 0);
+                        let voidJson = null;
+                        if (typeof voidRes.json === 'function') {
+                            try { voidJson = await voidRes.json(); } catch (_) {}
+                        }
+                        syncOk = Boolean(voidRes.ok && (!voidJson || voidJson.success !== false));
+                    }
+                }
+            } catch (_) {}
+        }
+        if (!handledByVoidRoute) {
+            syncOk = await dispatchBackendStoreSync({ history: deltaHistoryPayload }, true);
+        }
         if (syncOk !== true) {
             return false;
         }
@@ -8219,13 +8617,23 @@ async function persistHistoryFirebase(newOrder = null, options = {}) {
     // Retain 100% full historical orders in local client IndexedDB
     idb.set('cafe_history', orderHistory); 
 
+    const _activeStaffHist = (typeof window !== 'undefined' && 'currentStaff' in window)
+        ? window.currentStaff
+        : (typeof currentStaff !== 'undefined' ? currentStaff : null);
+    const _effHistRole = (typeof _resolveEffectiveSyncRole === 'function')
+        ? _resolveEffectiveSyncRole(_activeStaffHist?.role || '')
+        : String(_activeStaffHist?.role || '').trim().toLowerCase();
+    const _isAdminHistRole = _effHistRole === 'admin' || _effHistRole === 'owner' || _effHistRole === 'superadmin';
+
     if (_shouldDirectWriteFirestoreSdk()) {
-        const storeDocRef = getStoreDocRef();
-        if (storeDocRef) {
-            window.firestoreSetDoc(storeDocRef, { history: cappedRootHistory, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+        if (_isAdminHistRole) {
+            const storeDocRef = getStoreDocRef();
+            if (storeDocRef) {
+                window.firestoreSetDoc(storeDocRef, { history: cappedRootHistory, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+            }
         }
-        // Subcollection archive for decoupled individual invoice scalability (canonical docId matching server/sync-service.js: id || billNo)
-        if (newOrder) {
+        // Subcollection archive for decoupled individual invoice creates (void updates are Admin SDK only)
+        if (newOrder && !isOrderVoided(newOrder)) {
             try {
                 const rawId = String(newOrder.id || newOrder.billNo || '').trim();
                 if (rawId && typeof getStoreSubdocRef === 'function') {
@@ -8239,28 +8647,14 @@ async function persistHistoryFirebase(newOrder = null, options = {}) {
                         }
                         if (!safeCreatedAt) safeCreatedAt = new Date().toISOString();
 
-                        const invoiceRecord = isOrderVoided(newOrder)
-                            ? {
-                                status: 'VOID',
-                                void_audit: newOrder.void_audit || {
-                                    void_reason: newOrder.void_reason || 'Cancelled by Manager/Admin',
-                                    voided_by_staff_id: String(newOrder.voided_by || 'admin'),
-                                    voided_at: newOrder.voided_at || new Date().toISOString()
-                                },
-                                void_reason: newOrder.void_reason || 'Cancelled by Manager/Admin',
-                                voided_by: newOrder.voided_by || 'Admin',
-                                voided_at: newOrder.voided_at || new Date().toISOString(),
-                                updatedAt: new Date().toISOString(),
-                                updated_at: new Date().toISOString()
-                            }
-                            : {
-                                ...newOrder,
-                                id: newOrder.id || invId,
-                                billNo: newOrder.billNo || invId,
-                                created_at: safeCreatedAt,
-                                updatedAt: new Date().toISOString(),
-                                status: newOrder.status || 'PAID'
-                            };
+                        const invoiceRecord = {
+                            ...newOrder,
+                            id: newOrder.id || invId,
+                            billNo: newOrder.billNo || invId,
+                            created_at: safeCreatedAt,
+                            updatedAt: new Date().toISOString(),
+                            status: newOrder.status || 'PAID'
+                        };
                         window.firestoreSetDoc(invDocRef, invoiceRecord, { merge: true }).catch(() => {});
                     }
                 }
@@ -8295,12 +8689,6 @@ window.persistHistoryFirebase = persistHistoryFirebase;
 
 function persistExpensesFirebase(newExp = null) { 
     idb.set('cafe_expenses', dailyExpenses); 
-    if (_shouldDirectWriteFirestoreSdk()) {
-        const storeDocRef = getStoreDocRef();
-        if (storeDocRef) {
-            window.firestoreSetDoc(storeDocRef, { expenses: dailyExpenses, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
-        }
-    }
     if (typeof dispatchBackendStoreSync === 'function') {
         dispatchBackendStoreSync({ expenses: dailyExpenses });
     }
@@ -8312,21 +8700,6 @@ function persistStaffToFirestore(newStaff = null) {
     try { localStorage.setItem('billnaw_store_staff', JSON.stringify(staffList)); } catch(e) {}
     const deletedStaffIds = (typeof getDeletedStaffIds === 'function') ? getDeletedStaffIds() : [];
     const sanitizedStaffList = Array.isArray(staffList) ? staffList.map(sanitizeStaffRecordForCloud) : staffList;
-    if (_shouldDirectWriteFirestoreSdk()) {
-        const storeDocRef = getStoreDocRef();
-        if (storeDocRef) {
-            window.firestoreSetDoc(storeDocRef, { staff: sanitizedStaffList, deletedStaffIds, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
-        }
-        if (newStaff && (newStaff.id || newStaff.staffId)) {
-            syncStaffRecordToCloud(newStaff).catch(() => {});
-        } else if (Array.isArray(staffList)) {
-            staffList.forEach(s => {
-                if (s && (s.id || s.staffId)) {
-                    syncStaffRecordToCloud(s).catch(() => {});
-                }
-            });
-        }
-    }
     if (typeof dispatchBackendStoreSync === 'function') {
         dispatchBackendStoreSync({ staff: sanitizedStaffList, deletedStaffIds }, true);
     }
@@ -8504,20 +8877,15 @@ window.isSecondaryTerminal = isSecondaryTerminal;
 
 async function registerMasterDeviceToCloud(deviceId) {
     try {
-        if (typeof window.firestoreDB !== 'undefined' && typeof window.firestoreDoc !== 'undefined') {
-            const devDocRef = getStoreSubdocRef('devices', deviceId);
-            if (devDocRef && window.firestoreSetDoc) {
-                await window.firestoreSetDoc(devDocRef, {
-                    deviceId,
-                    deviceName: 'Master Admin Terminal',
-                    stationProfile: 'BILLING_COUNTER',
-                    status: 'AUTHORIZED',
-                    isMaster: true,
-                    registeredAt: new Date().toISOString(),
-                    lastSeenAt: new Date().toISOString()
-                }, { merge: true });
-            }
-        }
+        await dispatchBackendDeviceSync('register', {
+            deviceId,
+            deviceName: 'Master Admin Terminal',
+            stationProfile: 'BILLING_COUNTER',
+            status: 'AUTHORIZED',
+            isMaster: true,
+            registeredAt: new Date().toISOString(),
+            lastSeenAt: new Date().toISOString()
+        });
     } catch (e) {
         console.warn('[DevicePairing] Master device cloud registration notice:', e.message);
     }
@@ -8533,19 +8901,14 @@ window.detectDefaultDeviceName = detectDefaultDeviceName;
 
 async function registerDeviceToCloud(deviceId, deviceName, isMaster = false) {
     try {
-        if (typeof window.firestoreDB !== 'undefined' && typeof window.firestoreDoc !== 'undefined') {
-            const devDocRef = getStoreSubdocRef('devices', deviceId);
-            if (devDocRef && window.firestoreSetDoc) {
-                await window.firestoreSetDoc(devDocRef, {
-                    deviceId,
-                    deviceName: deviceName || (isMaster ? 'Master Admin Terminal' : detectDefaultDeviceName(deviceId)),
-                    stationProfile: isMaster ? 'BILLING_COUNTER' : 'GENERAL_STATION',
-                    status: 'AUTHORIZED',
-                    isMaster: Boolean(isMaster),
-                    lastSeenAt: new Date().toISOString()
-                }, { merge: true });
-            }
-        }
+        await dispatchBackendDeviceSync('register', {
+            deviceId,
+            deviceName: deviceName || (isMaster ? 'Master Admin Terminal' : detectDefaultDeviceName(deviceId)),
+            stationProfile: isMaster ? 'BILLING_COUNTER' : 'GENERAL_STATION',
+            status: 'AUTHORIZED',
+            isMaster: Boolean(isMaster),
+            lastSeenAt: new Date().toISOString()
+        });
     } catch (e) {
         console.warn('[DeviceRegistry] Passive cloud device sync notice:', e.message);
     }
@@ -8573,22 +8936,45 @@ async function promptAdminAuthorizeTerminal() {
     const cleanPin = pin.trim();
     let isMatch = (typeof verifyAdminPin === 'function')
         ? await verifyAdminPin(cleanPin)
-        : ((typeof hashString === 'function' && hashString(cleanPin) === shopProfile?.adminPinHash) || (cleanPin === '1234'));
+        : Boolean(shopProfile?.adminPinHash && typeof hashString === 'function' && hashString(cleanPin) === shopProfile.adminPinHash);
 
     if (!isMatch && Array.isArray(staffList)) {
         for (const s of staffList) {
-            if (s.role === 'Admin') {
+            if (s && (s.role === 'Admin' || s.role === 'Owner' || s.role === 'SuperAdmin')) {
                 if (typeof verifyStaffPin === 'function') {
                     if (await verifyStaffPin(s, cleanPin)) {
                         isMatch = true;
                         break;
                     }
-                } else if (s.pin === cleanPin) {
+                } else if (s.pin && String(s.pin).trim() === cleanPin) {
                     isMatch = true;
                     break;
                 }
             }
         }
+    }
+
+    let adminPinSetupRequired = false;
+    if (!isMatch && (typeof navigator === 'undefined' || navigator.onLine !== false) && typeof fetch === 'function') {
+        try {
+            const { storeCode, isDemo, headers } = _resolveBackendSyncContext();
+            if (storeCode && !isDemo) {
+                const res = await fetch('/api/auth/staff-token', {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({ storeCode, pin: cleanPin })
+                });
+                const data = (res && typeof res.json === 'function') ? await res.json().catch(() => null) : null;
+                if (res && res.ok && data && data.success && data.staffToken) {
+                    const matchedRole = String(data.staff?.role || '').trim().toLowerCase();
+                    if (matchedRole === 'admin' || matchedRole === 'owner' || matchedRole === 'superadmin') {
+                        isMatch = true;
+                    }
+                } else if (data && data.adminPinSetupRequired) {
+                    adminPinSetupRequired = true;
+                }
+            }
+        } catch (_) {}
     }
 
     if (isMatch) {
@@ -8608,6 +8994,8 @@ async function promptAdminAuthorizeTerminal() {
         if (typeof switchView === 'function') switchView(targetView);
         if (typeof showToast === 'function') showToast(`Terminal authorized as ${assignedProfile}!`, 'success');
         if (typeof initStoreCloudSync === 'function') initStoreCloudSync();
+    } else if (adminPinSetupRequired) {
+        if (typeof showToast === 'function') showToast('Admin PIN not configured yet. Please set an Admin PIN via Settings or Forgot PIN OTP.', 'warning');
     } else {
         if (typeof showToast === 'function') showToast('Incorrect Admin PIN.', 'error');
     }
@@ -9418,6 +9806,7 @@ const TENANT_CACHE_LOCALSTORAGE_KEYS = [
     'cafe_khata', 'billnaw_culinary_materials', 'billnaw_culinary_batches',
     'billnaw_culinary_recipes', 'billnaw_culinary_subs', 'culinary_inventory',
     'billnaw_station_profile', 'billnaw_station_name', 'billnaw_admin_pin_hash',
+    'billnaw_admin_salted_pin_hash', 'billnaw_admin_pin_salt',
     'billnaw_store_staff', 'billnaw_shop_name', 'billnaw_store_profile',
     'billnaw_shop_phone', 'billnaw_shop_address', 'billnaw_shop_logo',
     'billnaw_shop_fssai', 'billnaw_shop_gstin', 'billnaw_shop_upi_id',
@@ -9489,6 +9878,8 @@ function clearAllTenantLocalData() {
         localStorage.removeItem('billnaw_station_profile');
         localStorage.removeItem('billnaw_station_name');
         localStorage.removeItem('billnaw_admin_pin_hash');
+        localStorage.removeItem('billnaw_admin_salted_pin_hash');
+        localStorage.removeItem('billnaw_admin_pin_salt');
         localStorage.removeItem('billnaw_store_staff');
         localStorage.removeItem('billnaw_menu_version');
         localStorage.removeItem('billnaw_deleted_menu_ids');
@@ -10138,29 +10529,16 @@ window.showDeviceRevokedOverlay = showDeviceRevokedOverlay;
 
 async function registerPendingDeviceToCloud(deviceId, pairingCode) {
     try {
-        if (typeof window.firestoreDB === 'undefined' || typeof window.firestoreDoc === 'undefined') {
-            if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-                const onLoaded = async () => {
-                    window.removeEventListener('firebaseLoaded', onLoaded);
-                    await registerPendingDeviceToCloud(deviceId, pairingCode);
-                };
-                window.addEventListener('firebaseLoaded', onLoaded);
-            }
-            return;
-        }
-        const devDocRef = getStoreSubdocRef('devices', deviceId);
-        if (devDocRef && window.firestoreSetDoc) {
-            await window.firestoreSetDoc(devDocRef, {
-                deviceId,
-                pairingCode,
-                deviceName: 'Secondary Terminal',
-                stationProfile: 'GENERAL_STATION',
-                status: 'PENDING',
-                isMaster: false,
-                registeredAt: new Date().toISOString(),
-                lastSeenAt: new Date().toISOString()
-            }, { merge: true });
-        }
+        await dispatchBackendDeviceSync('pair_request', {
+            deviceId,
+            pairingCode,
+            deviceName: 'Secondary Terminal',
+            stationProfile: 'GENERAL_STATION',
+            status: 'PENDING',
+            isMaster: false,
+            registeredAt: new Date().toISOString(),
+            lastSeenAt: new Date().toISOString()
+        });
     } catch (e) {
         console.warn('[DevicePairing] Pending device cloud registration notice:', e.message);
     }
@@ -10970,21 +11348,23 @@ async function initDatabase() {
             window.staffList = staffList;
             await idb.set('cafe_staff', staffList);
         } else {
-            staffList = [
-                { 
-                    id: 1, 
-                    name: "Admin", 
-                    role: "Admin", 
-                    phone: "9876543210", 
-                    pin_salt: "0123456789abcdef0123456789abcdef",
-                    pin_hash: "8c0a1dd483dbd4deda3d166eda111798c0c306fe281f07bd7468751b04afb742",
-                    pinSalt: "0123456789abcdef0123456789abcdef",
-                    pinHash: "8c0a1dd483dbd4deda3d166eda111798c0c306fe281f07bd7468751b04afb742",
-                    mustChangePin: false,
-                    status: "Active", 
-                    joinedDate: getLocalISODate() 
-                }
-            ];
+            const isAuthStaffBoot = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'authenticated');
+            const defaultAdminEntry = {
+                id: 1,
+                name: "Admin",
+                role: "Admin",
+                phone: "9876543210",
+                mustChangePin: false,
+                status: "Active",
+                joinedDate: getLocalISODate()
+            };
+            if (!isAuthStaffBoot) {
+                defaultAdminEntry.pin_salt = "0123456789abcdef0123456789abcdef";
+                defaultAdminEntry.pin_hash = "8c0a1dd483dbd4deda3d166eda111798c0c306fe281f07bd7468751b04afb742";
+                defaultAdminEntry.pinSalt = "0123456789abcdef0123456789abcdef";
+                defaultAdminEntry.pinHash = "8c0a1dd483dbd4deda3d166eda111798c0c306fe281f07bd7468751b04afb742";
+            }
+            staffList = [defaultAdminEntry];
             window.staffList = staffList;
             await idb.set('cafe_staff', staffList);
             try { localStorage.setItem('billnaw_store_staff', JSON.stringify(staffList)); } catch(e) {}
@@ -11059,40 +11439,33 @@ function getStoreActiveDeviceCount() {
 window.getStoreActiveDeviceCount = getStoreActiveDeviceCount;
 
 function initStaffSystem() {
+    const isAuthStaffInit = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_mode') === 'authenticated');
+    const buildFallbackAdmin = () => {
+        const entry = {
+            id: 1,
+            name: "Admin",
+            role: "Admin",
+            phone: "9876543210",
+            mustChangePin: false,
+            status: "Active",
+            joinedDate: getLocalISODate()
+        };
+        if (!isAuthStaffInit) {
+            entry.pin_salt = "0123456789abcdef0123456789abcdef";
+            entry.pin_hash = "8c0a1dd483dbd4deda3d166eda111798c0c306fe281f07bd7468751b04afb742";
+            entry.pinSalt = "0123456789abcdef0123456789abcdef";
+            entry.pinHash = "8c0a1dd483dbd4deda3d166eda111798c0c306fe281f07bd7468751b04afb742";
+        }
+        return entry;
+    };
     if (!staffList || staffList.length === 0) {
-        staffList = [
-            { 
-                id: 1, 
-                name: "Admin", 
-                role: "Admin", 
-                phone: "9876543210", 
-                pin_salt: "0123456789abcdef0123456789abcdef",
-                pin_hash: "8c0a1dd483dbd4deda3d166eda111798c0c306fe281f07bd7468751b04afb742",
-                pinSalt: "0123456789abcdef0123456789abcdef",
-                pinHash: "8c0a1dd483dbd4deda3d166eda111798c0c306fe281f07bd7468751b04afb742",
-                mustChangePin: false,
-                status: "Active", 
-                joinedDate: getLocalISODate() 
-            }
-        ];
+        staffList = [buildFallbackAdmin()];
         window.staffList = staffList;
     }
 
     // Ensure at least one Admin member exists so terminal is never locked out
     if (!staffList.some(s => s.role === 'Admin')) {
-        staffList.unshift({
-            id: 1,
-            name: "Admin",
-            role: "Admin",
-            phone: "9876543210",
-            pin_salt: "0123456789abcdef0123456789abcdef",
-            pin_hash: "8c0a1dd483dbd4deda3d166eda111798c0c306fe281f07bd7468751b04afb742",
-            pinSalt: "0123456789abcdef0123456789abcdef",
-            pinHash: "8c0a1dd483dbd4deda3d166eda111798c0c306fe281f07bd7468751b04afb742",
-            mustChangePin: false,
-            status: "Active",
-            joinedDate: getLocalISODate()
-        });
+        staffList.unshift(buildFallbackAdmin());
         window.staffList = staffList;
     }
 

@@ -69,6 +69,149 @@ async function verifyPin(enteredPin, salt, expectedHash) {
 }
 window.verifyPin = verifyPin;
 
+function isTrivialPinClient(pin) {
+    const clean = String(pin || '').trim();
+    if (!/^\d{4}$/.test(clean)) return true;
+    if (/^(\d)\1{3}$/.test(clean)) return true;
+    return clean === '1234' || clean === '4321' || clean === '0123' || clean === '9876';
+}
+window.isTrivialPinClient = isTrivialPinClient;
+
+function _hasLocalStaffPinMaterial(staff) {
+    return Boolean(staff && (staff.pin_hash || staff.pinHash || staff.hash || staff.pin || staff.otpHash || staff.initialOtp));
+}
+
+function _hasLocalAdminPinMaterial() {
+    const list = (typeof staffList !== 'undefined' && Array.isArray(staffList)) ? staffList : (window.staffList || []);
+    return Boolean(
+        (typeof shopProfile !== 'undefined' && (shopProfile?.adminPinHash || shopProfile?.adminSaltedPinHash)) ||
+        (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_admin_pin_hash')) ||
+        list.some(s => s && (s.role === 'Admin' || s.role === 'Owner') && _hasLocalStaffPinMaterial(s))
+    );
+}
+
+async function _cacheVerifiedStaffPinLocally(staff, rawPin) {
+    if (!staff || !rawPin) return;
+    try {
+        const cleanPin = String(rawPin).trim();
+        const salt = generatePinSalt();
+        const hash = await hashPin(cleanPin, salt);
+        staff.pin_salt = salt;
+        staff.pin_hash = hash;
+        staff.pinSalt = salt;
+        staff.pinHash = hash;
+        delete staff.pin;
+
+        const list = (typeof staffList !== 'undefined' && Array.isArray(staffList))
+            ? staffList
+            : (typeof window !== 'undefined' && Array.isArray(window.staffList) ? window.staffList : null);
+        if (list) {
+            const idx = list.findIndex(s => s && String(s.id) === String(staff.id));
+            if (idx >= 0) {
+                list[idx] = { ...list[idx], ...staff };
+            } else {
+                list.push({ ...staff });
+            }
+            if (typeof window !== 'undefined') window.staffList = list;
+            try { localStorage.setItem('billnaw_store_staff', JSON.stringify(list)); } catch (_) {}
+            if (typeof idb !== 'undefined' && idb.set) idb.set('cafe_staff', list).catch(() => {});
+        }
+        if ((staff.role === 'Admin' || staff.role === 'Owner') && typeof hashString === 'function') {
+            const legacyAdminHash = hashString(cleanPin);
+            if (typeof shopProfile !== 'undefined' && shopProfile) {
+                shopProfile.adminPinHash = legacyAdminHash;
+                shopProfile.adminPinSalt = salt;
+                shopProfile.adminSaltedPinHash = hash;
+            }
+            if (typeof window !== 'undefined' && window.shopProfile) {
+                window.shopProfile.adminPinHash = legacyAdminHash;
+                window.shopProfile.adminPinSalt = salt;
+                window.shopProfile.adminSaltedPinHash = hash;
+            }
+            try { localStorage.setItem('billnaw_admin_pin_hash', legacyAdminHash); } catch (_) {}
+        }
+        if (typeof saveToLocal === 'function') saveToLocal();
+    } catch (_) {}
+}
+
+function _refreshFirebaseAuthOnStaffChange() {
+    if (typeof window === 'undefined') return;
+    if (typeof window.forceRefreshFirebaseAuthForStaffChange === 'function') {
+        window.forceRefreshFirebaseAuthForStaffChange().catch(() => {});
+    } else if (typeof window.hydrateFirebaseAuthSessionFromBackend === 'function') {
+        window.hydrateFirebaseAuthSessionFromBackend(true).catch(() => {});
+    }
+}
+
+async function _verifyStaffPinWithBackend(candidateStaff, rawPin, options = {}) {
+    if (!rawPin || typeof fetch !== 'function') return { ok: false, offline: true };
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return { ok: false, offline: true };
+    const activeShopToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token'))
+        || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
+        || '';
+    const storeCode = String(
+        (typeof shopProfile !== 'undefined' && shopProfile?.storeCode)
+        || (typeof localStorage !== 'undefined' && (localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_shop_code')))
+        || ''
+    ).trim().toUpperCase();
+    if (!activeShopToken || !storeCode) return { ok: false, unauthenticated: true };
+
+    const isElevate = Boolean(options && options.elevateMenu);
+    const isElevateVoid = Boolean(options && options.elevateVoid);
+    const headers = {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${activeShopToken}`,
+        'x-auth-token': activeShopToken,
+        'x-shop-id': storeCode,
+        'x-store-code': storeCode
+    };
+    if (isElevate || isElevateVoid) {
+        const callerToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
+            || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
+            || '';
+        if (callerToken) headers['x-staff-token'] = callerToken;
+    }
+
+    let reqPromise = null;
+    try {
+        reqPromise = fetch('/api/auth/staff-token', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+                storeCode,
+                pin: String(rawPin).trim(),
+                staffId: candidateStaff && candidateStaff.id !== undefined ? candidateStaff.id : undefined,
+                elevateMenu: isElevate,
+                elevateVoid: isElevateVoid
+            })
+        });
+        if (!isElevate && !isElevateVoid && options.trackInFlight !== false && typeof window !== 'undefined') {
+            window._staffTokenInFlightPromise = reqPromise;
+        }
+        const res = await reqPromise;
+        const data = res ? await res.json().catch(() => null) : null;
+        const result = {
+            ok: Boolean(res && res.ok && data && data.success),
+            status: res ? res.status : 0,
+            staffToken: (data && data.staffToken) || null,
+            requiresFirstLoginPinChange: Boolean(data && data.requiresFirstLoginPinChange),
+            adminPinSetupRequired: Boolean(data && data.adminPinSetupRequired),
+            staff: (data && data.staff) || null,
+            error: (data && data.error) || ''
+        };
+        if (typeof window !== 'undefined') window._lastStaffTokenResult = result;
+        return result;
+    } catch (err) {
+        const result = { ok: false, status: 0, error: err?.message || 'Network error' };
+        if (typeof window !== 'undefined') window._lastStaffTokenResult = result;
+        return result;
+    } finally {
+        if (typeof window !== 'undefined' && window._staffTokenInFlightPromise === reqPromise) {
+            window._staffTokenInFlightPromise = null;
+        }
+    }
+}
+
 function generateSecureUniqueStaffPin() {
     const trivial = new Set(['0000', '1111', '2222', '3333', '4444', '5555', '6666', '7777', '8888', '9999', '1234', '4321', '0123', '9876']);
     let pin;
@@ -152,9 +295,13 @@ async function verifyAdminPin(enteredPin) {
     const cleanPin = String(enteredPin).trim();
     if (!cleanPin) return false;
 
-    // 1. Direct check against in-memory shopProfile.adminPinHash
-    if (typeof shopProfile !== 'undefined' && shopProfile && shopProfile.adminPinHash) {
-        if (typeof hashString === 'function' && hashString(cleanPin) === shopProfile.adminPinHash) {
+    // 1. Direct check against in-memory shopProfile.adminPinHash / adminSaltedPinHash
+    if (typeof shopProfile !== 'undefined' && shopProfile) {
+        if (shopProfile.adminSaltedPinHash && shopProfile.adminPinSalt && typeof verifyPin === 'function') {
+            const isSaltedMatch = await verifyPin(cleanPin, shopProfile.adminPinSalt, shopProfile.adminSaltedPinHash);
+            if (isSaltedMatch) return true;
+        }
+        if (shopProfile.adminPinHash && typeof hashString === 'function' && hashString(cleanPin) === shopProfile.adminPinHash) {
             return true;
         }
     }
@@ -181,12 +328,6 @@ async function verifyAdminPin(enteredPin) {
         if (hash && !salt && typeof hashString === 'function' && hashString(cleanPin) === hash) {
             return true;
         }
-    }
-
-    // 4. Default fallback admin PIN '1234' only if no custom admin pin set
-    const hasCustomAdminPin = (shopProfile && shopProfile.adminPinHash) || backupPinHash || (adminStaff && (adminStaff.pin_hash || adminStaff.pin));
-    if (!hasCustomAdminPin && cleanPin === '1234') {
-        return true;
     }
 
     return false;
@@ -507,14 +648,58 @@ async function confirmStaffLogin() {
         }
     }
 
-    // 3. Admin PIN Fallback
+    // 3. Admin PIN Fallback (no hardcoded '1234' fallback)
     const isValidAdminPin = (typeof verifyAdminPin === 'function')
         ? await verifyAdminPin(enteredPin)
-        : ((typeof hashString === 'function' && hashString(enteredPin) === shopProfile?.adminPinHash) || (enteredPin === '1234'));
+        : (typeof hashString === 'function' && Boolean(shopProfile?.adminPinHash) && hashString(enteredPin) === shopProfile.adminPinHash);
     if (!staffToLogin && isValidAdminPin) {
         staffToLogin = (staffList || []).find(s => s.role === 'Admin') || { id: 1, name: "Admin", role: "Admin" };
         selectedLoginStaffId = staffToLogin.id;
         renderLoginStaffPicker();
+    }
+
+    // 4. Dual-path backend verification when local hashes are stripped/absent (supports auto-PIN scan without avatar selection)
+    let backendIssuedToken = null;
+    if (!staffToLogin) {
+        const hasMissingLocalHashes = !Array.isArray(staffList) || staffList.length === 0 ||
+            !_hasLocalAdminPinMaterial() ||
+            staffList.some(s => s && !_hasLocalStaffPinMaterial(s));
+        if (hasMissingLocalHashes) {
+            const backendRes = await _verifyStaffPinWithBackend(preselected || null, enteredPin);
+            if (backendRes && backendRes.ok) {
+                failedPinAttempts = 0;
+                pinLockoutUntil = null;
+                const matchedLocal = (backendRes.staff && backendRes.staff.id !== undefined && Array.isArray(staffList))
+                    ? staffList.find(s => String(s.id) === String(backendRes.staff.id))
+                    : null;
+                staffToLogin = matchedLocal
+                    ? { ...matchedLocal, ...(backendRes.staff || {}) }
+                    : (backendRes.staff || { id: 1, name: 'Admin', role: 'Admin' });
+                if (staffToLogin && staffToLogin.id !== undefined) {
+                    selectedLoginStaffId = staffToLogin.id;
+                    renderLoginStaffPicker();
+                }
+                if (backendRes.requiresFirstLoginPinChange) {
+                    openFirstLoginPinModal(staffToLogin, enteredPin);
+                    return;
+                }
+                if (backendRes.staffToken) {
+                    backendIssuedToken = backendRes.staffToken;
+                    try {
+                        localStorage.setItem('billnaw_staff_token', backendIssuedToken);
+                        sessionStorage.setItem('billnaw_staff_token', backendIssuedToken);
+                    } catch (_) {}
+                    await _cacheVerifiedStaffPinLocally(staffToLogin, enteredPin);
+                }
+            } else if (backendRes && backendRes.adminPinSetupRequired) {
+                if (pinInput) {
+                    pinInput.value = '';
+                    pinInput.focus();
+                }
+                showToast("Admin PIN is not configured yet. Please set one via Forgot PIN or Settings.", "warning");
+                return;
+            }
+        }
     }
 
     if (staffToLogin) {
@@ -525,8 +710,15 @@ async function confirmStaffLogin() {
             openFirstLoginPinModal(staffToLogin, enteredPin);
             return;
         }
-        unlockTerminal(staffToLogin);
-        requestSignedStaffToken(staffToLogin, enteredPin).catch(() => {});
+        if (backendIssuedToken) {
+            unlockTerminal(staffToLogin, true, { preserveStaffToken: true });
+            _refreshFirebaseAuthOnStaffChange();
+        } else {
+            unlockTerminal(staffToLogin);
+            Promise.resolve(requestSignedStaffToken(staffToLogin, enteredPin)).then((tok) => {
+                if (tok) _refreshFirebaseAuthOnStaffChange();
+            }).catch(() => {});
+        }
     } else {
         failedPinAttempts++;
         if (pinInput) {
@@ -701,11 +893,10 @@ function requestSignedStaffToken(staff, rawPin, options = {}) {
     const isElevateVoid = Boolean(options && options.elevateVoid);
     const isElevatedLane = isElevate || isElevateVoid;
     const lane = isElevateVoid ? 'elevatedVoid' : (isElevate ? 'elevated' : 'base');
-    const hasShopToken = Boolean(
-        (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token')) ||
-        (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
-    );
-    if (!hasShopToken) return Promise.resolve(null);
+    const shopToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token'))
+        || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
+        || '';
+    if (!shopToken) return Promise.resolve(null);
     const storeCode = String(
         (typeof shopProfile !== 'undefined' && shopProfile?.storeCode)
         || (typeof localStorage !== 'undefined' && (localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_shop_code')))
@@ -768,9 +959,24 @@ function requestSignedStaffToken(staff, rawPin, options = {}) {
                 _staffTokenControllers[lane] = controller;
                 const timeoutId = controller ? setTimeout(() => { try { controller.abort(); } catch (_) {} }, timeoutMs) : null;
                 try {
+                    const reqHeaders = {
+                        'Content-Type': 'application/json',
+                        'Authorization': `Bearer ${shopToken}`,
+                        'x-auth-token': shopToken,
+                        'x-shop-id': storeCode,
+                        'x-store-code': storeCode
+                    };
+                    if (isElevate || isElevateVoid) {
+                        const callerBaseToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
+                            || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
+                            || '';
+                        if (callerBaseToken) {
+                            reqHeaders['x-staff-token'] = callerBaseToken;
+                        }
+                    }
                     res = await fetch('/api/auth/staff-token', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: reqHeaders,
                         body: JSON.stringify({
                             storeCode,
                             pin: String(rawPin).trim(),
@@ -785,14 +991,44 @@ function requestSignedStaffToken(staff, rawPin, options = {}) {
                 } catch (fetchErr) {
                     if (timeoutId) clearTimeout(timeoutId);
                     if (attempt >= maxAttempts || myEpoch !== _staffTokenEpoch[lane]) {
+                        if (typeof window !== 'undefined') {
+                            window._lastStaffTokenResult = { ok: false, status: 0, error: fetchErr?.message || 'Fetch error' };
+                        }
                         return null;
                     }
                     await new Promise(r => setTimeout(r, 300));
                 }
             }
-            if (!res || !res.ok) return null;
+            if (!res || !res.ok) {
+                const errJson = res ? await res.json().catch(() => null) : null;
+                if (typeof window !== 'undefined') {
+                    window._lastStaffTokenResult = {
+                        ok: false,
+                        status: res ? res.status : 0,
+                        error: (errJson && errJson.error) || '',
+                        adminPinSetupRequired: Boolean(errJson && errJson.adminPinSetupRequired)
+                    };
+                }
+                if (!isElevatedLane && res && (res.status === 401 || res.status === 403)) {
+                    clearSignedStaffTokens('base');
+                }
+                return null;
+            }
             const data = await res.json();
-            if (!data || !data.success || !data.staffToken) return null;
+            if (!data || !data.success || !data.staffToken) {
+                if (typeof window !== 'undefined') {
+                    window._lastStaffTokenResult = {
+                        ok: false,
+                        status: res.status,
+                        error: (data && data.error) || 'Missing staff token',
+                        requiresFirstLoginPinChange: Boolean(data && data.requiresFirstLoginPinChange)
+                    };
+                }
+                return null;
+            }
+            if (typeof window !== 'undefined') {
+                window._lastStaffTokenResult = { ok: true, status: res.status, staffToken: data.staffToken, staff: data.staff || null };
+            }
 
             // Post-await staleness & race protection: never overwrite a newer switch, lock, logout, or tenant switch
             if (myEpoch !== _staffTokenEpoch[lane]) return null;
@@ -961,6 +1197,13 @@ function lockTerminal(notify = true) {
     window.currentStaff = null;
     if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = 0;
     clearSignedStaffTokens();
+    if (typeof window !== 'undefined') {
+        if (typeof window.signOutFirebaseForTerminalLock === 'function') {
+            window.signOutFirebaseForTerminalLock().catch(() => {});
+        } else if (window.auth && typeof window.firebaseSignOut === 'function') {
+            window.firebaseSignOut(window.auth).catch(() => {});
+        }
+    }
     try {
         sessionStorage.removeItem('billnaw_admin_pin_auth_until');
         sessionStorage.removeItem('billnaw_active_staff');
@@ -1140,6 +1383,13 @@ function lockTerminalByRemote(lockedSession) {
         window._menuAdminPinAuthorizedUntil = 0;
     }
     clearSignedStaffTokens();
+    if (typeof window !== 'undefined') {
+        if (typeof window.signOutFirebaseForTerminalLock === 'function') {
+            window.signOutFirebaseForTerminalLock().catch(() => {});
+        } else if (window.auth && typeof window.firebaseSignOut === 'function') {
+            window.firebaseSignOut(window.auth).catch(() => {});
+        }
+    }
     try {
         sessionStorage.removeItem('billnaw_admin_pin_auth_until');
         sessionStorage.removeItem('billnaw_active_staff');
@@ -1270,13 +1520,39 @@ async function remoteLockStaffSession(sessionId) {
         localStorage.setItem('billnaw_active_sessions', JSON.stringify(sessions));
     } catch (e) {}
 
-    // Cloud synchronization
+    // Cloud synchronization (Admin SDK backend API first, legacy Firestore fallback only when offline/test sandbox)
     try {
-        if (typeof setTenantSession === 'function') {
+        const activeShopToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token'))
+            || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
+            || '';
+        const storeCode = String(
+            (typeof shopProfile !== 'undefined' && shopProfile?.storeCode)
+            || (typeof localStorage !== 'undefined' && (localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_shop_code')))
+            || ''
+        ).trim().toUpperCase();
+        if (typeof window !== 'undefined' && typeof window.dispatchBackendSessionSync === 'function') {
+            await window.dispatchBackendSessionSync('remote_lock', { sessionId, ...updates });
+        } else if (typeof fetch === 'function' && activeShopToken && storeCode && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+            const staffToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
+                || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
+                || '';
+            await fetch('/api/sessions/sync', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${activeShopToken}`,
+                    'x-auth-token': activeShopToken,
+                    'x-shop-id': storeCode,
+                    'x-store-code': storeCode,
+                    ...(staffToken ? { 'x-staff-token': staffToken } : {})
+                },
+                body: JSON.stringify({ storeCode, action: 'remote_lock', sessionId, session: { sessionId, ...updates }, ...updates })
+            });
+        } else if (typeof setTenantSession === 'function') {
             await setTenantSession(sessionId, updates);
         } else if (typeof syncSessionRecordToCloud === 'function') {
             await syncSessionRecordToCloud({ sessionId, ...updates });
-        } else if (typeof window !== 'undefined' && window.firestoreDB && window.firestoreSetDoc && typeof getStoreSubdocRef === 'function') {
+        } else if ((!activeShopToken || typeof fetch !== 'function') && typeof window !== 'undefined' && window.firestoreDB && window.firestoreSetDoc && typeof getStoreSubdocRef === 'function') {
             const sRef = getStoreSubdocRef('sessions', sessionId);
             if (sRef) await window.firestoreSetDoc(sRef, updates, { merge: true });
         }
@@ -1570,22 +1846,60 @@ async function confirmQuickStaffSwitch() {
         const isMatch = await verifyStaffPin(matchedStaff, enteredPin);
         const isMasterAdminPin = (typeof verifyAdminPin === 'function')
             ? await verifyAdminPin(enteredPin)
-            : ((typeof hashString === 'function' && shopProfile?.adminPinHash && hashString(enteredPin) === shopProfile.adminPinHash) || (!shopProfile?.adminPinHash && enteredPin === '1234'));
+            : (typeof hashString === 'function' && Boolean(shopProfile?.adminPinHash) && hashString(enteredPin) === shopProfile.adminPinHash);
 
         // Switching to Admin requires Master Admin PIN (or Admin's own PIN if designated).
         // Switching to staff roles requires entering that staff member's 4-digit PIN.
-        const isValid = isTargetAdmin ? (isMasterAdminPin || isMatch) : isMatch;
+        let isValid = isTargetAdmin ? (isMasterAdminPin || isMatch) : isMatch;
+        let resolvedSwitchStaff = matchedStaff;
+        let backendSwitchToken = null;
+
+        // Dual-path backend PIN check when local hashes are stripped/absent
+        if (!isValid) {
+            const hasLocalTargetHash = isTargetAdmin ? (_hasLocalAdminPinMaterial() || _hasLocalStaffPinMaterial(matchedStaff)) : _hasLocalStaffPinMaterial(matchedStaff);
+            if (!hasLocalTargetHash) {
+                const backendRes = await _verifyStaffPinWithBackend(matchedStaff, enteredPin);
+                if (backendRes && backendRes.ok) {
+                    resolvedSwitchStaff = backendRes.staff ? { ...matchedStaff, ...backendRes.staff } : matchedStaff;
+                    if (backendRes.requiresFirstLoginPinChange) {
+                        const modal = document.getElementById('staffSwitchModal');
+                        if (modal) modal.style.display = 'none';
+                        openFirstLoginPinModal(matchedStaff, enteredPin);
+                        return true;
+                    }
+                    if (backendRes.staffToken) {
+                        isValid = true;
+                        backendSwitchToken = backendRes.staffToken;
+                        try {
+                            localStorage.setItem('billnaw_staff_token', backendSwitchToken);
+                            sessionStorage.setItem('billnaw_staff_token', backendSwitchToken);
+                        } catch (_) {}
+                        await _cacheVerifiedStaffPinLocally(resolvedSwitchStaff, enteredPin);
+                    }
+                } else if (backendRes && backendRes.adminPinSetupRequired) {
+                    showToast("Admin PIN is not configured yet. Please set one via Forgot PIN or Settings.", "warning");
+                    return false;
+                }
+            }
+        }
 
         if (isValid) {
-            const isFirstLogin = matchedStaff.mustChangePin === true || Boolean(matchedStaff.initialOtp && !matchedStaff.otpConsumed);
+            const isFirstLogin = resolvedSwitchStaff.mustChangePin === true || Boolean(resolvedSwitchStaff.initialOtp && !resolvedSwitchStaff.otpConsumed);
             if (isFirstLogin) {
                 const modal = document.getElementById('staffSwitchModal');
                 if (modal) modal.style.display = 'none';
                 openFirstLoginPinModal(matchedStaff, enteredPin);
                 return true;
             }
-            unlockTerminal(matchedStaff);
-            requestSignedStaffToken(matchedStaff, enteredPin).catch(() => {});
+            if (backendSwitchToken) {
+                unlockTerminal(resolvedSwitchStaff, true, { preserveStaffToken: true });
+                _refreshFirebaseAuthOnStaffChange();
+            } else {
+                unlockTerminal(resolvedSwitchStaff);
+                Promise.resolve(requestSignedStaffToken(resolvedSwitchStaff, enteredPin)).then((tok) => {
+                    if (tok) _refreshFirebaseAuthOnStaffChange();
+                }).catch(() => {});
+            }
             const modal = document.getElementById('staffSwitchModal');
             if (modal) modal.style.display = 'none';
             showToast(`Switched active staff to ${currentStaff.name}`);
@@ -1640,7 +1954,7 @@ let spotOverrideRequiredRole = 'Manager';
 let spotOverrideGrantMenuSession = false;
 let spotOverrideGrantVoidSession = false;
 
-function requestManagerOverride({ title, actionDescription, requiredRole = 'Manager', grantMenuSession = false, grantVoidSession = false, onSuccess, onCancel }) {
+async function requestManagerOverride({ title, actionDescription, requiredRole = 'Manager', grantMenuSession = false, grantVoidSession = false, onSuccess, onCancel }) {
     spotOverrideCallback = onSuccess;
     spotOverrideCancelCallback = onCancel;
     spotOverrideRequiredRole = requiredRole;
@@ -1650,11 +1964,31 @@ function requestManagerOverride({ title, actionDescription, requiredRole = 'Mana
     const modal = document.getElementById('spotManagerOverrideModal');
     if (!modal) {
         const enteredPin = prompt(`${title || 'Manager Authorization Required'}\n${actionDescription || 'Enter 4-digit Manager PIN:'}`);
-        if (enteredPin && (enteredPin === '1234' || (typeof hashString === 'function' && hashString(enteredPin) === shopProfile?.adminPinHash))) {
-            if (typeof onSuccess === 'function') onSuccess({ name: 'Admin', role: 'Admin' });
-        } else {
-            if (typeof onCancel === 'function') onCancel();
+        if (enteredPin) {
+            const cleanOverridePin = String(enteredPin).trim();
+            const localOk = (typeof verifyAdminPin === 'function')
+                ? await verifyAdminPin(cleanOverridePin)
+                : (typeof hashString === 'function' && Boolean(shopProfile?.adminPinHash) && hashString(cleanOverridePin) === shopProfile.adminPinHash);
+            let ok = Boolean(localOk);
+            let approver = { name: 'Admin', role: 'Admin' };
+            if (!ok && !_hasLocalAdminPinMaterial()) {
+                const backendRes = await _verifyStaffPinWithBackend(currentStaff || null, cleanOverridePin, {
+                    elevateVoid: spotOverrideGrantVoidSession,
+                    elevateMenu: spotOverrideGrantMenuSession,
+                    trackInFlight: false
+                });
+                const rNorm = backendRes?.staff?.role ? normalizeRole(backendRes.staff.role) : '';
+                if (backendRes && backendRes.ok && (rNorm === 'Admin' || (spotOverrideRequiredRole !== 'Admin' && rNorm === 'Manager'))) {
+                    ok = true;
+                    approver = backendRes.staff || approver;
+                }
+            }
+            if (ok) {
+                if (typeof onSuccess === 'function') onSuccess(approver);
+                return;
+            }
         }
+        if (typeof onCancel === 'function') onCancel();
         return;
     }
 
@@ -1709,10 +2043,39 @@ async function confirmSpotManagerOverride() {
         if (!authorized) {
             const isAdminPin = (typeof verifyAdminPin === 'function')
                 ? await verifyAdminPin(enteredPin)
-                : ((typeof hashString === 'function' && hashString(enteredPin) === shopProfile?.adminPinHash) || (enteredPin === '1234'));
+                : (typeof hashString === 'function' && Boolean(shopProfile?.adminPinHash) && hashString(enteredPin) === shopProfile.adminPinHash);
             if (isAdminPin) {
                 authorized = true;
                 authorizingManager = { name: 'Admin', role: 'Admin' };
+            }
+        }
+
+        let backendPreMintedOverrideTok = null;
+        if (!authorized) {
+            const hasMissingSupervisorHashes = !_hasLocalAdminPinMaterial() || managersAndAdmins.some(m => !_hasLocalStaffPinMaterial(m));
+            if (hasMissingSupervisorHashes) {
+                const backendRes = await _verifyStaffPinWithBackend(currentStaff || null, enteredPin, {
+                    elevateVoid: spotOverrideGrantVoidSession,
+                    elevateMenu: spotOverrideGrantMenuSession,
+                    trackInFlight: false
+                });
+                if (backendRes && backendRes.ok) {
+                    if (spotOverrideGrantVoidSession && backendRes.staffToken) {
+                        authorized = true;
+                        backendPreMintedOverrideTok = backendRes.staffToken;
+                        authorizingManager = { name: isStrictAdminRequired ? 'Admin' : 'Manager', role: isStrictAdminRequired ? 'Admin' : 'Manager' };
+                    } else if (spotOverrideGrantMenuSession && backendRes.staffToken) {
+                        authorized = true;
+                        backendPreMintedOverrideTok = backendRes.staffToken;
+                        authorizingManager = { name: 'Admin', role: 'Admin' };
+                    } else if (backendRes.staff && backendRes.staff.role) {
+                        const rNorm = normalizeRole(backendRes.staff.role);
+                        if (rNorm === 'Admin' || (!isStrictAdminRequired && rNorm === 'Manager')) {
+                            authorized = true;
+                            authorizingManager = backendRes.staff;
+                        }
+                    }
+                }
             }
         }
 
@@ -1721,14 +2084,23 @@ async function confirmSpotManagerOverride() {
                 const authUntil = Date.now() + (30 * 60 * 1000);
                 if (typeof window !== 'undefined') window._menuAdminPinAuthorizedUntil = authUntil;
                 try { sessionStorage.setItem('billnaw_admin_pin_auth_until', String(authUntil)); } catch (e) {}
-                await requestSignedStaffToken(currentStaff || authorizingManager, enteredPin, { elevateMenu: true, timeoutMs: 2500 }).catch(() => {});
+                if (backendPreMintedOverrideTok) {
+                    try { sessionStorage.setItem('billnaw_elevated_staff_token', backendPreMintedOverrideTok); } catch (e) {}
+                } else {
+                    await requestSignedStaffToken(currentStaff || authorizingManager, enteredPin, { elevateMenu: true, timeoutMs: 2500 }).catch(() => {});
+                }
             }
             if (spotOverrideGrantVoidSession && authorizingManager && (normalizeRole(authorizingManager.role) === 'Admin' || normalizeRole(authorizingManager.role) === 'Manager')) {
                 clearSignedStaffTokens('elevatedVoid');
                 const voidUntil = Date.now() + (5 * 60 * 1000);
                 if (typeof window !== 'undefined') window._voidOverrideAuthorizedUntil = voidUntil;
                 try { sessionStorage.setItem('billnaw_void_override_until', String(voidUntil)); } catch (e) {}
-                const mintedVoidTok = await requestSignedStaffToken(currentStaff || authorizingManager, enteredPin, { elevateVoid: true, timeoutMs: 4000 }).catch(() => null);
+                let mintedVoidTok = backendPreMintedOverrideTok;
+                if (mintedVoidTok) {
+                    try { sessionStorage.setItem('billnaw_void_override_token', mintedVoidTok); } catch (e) {}
+                } else {
+                    mintedVoidTok = await requestSignedStaffToken(currentStaff || authorizingManager, enteredPin, { elevateVoid: true, timeoutMs: 4000 }).catch(() => null);
+                }
                 const callerNorm = (currentStaff && currentStaff.role) ? normalizeRole(currentStaff.role) : '';
                 const callerIsSupervisor = callerNorm === 'Admin' || callerNorm === 'Manager';
                 if (!mintedVoidTok && !callerIsSupervisor) {
@@ -1892,6 +2264,10 @@ async function saveStaffMember(data = null) {
     }
     if (existingId && pin && (pin.length !== 4 || !/^\d{4}$/.test(pin))) {
         showToast("PIN must be exactly 4 numeric digits.");
+        return false;
+    }
+    if (pin && isTrivialPinClient(pin)) {
+        showToast("For security, please choose a non-trivial 4-digit PIN (cannot be 1234, 0000, 1111, etc.).", "warning");
         return false;
     }
 
@@ -2097,8 +2473,16 @@ async function deleteStaffMember(id) {
             idb.set('cafe_staff', staffList).catch(() => {});
         }
 
-        // 1. Delete Firestore subcollection document
-        if (typeof window !== 'undefined' && window.firestoreDeleteDoc && typeof getStoreSubdocRef === 'function') {
+        // 1. Delete Firestore subcollection document (via Admin SDK dispatchBackendStoreSync when authenticated; legacy SDK fallback only in offline/VM test sandboxes)
+        const activeShopTokForDelete = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token'))
+            || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
+            || '';
+        const storeCodeForDelete = String(
+            (typeof shopProfile !== 'undefined' && shopProfile?.storeCode)
+            || (typeof localStorage !== 'undefined' && (localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_shop_code')))
+            || ''
+        ).trim().toUpperCase();
+        if ((!activeShopTokForDelete || typeof fetch !== 'function' || window.BILLNAW_ALLOW_DUAL_SDK_WRITE === true) && typeof window !== 'undefined' && window.firestoreDeleteDoc && typeof getStoreSubdocRef === 'function') {
             try {
                 const sRef = getStoreSubdocRef('staff', String(id));
                 if (sRef) await window.firestoreDeleteDoc(sRef);
@@ -2116,7 +2500,15 @@ async function deleteStaffMember(id) {
                     s.isLocked = true;
                     s.revokedAt = nowIso;
                     s.revokedReason = 'Staff profile removed by Admin';
-                    if (typeof syncSessionRecordToCloud === 'function') {
+                    if (typeof window.dispatchBackendSessionSync === 'function') {
+                        window.dispatchBackendSessionSync('remote_lock', {
+                            sessionId: s.sessionId || s.id,
+                            status: 'REVOKED',
+                            isLocked: true,
+                            revokedAt: nowIso,
+                            revokedReason: 'Staff profile removed by Admin'
+                        }).catch(() => {});
+                    } else if (typeof syncSessionRecordToCloud === 'function') {
                         syncSessionRecordToCloud({
                             sessionId: s.sessionId || s.id,
                             status: 'REVOKED',
@@ -2131,8 +2523,33 @@ async function deleteStaffMember(id) {
             try { localStorage.setItem('billnaw_active_sessions', JSON.stringify(window.activeStaffSessions)); } catch(e) {}
         }
 
-        // 3. Mark staffSession node as REVOKED if present
-        if (typeof window !== 'undefined' && window.firestoreSetDoc && typeof getStoreSubdocRef === 'function') {
+        // 3. Mark staffSession node as REVOKED via Admin SDK presence endpoint (or legacy fallback in sandbox)
+        if (typeof fetch === 'function' && activeShopTokForDelete && storeCodeForDelete && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+            try {
+                const staffTokForDelete = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
+                    || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
+                    || '';
+                await fetch('/api/staff-sessions/presence', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Authorization': `Bearer ${activeShopTokForDelete}`,
+                        'x-auth-token': activeShopTokForDelete,
+                        'x-shop-id': storeCodeForDelete,
+                        'x-store-code': storeCodeForDelete,
+                        ...(staffTokForDelete ? { 'x-staff-token': staffTokForDelete } : {})
+                    },
+                    body: JSON.stringify({
+                        storeCode: storeCodeForDelete,
+                        action: 'offline',
+                        staffId: String(id),
+                        status: 'REVOKED',
+                        isLocked: true,
+                        revokedAt: nowIso
+                    })
+                }).catch(() => {});
+            } catch (e) {}
+        } else if (typeof window !== 'undefined' && window.firestoreSetDoc && typeof getStoreSubdocRef === 'function') {
             try {
                 const ssRef = getStoreSubdocRef('staffSessions', String(id));
                 if (ssRef) {
@@ -2180,15 +2597,31 @@ function loginAsStaff() {
 }
 window.loginAsStaff = loginAsStaff;
 
+async function _verifyAdminPinOnlineFallback(inputVal) {
+    if (!inputVal || _hasLocalAdminPinMaterial()) return null;
+    const backendRes = await _verifyStaffPinWithBackend(null, inputVal);
+    const rNorm = backendRes?.staff?.role ? normalizeRole(backendRes.staff.role) : '';
+    if (backendRes && backendRes.ok && rNorm === 'Admin' && backendRes.staffToken) {
+        return backendRes;
+    }
+    return null;
+}
+
 async function loginAsAdmin() { 
     const inputVal = document.getElementById('adminPinInput')?.value || '';
-    const isValid = (typeof verifyAdminPin === 'function')
+    let isValid = (typeof verifyAdminPin === 'function')
         ? await verifyAdminPin(inputVal)
-        : ((typeof hashString === 'function' && hashString(inputVal) === shopProfile?.adminPinHash) || inputVal === '1234');
+        : (typeof hashString === 'function' && Boolean(shopProfile?.adminPinHash) && hashString(inputVal) === shopProfile.adminPinHash);
+    const backendRes = !isValid ? await _verifyAdminPinOnlineFallback(inputVal) : null;
+    if (backendRes) isValid = true;
     if (isValid) { 
+        if (typeof window !== 'undefined') window._isDefaultBootStaffFallback = false;
         clearSignedStaffTokens('all');
+        if (backendRes?.staffToken) {
+            try { localStorage.setItem('billnaw_staff_token', backendRes.staffToken); sessionStorage.setItem('billnaw_staff_token', backendRes.staffToken); } catch (_) {}
+        }
         currentRole = 'admin'; 
-        const adminStaff = (typeof staffList !== 'undefined' && Array.isArray(staffList) && staffList.find(s => s && s.role === 'Admin')) || {
+        const adminStaff = (typeof staffList !== 'undefined' && Array.isArray(staffList) && staffList.find(s => s && s.role === 'Admin')) || backendRes?.staff || {
             id: 1,
             name: (typeof window !== 'undefined' && window.shopProfile && window.shopProfile.ownerName) || 'Admin',
             role: 'Admin'
@@ -2201,6 +2634,7 @@ async function loginAsAdmin() {
             window._isDefaultBootStaffFallback = false;
         }
         isTerminalLocked = false;
+        if (backendRes?.staffToken) await _cacheVerifiedStaffPinLocally(adminStaff, inputVal);
 
         const devId = (typeof getDeviceId === 'function' ? getDeviceId() : null) || (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_device_id') : null) || 'DEV_MASTER';
         const sessionId = 'sess_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
@@ -2264,11 +2698,19 @@ async function loginAsAdmin() {
         if (typeof attachFirestoreListener === 'function') {
             try { attachFirestoreListener(); } catch (_) {}
         }
-        Promise.resolve(requestSignedStaffToken(adminStaff, inputVal)).then(() => {
+        if (backendRes?.staffToken) {
+            _refreshFirebaseAuthOnStaffChange();
             if (typeof flushOfflineSyncQueue === 'function') {
                 flushOfflineSyncQueue(true).catch(() => {});
             }
-        }).catch(() => {});
+        } else {
+            Promise.resolve(requestSignedStaffToken(adminStaff, inputVal)).then((tok) => {
+                if (tok) _refreshFirebaseAuthOnStaffChange();
+                if (typeof flushOfflineSyncQueue === 'function') {
+                    flushOfflineSyncQueue(true).catch(() => {});
+                }
+            }).catch(() => {});
+        }
         showToast("Admin Access Granted"); 
     } else { 
         showToast("Incorrect PIN!"); 
@@ -2764,7 +3206,7 @@ async function submitFirstLoginPin() {
         localStorage.setItem('billnaw_store_staff', JSON.stringify(staffList));
     } catch(e) {}
     const shouldUpdateProfileAdminPin = targetStaff.role === 'Admin' && (
-        Boolean(serverAdminPinHash) || (!serverStaffToken && String(targetStaff.id) === '1')
+        Boolean(serverAdminPinHash) || String(targetStaff.id) === '1' || String(targetStaff.id) === 'admin'
     );
     if (shouldUpdateProfileAdminPin) {
         const nextAdminPinHash = serverAdminPinHash || (typeof hashString === 'function' ? hashString(newPin) : newHash);
@@ -2800,9 +3242,11 @@ async function submitFirstLoginPin() {
             sessionStorage.setItem('billnaw_staff_token', serverStaffToken);
         } catch (e) {}
         unlockTerminal(targetStaff, true, { preserveStaffToken: true });
+        _refreshFirebaseAuthOnStaffChange();
     } else {
         unlockTerminal(targetStaff);
-        Promise.resolve(requestSignedStaffToken(targetStaff, newPin)).then(() => {
+        Promise.resolve(requestSignedStaffToken(targetStaff, newPin)).then((tok) => {
+            if (tok) _refreshFirebaseAuthOnStaffChange();
             if (shouldUpdateProfileAdminPin && typeof persistProfile === 'function') persistProfile();
             if (preservedRole === 'Admin' && typeof persistStaffToFirestore === 'function') persistStaffToFirestore(targetStaff);
         }).catch(() => {});
@@ -3157,7 +3601,8 @@ async function submitAdminForgotPinReset() {
 
             if (targetStaff && typeof unlockTerminal === 'function') {
                 unlockTerminal(targetStaff);
-                Promise.resolve(requestSignedStaffToken(targetStaff, newPin)).then(() => {
+                Promise.resolve(requestSignedStaffToken(targetStaff, newPin)).then((tok) => {
+                    if (tok) _refreshFirebaseAuthOnStaffChange();
                     if (preservedRole === 'Admin' && typeof persistProfile === 'function') persistProfile();
                     if (preservedRole === 'Admin' && typeof syncStaffRecordToCloud === 'function') {
                         syncStaffRecordToCloud(targetStaff).catch(() => {});
