@@ -18,8 +18,7 @@ service firebase.storage {
              ('storeCode' in request.auth.token && request.auth.token.storeCode is string && request.auth.token.storeCode == tenantId) ||
              ('cafe_id' in request.auth.token && request.auth.token.cafe_id is string && request.auth.token.cafe_id == tenantId) ||
              ('cafeId' in request.auth.token && request.auth.token.cafeId is string && request.auth.token.cafeId == tenantId) ||
-             ('shopId' in request.auth.token && request.auth.token.shopId is string && request.auth.token.shopId == tenantId) ||
-             (request.auth.uid == tenantId);
+             ('shopId' in request.auth.token && request.auth.token.shopId is string && request.auth.token.shopId == tenantId);
     }
 
     function isTenantStaff(tenantId) {
@@ -66,7 +65,7 @@ service firebase.storage {
       match /menu/{allPaths=**} {
         allow read: if isTenantStaff(cafeId);
         allow create, update: if isTenantStaff(cafeId) && isValidImage();
-        allow delete: if isTenantStaff(cafeId);
+        allow delete: if isTenantAdmin(cafeId);
       }
       match /logos/{allPaths=**} {
         allow read: if isTenantStaff(cafeId);
@@ -88,14 +87,12 @@ service firebase.storage {
 
       // General Tenant Files Fallback (excludes reserved folders so OR-semantics cannot bypass invoices/logos/reports)
       match /{topFolder}/{rest=**} {
-        allow read: if !isReservedFolder(topFolder) && isTenantStaff(cafeId);
-        allow create, update: if !isReservedFolder(topFolder) && isTenantStaff(cafeId) && (isValidImage() || isValidDocument());
-        allow delete: if !isReservedFolder(topFolder) && isTenantStaff(cafeId);
+        allow read: if !isReservedFolder(topFolder) && isTenantAdmin(cafeId);
+        allow create, update, delete: if false;
       }
       match /{rootFile} {
-        allow read: if !isReservedFolder(rootFile) && isTenantStaff(cafeId);
-        allow create, update: if !isReservedFolder(rootFile) && isTenantStaff(cafeId) && (isValidImage() || isValidDocument());
-        allow delete: if !isReservedFolder(rootFile) && isTenantStaff(cafeId);
+        allow read: if !isReservedFolder(rootFile) && isTenantAdmin(cafeId);
+        allow create, update, delete: if false;
       }
     }
 
@@ -104,7 +101,7 @@ service firebase.storage {
       match /menu/{allPaths=**} {
         allow read: if isTenantStaff(shopId);
         allow create, update: if isTenantStaff(shopId) && isValidImage();
-        allow delete: if isTenantStaff(shopId);
+        allow delete: if isTenantAdmin(shopId);
       }
       match /logos/{allPaths=**} {
         allow read: if isTenantStaff(shopId);
@@ -122,14 +119,12 @@ service firebase.storage {
         allow delete: if isTenantAdmin(shopId);
       }
       match /{topFolder}/{rest=**} {
-        allow read: if !isReservedFolder(topFolder) && isTenantStaff(shopId);
-        allow create, update: if !isReservedFolder(topFolder) && isTenantStaff(shopId) && (isValidImage() || isValidDocument());
-        allow delete: if !isReservedFolder(topFolder) && isTenantStaff(shopId);
+        allow read: if !isReservedFolder(topFolder) && isTenantAdmin(shopId);
+        allow create, update, delete: if false;
       }
       match /{rootFile} {
-        allow read: if !isReservedFolder(rootFile) && isTenantStaff(shopId);
-        allow create, update: if !isReservedFolder(rootFile) && isTenantStaff(shopId) && (isValidImage() || isValidDocument());
-        allow delete: if !isReservedFolder(rootFile) && isTenantStaff(shopId);
+        allow read: if !isReservedFolder(rootFile) && isTenantAdmin(shopId);
+        allow create, update, delete: if false;
       }
     }
 
@@ -138,7 +133,7 @@ service firebase.storage {
       match /menu/{allPaths=**} {
         allow read: if isTenantStaff(clientId);
         allow create, update: if isTenantStaff(clientId) && isValidImage();
-        allow delete: if isTenantStaff(clientId);
+        allow delete: if isTenantAdmin(clientId);
       }
       match /logos/{allPaths=**} {
         allow read: if isTenantStaff(clientId);
@@ -156,14 +151,12 @@ service firebase.storage {
         allow delete: if isTenantAdmin(clientId);
       }
       match /{topFolder}/{rest=**} {
-        allow read: if !isReservedFolder(topFolder) && isTenantStaff(clientId);
-        allow create, update: if !isReservedFolder(topFolder) && isTenantStaff(clientId) && (isValidImage() || isValidDocument());
-        allow delete: if !isReservedFolder(topFolder) && isTenantStaff(clientId);
+        allow read: if !isReservedFolder(topFolder) && isTenantAdmin(clientId);
+        allow create, update, delete: if false;
       }
       match /{rootFile} {
-        allow read: if !isReservedFolder(rootFile) && isTenantStaff(clientId);
-        allow create, update: if !isReservedFolder(rootFile) && isTenantStaff(clientId) && (isValidImage() || isValidDocument());
-        allow delete: if !isReservedFolder(rootFile) && isTenantStaff(clientId);
+        allow read: if !isReservedFolder(rootFile) && isTenantAdmin(clientId);
+        allow create, update, delete: if false;
       }
     }
 

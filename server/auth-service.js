@@ -8,7 +8,15 @@ import path from 'path';
 import crypto from 'crypto';
 import nodemailer from 'nodemailer';
 import { CONFIG } from './config.js';
-import { syncStoreToFirestoreREST } from './sync-service.js';
+import {
+  syncStoreToFirestoreREST,
+  stripCredentialsFromStorePayload,
+  getFirestoreAuthHeaders,
+  jsonToFirestoreFields,
+  firestoreValueToJson
+} from './sync-service.js';
+
+export { stripCredentialsFromStorePayload };
 
 const isServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT || process.env.K_SERVICE || process.env.K_REVISION);
 const DATA_DIR = process.env.DATA_DIR || (isServerless ? '/tmp' : path.resolve(process.cwd(), 'data'));
@@ -208,6 +216,44 @@ function timingSafeEqualStrings(a, b) {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
+export function isTrivialPinServer(pin) {
+  const clean = String(pin ?? '').trim();
+  if (!/^\d{4}$/.test(clean)) return true;
+  if (/^(\d)\1{3}$/.test(clean)) return true;
+  if (clean === '1234' || clean === '4321' || clean === '0123' || clean === '9876') return true;
+  return false;
+}
+
+function minRoleByRank(roleA, roleB) {
+  const normA = normalizeBackendRole(roleA || 'Floor Server');
+  const normB = normalizeBackendRole(roleB || 'Floor Server');
+  const rankA = ROLE_HIERARCHY_RANK[normA] || 0;
+  const rankB = ROLE_HIERARCHY_RANK[normB] || 0;
+  return rankA <= rankB ? normA : normB;
+}
+
+export function verifyStaffOnboardingOtpServer(enteredOtp, staffRecord) {
+  const cleanOtp = String(enteredOtp ?? '').trim();
+  if (!cleanOtp || !staffRecord || typeof staffRecord !== 'object') return false;
+  if (staffRecord.initialOtp !== undefined && staffRecord.initialOtp !== null && String(staffRecord.initialOtp).trim()) {
+    if (timingSafeEqualStrings(String(staffRecord.initialOtp).trim(), cleanOtp)) return true;
+  }
+  if (staffRecord.otp !== undefined && staffRecord.otp !== null && String(staffRecord.otp).trim()) {
+    if (timingSafeEqualStrings(String(staffRecord.otp).trim(), cleanOtp)) return true;
+  }
+  const storedOtpHash = String(staffRecord.otpHash || '').trim();
+  if (storedOtpHash) {
+    const staffSalt = String(staffRecord.pin_salt || staffRecord.pinSalt || staffRecord.salt || '').trim();
+    if (staffSalt) {
+      const v2OtpDigest = crypto.createHash('sha256').update(`${cleanOtp}:${staffSalt}:billnaw_pin_v2`).digest('hex');
+      if (timingSafeEqualStrings(v2OtpDigest, storedOtpHash)) return true;
+      if (timingSafeEqualStrings(hashStringServer(cleanOtp + staffSalt), storedOtpHash)) return true;
+    }
+    if (timingSafeEqualStrings(hashStringServer(cleanOtp), storedOtpHash)) return true;
+  }
+  return false;
+}
+
 /**
  * Verifies a 4-digit staff PIN against all existing customer storage formats:
  * 1. v2 salted SHA-256 (`${pin}:${salt}:billnaw_pin_v2`)
@@ -215,7 +261,7 @@ function timingSafeEqualStrings(a, b) {
  * 3. Legacy unsalted `hashStringServer(pin)` (staff pin_hash or profile.adminPinHash)
  * 4. Profile salted SHA-256 (`profile.adminSaltedPinHash` + `profile.adminPinSalt`)
  * 5. Legacy plaintext `staff.pin`
- * 6. Default Admin PIN `'1234'` ONLY when NO custom admin PIN exists anywhere in store profile/staff
+ * Note: Unconfigured `'1234'` fallback is strictly disabled; stores without a configured PIN fail closed.
  */
 export function verifyStaffPinHashServer(enteredPin, staffRecord = null, profileRecord = null, options = {}) {
   const cleanPin = String(enteredPin ?? '').trim();
@@ -224,7 +270,7 @@ export function verifyStaffPinHashServer(enteredPin, staffRecord = null, profile
   const staff = (staffRecord && typeof staffRecord === 'object') ? staffRecord : null;
   const profile = (profileRecord && typeof profileRecord === 'object') ? profileRecord : null;
   const normRole = staff && staff.role ? normalizeBackendRole(staff.role) : '';
-  const isAdminLike = normRole === 'Admin' || normRole === 'Owner' || (!staff && Boolean(profile));
+  const isAdminLike = normRole === 'Admin' || normRole === 'Owner' || normRole === 'SuperAdmin' || (!staff && Boolean(profile));
 
   if (staff) {
     const hash = String(staff.pin_hash || staff.pinHash || staff.hash || '').trim();
@@ -243,25 +289,16 @@ export function verifyStaffPinHashServer(enteredPin, staffRecord = null, profile
     }
   }
 
-  if (isAdminLike) {
-    const profileSaltedHash = String(profile?.adminSaltedPinHash || '').trim();
-    const profilePinSalt = String(profile?.adminPinSalt || '').trim();
+  if (isAdminLike && profile) {
+    const profileSaltedHash = String(profile.adminSaltedPinHash || '').trim();
+    const profilePinSalt = String(profile.adminPinSalt || '').trim();
     if (profileSaltedHash && profilePinSalt) {
       const v2AdminDigest = crypto.createHash('sha256').update(`${cleanPin}:${profilePinSalt}:billnaw_pin_v2`).digest('hex');
       if (timingSafeEqualStrings(v2AdminDigest, profileSaltedHash)) return true;
     }
-    const profileAdminHash = String(profile?.adminPinHash || '').trim();
+    const profileAdminHash = String(profile.adminPinHash || '').trim();
     if (profileAdminHash) {
       if (timingSafeEqualStrings(hashStringServer(cleanPin), profileAdminHash)) return true;
-    }
-    const hasCustomAdminPin = Boolean(
-      options?.storeHasCustomAdminPin ||
-      profileSaltedHash ||
-      profileAdminHash ||
-      (staff && (staff.pin_hash || staff.pinHash || staff.hash || (staff.pin !== undefined && staff.pin !== null && String(staff.pin).trim())))
-    );
-    if (!hasCustomAdminPin && timingSafeEqualStrings(cleanPin, '1234')) {
-      return true;
     }
   }
 
@@ -279,11 +316,17 @@ export function createStaffSessionToken({
   role = 'Cashier',
   ttlSeconds = 24 * 3600,
   elevatedMenu = false,
-  elevatedVoid = false
+  elevatedVoid = false,
+  approvedById = '',
+  approvedByName = '',
+  approvedByRole = ''
 } = {}) {
   const cleanStoreCode = String(storeCode || '').trim().toUpperCase();
   const normRole = normalizeBackendRole(role || 'Cashier');
   const safeStaffId = String(staffId ?? '').replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64);
+  const safeApprovedById = String(approvedById ?? '').replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64);
+  const safeApprovedByName = String(approvedByName || '').slice(0, 80);
+  const safeApprovedByRole = approvedByRole ? normalizeBackendRole(approvedByRole) : '';
   return createSignedAuthToken({
     tokenType: 'staff_session',
     storeCode: cleanStoreCode,
@@ -293,6 +336,9 @@ export function createStaffSessionToken({
     role: normRole,
     elevatedMenu: Boolean(elevatedMenu),
     elevatedVoid: Boolean(elevatedVoid),
+    ...(safeApprovedById ? { approvedById: safeApprovedById } : {}),
+    ...(safeApprovedByName ? { approvedByName: safeApprovedByName } : {}),
+    ...(safeApprovedByRole ? { approvedByRole: safeApprovedByRole } : {}),
     ttlSeconds
   });
 }
@@ -357,7 +403,8 @@ export function issueStaffSessionTokenForStore({
   pin = '',
   staffId = null,
   elevateMenu = false,
-  elevateVoid = false
+  elevateVoid = false,
+  callerStaffToken = ''
 } = {}) {
   if (!authResult || authResult.authorized === false || !authResult.user) {
     return { ok: false, status: 401, error: 'Shop authentication required.' };
@@ -395,14 +442,14 @@ export function issueStaffSessionTokenForStore({
   });
   const profile = (storeState.profile && typeof storeState.profile === 'object') ? storeState.profile : {};
 
-  // Compute store-wide custom Admin PIN presence so one unconfigured Admin record never re-enables '1234'
+  // Compute store-wide custom Admin PIN presence
   const storeHasCustomAdminPin = Boolean(
     String(profile.adminPinHash || '').trim() ||
     String(profile.adminSaltedPinHash || '').trim() ||
     rawStaffList.some(s => {
       if (!s) return false;
       const r = normalizeBackendRole(s.role);
-      return (r === 'Admin' || r === 'Owner') && Boolean(
+      return (r === 'Admin' || r === 'Owner' || r === 'SuperAdmin') && Boolean(
         s.pin_hash || s.pinHash || s.hash || (s.pin !== undefined && s.pin !== null && String(s.pin).trim())
       );
     })
@@ -412,84 +459,164 @@ export function issueStaffSessionTokenForStore({
     ? String(staffId).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64)
     : '';
 
-  if (elevateMenu) {
-    const adminCandidates = activeStaffList.filter(s => {
-      const r = normalizeBackendRole(s.role);
-      return r === 'Admin' || r === 'Owner';
-    });
-    const adminMatched = adminCandidates.some(s => verifyStaffPinHashServer(cleanPin, s, profile, { storeHasCustomAdminPin })) ||
-      (adminCandidates.length === 0 && verifyStaffPinHashServer(cleanPin, { role: 'Admin' }, profile, { storeHasCustomAdminPin }));
+  if (elevateMenu || elevateVoid) {
+    const cleanCallerToken = String(callerStaffToken || '').trim();
+    let callerRole = 'Floor Server';
+    let callerStaffId = '';
+    let callerStaffName = '';
+    let callerStaff = null;
 
-    if (!adminMatched) {
-      return { ok: false, status: 403, error: 'Invalid Admin PIN for temporary menu elevation.' };
+    if (cleanCallerToken) {
+      const callerCheck = verifyStaffSessionToken(cleanCallerToken, storeCode);
+      if (!callerCheck.valid) {
+        return {
+          ok: false,
+          status: 401,
+          staffTokenInvalid: true,
+          error: callerCheck.error || 'Caller staff session token is invalid or expired.'
+        };
+      }
+      callerRole = normalizeBackendRole(callerCheck.role || 'Floor Server');
+      callerStaffId = String(callerCheck.payload?.staffId ?? '').replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64);
+      callerStaffName = String(callerCheck.payload?.staffName || '').slice(0, 80);
+      if (callerStaffId) {
+        if (deletedStaffIdSet.has(callerStaffId)) {
+          return {
+            ok: false,
+            status: 401,
+            staffTokenInvalid: true,
+            error: 'Caller staff account has been removed.'
+          };
+        }
+        const rawCallerRec = rawStaffList.find(s => s && String(s.id ?? s.staffId ?? '') === callerStaffId);
+        if (rawCallerRec && !isStaffRecordActive(rawCallerRec)) {
+          return {
+            ok: false,
+            status: 401,
+            staffTokenInvalid: true,
+            error: 'Caller staff account is inactive or revoked.'
+          };
+        }
+        callerStaff = activeStaffList.find(s => String(s.id ?? s.staffId ?? '') === callerStaffId) || null;
+      }
+    } else {
+      if (isSignedStaffTokenRequired()) {
+        return {
+          ok: false,
+          status: 401,
+          staffTokenInvalid: true,
+          error: 'Caller staff session token is required for supervisor elevation.'
+        };
+      }
+      // Non-strict/dev mode: clamp unauthenticated caller baseRole strictly to Floor Server (never trust body.staffId)
+      callerRole = 'Floor Server';
     }
 
-    // MEDIUM-1 Least Privilege: preserve caller's actual base role instead of granting settle_bills Cashier role!
-    const callerStaff = safeRequestedStaffId
-      ? activeStaffList.find(s => String(s.id) === safeRequestedStaffId)
-      : null;
-    let baseRole = callerStaff ? normalizeBackendRole(callerStaff.role || 'Floor Server') : 'Floor Server';
+    let baseRole = callerRole;
     if ((ROLE_HIERARCHY_RANK[baseRole] || 0) > tokenRank) {
       baseRole = tokenRole;
     }
-    const ttlSeconds = 30 * 60;
-    const staffToken = createStaffSessionToken({
-      storeCode,
-      email: authResult.user.email || '',
-      staffId: callerStaff ? String(callerStaff.id) : (safeRequestedStaffId || 'admin_menu_override'),
-      staffName: callerStaff?.name || 'Menu Override',
-      role: baseRole,
-      ttlSeconds,
-      elevatedMenu: true
-    });
-    return {
-      ok: true,
-      status: 200,
-      staffToken,
-      expiresIn: ttlSeconds,
-      elevatedMenu: true,
-      elevatedVoid: false,
-      staff: {
-        id: callerStaff ? callerStaff.id : (safeRequestedStaffId || 'admin_menu_override'),
-        name: callerStaff?.name || 'Menu Override',
-        role: baseRole
-      }
-    };
-  }
 
-  if (elevateVoid) {
-    const supervisorCandidates = activeStaffList.filter(s => {
-      const r = normalizeBackendRole(s.role);
-      return r === 'Admin' || r === 'Owner' || r === 'Manager';
-    });
-    const supervisorMatched = supervisorCandidates.find(s => verifyStaffPinHashServer(cleanPin, s, profile, { storeHasCustomAdminPin })) ||
-      (supervisorCandidates.every(s => { const r = normalizeBackendRole(s.role); return r !== 'Admin' && r !== 'Owner'; }) &&
-        verifyStaffPinHashServer(cleanPin, { role: 'Admin' }, profile, { storeHasCustomAdminPin })
+    const hasExplicitProfileAdminPin = Boolean(
+      String(profile.adminPinHash || '').trim() ||
+      String(profile.adminSaltedPinHash || '').trim()
+    );
+
+    if (elevateMenu) {
+      const adminCandidates = activeStaffList.filter(s => {
+        const r = normalizeBackendRole(s.role);
+        return r === 'Admin' || r === 'Owner' || r === 'SuperAdmin';
+      });
+      const adminMatched = adminCandidates.find(s => verifyStaffPinHashServer(cleanPin, s, null, { storeHasCustomAdminPin })) ||
+        (hasExplicitProfileAdminPin && verifyStaffPinHashServer(cleanPin, null, profile, { storeHasCustomAdminPin })
           ? { id: 'admin_pin_override', name: 'Admin', role: 'Admin' }
           : null);
 
-    if (!supervisorMatched) {
-      return { ok: false, status: 403, error: 'Invalid Manager or Admin PIN for bill void authorization.' };
+      if (!adminMatched) {
+        return {
+          ok: false,
+          status: 403,
+          ...(storeHasCustomAdminPin ? {} : { adminPinSetupRequired: true }),
+          error: 'Invalid Admin PIN for temporary menu elevation.'
+        };
+      }
+
+      const supervisorRole = normalizeBackendRole(adminMatched.role || 'Admin');
+      const resolvedElevatedRole = minRoleByRank(baseRole, supervisorRole);
+      const approvedById = String(adminMatched.id ?? adminMatched.staffId ?? 'admin_pin_override');
+      const approvedByName = String(adminMatched.name || supervisorRole);
+      const ttlSeconds = 30 * 60;
+      const resolvedStaffId = callerStaff ? String(callerStaff.id ?? callerStaff.staffId) : (callerStaffId || 'admin_menu_override');
+      const resolvedStaffName = callerStaff?.name || callerStaffName || 'Menu Override';
+
+      const staffToken = createStaffSessionToken({
+        storeCode,
+        email: authResult.user.email || '',
+        staffId: resolvedStaffId,
+        staffName: resolvedStaffName,
+        role: resolvedElevatedRole,
+        ttlSeconds,
+        elevatedMenu: true,
+        elevatedVoid: false,
+        approvedById,
+        approvedByName,
+        approvedByRole: supervisorRole
+      });
+      return {
+        ok: true,
+        status: 200,
+        staffToken,
+        expiresIn: ttlSeconds,
+        elevatedMenu: true,
+        elevatedVoid: false,
+        approvedBy: { id: approvedById, name: approvedByName, role: supervisorRole },
+        staff: {
+          id: callerStaff ? callerStaff.id : (callerStaffId || 'admin_menu_override'),
+          name: resolvedStaffName,
+          role: resolvedElevatedRole
+        }
+      };
     }
 
-    const callerStaff = safeRequestedStaffId
-      ? activeStaffList.find(s => String(s.id) === safeRequestedStaffId)
-      : null;
-    // Least privilege: mirror elevateMenu — default unmatched/missing callerStaff to Floor Server, never Cashier
-    let baseRole = callerStaff ? normalizeBackendRole(callerStaff.role || 'Floor Server') : 'Floor Server';
-    if ((ROLE_HIERARCHY_RANK[baseRole] || 0) > tokenRank) {
-      baseRole = tokenRole;
+    // elevateVoid
+    const supervisorCandidates = activeStaffList.filter(s => {
+      const r = normalizeBackendRole(s.role);
+      return r === 'Admin' || r === 'Owner' || r === 'SuperAdmin' || r === 'Manager';
+    });
+    const supervisorMatched = supervisorCandidates.find(s => verifyStaffPinHashServer(cleanPin, s, null, { storeHasCustomAdminPin })) ||
+      (hasExplicitProfileAdminPin && verifyStaffPinHashServer(cleanPin, null, profile, { storeHasCustomAdminPin })
+        ? { id: 'admin_pin_override', name: 'Admin', role: 'Admin' }
+        : null);
+
+    if (!supervisorMatched) {
+      return {
+        ok: false,
+        status: 403,
+        ...(storeHasCustomAdminPin ? {} : { adminPinSetupRequired: true }),
+        error: 'Invalid Manager or Admin PIN for bill void authorization.'
+      };
     }
+
+    const supervisorRole = normalizeBackendRole(supervisorMatched.role || 'Admin');
+    const resolvedElevatedRole = minRoleByRank(baseRole, supervisorRole);
+    const approvedById = String(supervisorMatched.id ?? supervisorMatched.staffId ?? 'admin_pin_override');
+    const approvedByName = String(supervisorMatched.name || supervisorRole);
     const ttlSeconds = 5 * 60; // Short-lived 5-minute single-purpose void override
+    const resolvedStaffId = callerStaff ? String(callerStaff.id ?? callerStaff.staffId) : (callerStaffId || String(supervisorMatched.id || 'void_override'));
+    const resolvedStaffName = callerStaff?.name || callerStaffName || supervisorMatched.name || 'Void Override';
+
     const staffToken = createStaffSessionToken({
       storeCode,
       email: authResult.user.email || '',
-      staffId: callerStaff ? String(callerStaff.id) : (safeRequestedStaffId || String(supervisorMatched.id || 'void_override')),
-      staffName: callerStaff?.name || supervisorMatched.name || 'Void Override',
-      role: baseRole,
+      staffId: resolvedStaffId,
+      staffName: resolvedStaffName,
+      role: resolvedElevatedRole,
       ttlSeconds,
       elevatedMenu: false,
-      elevatedVoid: true
+      elevatedVoid: true,
+      approvedById,
+      approvedByName,
+      approvedByRole: supervisorRole
     });
     return {
       ok: true,
@@ -498,20 +625,31 @@ export function issueStaffSessionTokenForStore({
       expiresIn: ttlSeconds,
       elevatedMenu: false,
       elevatedVoid: true,
+      approvedBy: { id: approvedById, name: approvedByName, role: supervisorRole },
       staff: {
-        id: callerStaff ? callerStaff.id : (safeRequestedStaffId || supervisorMatched.id || 'void_override'),
-        name: callerStaff?.name || supervisorMatched.name || 'Void Override',
-        role: baseRole
+        id: callerStaff ? callerStaff.id : (callerStaffId || supervisorMatched.id || 'void_override'),
+        name: resolvedStaffName,
+        role: resolvedElevatedRole
       }
     };
   }
 
   let matchedStaff = null;
 
+  const _matchesStaffCandidate = (candidate) => {
+    if (!candidate) return false;
+    const isOnboarding = candidate.mustChangePin === true || candidate.otpConsumed === false;
+    if (isOnboarding) {
+      return verifyStaffPinHashServer(cleanPin, candidate, null, { storeHasCustomAdminPin }) ||
+        verifyStaffOnboardingOtpServer(cleanPin, candidate);
+    }
+    return verifyStaffPinHashServer(cleanPin, candidate, profile, { storeHasCustomAdminPin });
+  };
+
   // 1. Check requested staffId first if provided (active staff only)
   if (safeRequestedStaffId) {
-    const target = activeStaffList.find(s => String(s.id) === safeRequestedStaffId);
-    if (target && verifyStaffPinHashServer(cleanPin, target, profile, { storeHasCustomAdminPin })) {
+    const target = activeStaffList.find(s => String(s.id ?? s.staffId ?? '') === safeRequestedStaffId);
+    if (target && _matchesStaffCandidate(target)) {
       matchedStaff = target;
     }
   }
@@ -519,37 +657,70 @@ export function issueStaffSessionTokenForStore({
   // 2. Auto-recognition scan across active store staff list
   if (!matchedStaff) {
     for (const candidate of activeStaffList) {
-      if (verifyStaffPinHashServer(cleanPin, candidate, profile, { storeHasCustomAdminPin })) {
+      if (_matchesStaffCandidate(candidate)) {
         matchedStaff = candidate;
         break;
       }
     }
   }
 
-  // 3. Master Admin PIN fallback (mirrors js/staff.js confirmStaffLogin, respecting storeHasCustomAdminPin)
+  // 3. Master Admin PIN fallback (never falls back to unconfigured '1234')
   if (!matchedStaff) {
     const existingAdmin = activeStaffList.find(s => {
       const r = normalizeBackendRole(s.role);
-      return r === 'Admin' || r === 'Owner';
+      return r === 'Admin' || r === 'Owner' || r === 'SuperAdmin';
     });
     const anyAdminInRaw = rawStaffList.some(s => {
       const r = normalizeBackendRole(s?.role);
-      return r === 'Admin' || r === 'Owner';
+      return r === 'Admin' || r === 'Owner' || r === 'SuperAdmin';
     });
     if (existingAdmin || !anyAdminInRaw) {
-      if (verifyStaffPinHashServer(cleanPin, existingAdmin || { role: 'Admin' }, profile, { storeHasCustomAdminPin })) {
+      if (verifyStaffPinHashServer(cleanPin, existingAdmin || null, profile, { storeHasCustomAdminPin })) {
         matchedStaff = existingAdmin || { id: 1, name: 'Admin', role: 'Admin' };
       }
     }
   }
 
   if (!matchedStaff) {
+    const requestedTarget = safeRequestedStaffId
+      ? activeStaffList.find(s => String(s.id ?? s.staffId ?? '') === safeRequestedStaffId)
+      : null;
+    const requestedNormRole = requestedTarget ? normalizeBackendRole(requestedTarget.role) : '';
+    const isAdminUnlockAttempt = !safeRequestedStaffId ||
+      requestedNormRole === 'Admin' ||
+      requestedNormRole === 'Owner' ||
+      requestedNormRole === 'SuperAdmin';
+    if (!storeHasCustomAdminPin && isAdminUnlockAttempt) {
+      return {
+        ok: false,
+        status: 401,
+        adminPinSetupRequired: true,
+        error: 'Admin PIN is not configured yet. Please set a 4-digit Admin PIN via Forgot PIN OTP or Settings.'
+      };
+    }
     return { ok: false, status: 401, error: 'Incorrect staff PIN.' };
   }
 
   let resolvedRole = normalizeBackendRole(matchedStaff.role || 'Cashier');
   if ((ROLE_HIERARCHY_RANK[resolvedRole] || 0) > tokenRank) {
     resolvedRole = tokenRole;
+  }
+
+  // First-login onboarding enforcement: verify OTP/PIN and require PIN change before minting operational 24h staffToken
+  if (matchedStaff.mustChangePin === true || matchedStaff.otpConsumed === false) {
+    return {
+      ok: true,
+      status: 200,
+      requiresFirstLoginPinChange: true,
+      staffToken: null,
+      staff: {
+        id: matchedStaff.id ?? '1',
+        name: matchedStaff.name || resolvedRole,
+        role: resolvedRole,
+        mustChangePin: true,
+        otpConsumed: false
+      }
+    };
   }
 
   const ttlSeconds = 24 * 3600;
@@ -634,7 +805,9 @@ export function completeStaffFirstLoginPinForStore({
     return { ok: false, status: 403, error: 'Staff account is inactive or revoked.' };
   }
 
-  const isPendingFirstLogin = target.mustChangePin === true || Boolean(target.initialOtp && !target.otpConsumed);
+  const isPendingFirstLogin = target.mustChangePin === true ||
+    target.otpConsumed === false ||
+    Boolean((target.initialOtp || target.otpHash) && !target.otpConsumed);
   if (!isPendingFirstLogin) {
     return { ok: false, status: 403, error: 'First-login PIN setup is already completed for this staff account.' };
   }
@@ -934,6 +1107,14 @@ export function saveAuthStoreToDisk() {
   }
 }
 
+export async function flushAuthStoreWrites() {
+  try {
+    await _authStoreWriteChain;
+  } catch (err) {
+    console.warn('[AUTH STORE] Flush write warning:', err?.message || err);
+  }
+}
+
 export function loadAuthStoreFromDisk() {
   try {
     if (fs.existsSync(AUTH_FILE)) {
@@ -1172,6 +1353,13 @@ export function createFirebaseCustomToken(payload = {}) {
     ? Math.min(3600, Math.floor(payload.ttlSeconds))
     : 3600;
 
+  const safeStaffId = (payload.staffId !== undefined && payload.staffId !== null)
+    ? String(payload.staffId).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64)
+    : '';
+  const safeAuthScope = (typeof payload.authScope === 'string' && payload.authScope.trim())
+    ? payload.authScope.trim().replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 32)
+    : '';
+
   const customClaims = {
     tenantId: cleanStoreCode,
     storeCode: cleanStoreCode,
@@ -1182,10 +1370,19 @@ export function createFirebaseCustomToken(payload = {}) {
     isOwner: isOwnerOrAdmin
   };
   // Firebase Identity Toolkit strictly forbids reserved OIDC claims (`email`, `email_verified`, etc.)
-  // inside custom token `claims` (returns HTTP 400 INVALID_CUSTOM_TOKEN). Store non-reserved `shopEmail` instead;
-  // firestore.rules already authorizes via tenantId/storeCode + role/isOwner claims.
+  // inside custom token `claims` (returns HTTP 400 INVALID_CUSTOM_TOKEN). Store non-reserved `shopEmail` instead.
   if (cleanEmail) {
-    customClaims.shopEmail = cleanEmail;
+    customClaims.shopEmail = cleanEmail.slice(0, 120);
+  }
+  if (safeStaffId) {
+    customClaims.staffId = safeStaffId;
+  }
+  if (safeAuthScope) {
+    customClaims.authScope = safeAuthScope;
+  }
+  // Keep serialized customClaims strictly under 1000 bytes (Firebase Identity Toolkit limit)
+  if (Buffer.byteLength(JSON.stringify(customClaims), 'utf8') >= 1000 && customClaims.shopEmail) {
+    customClaims.shopEmail = customClaims.shopEmail.slice(0, 48);
   }
 
   const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
@@ -1328,72 +1525,125 @@ export function verifySignedAuthToken(rawToken) {
 }
 
 // -------------------------------------------------------------
-// Stateless Cryptographic OTP Ticket Architecture
+// Stateless Cryptographic OTP Ticket Architecture + Atomic Firestore CAS
 // Guarantees 100% verification across isolated serverless containers
 // -------------------------------------------------------------
 const consumedTicketSignatures = new Set();
 
-export function generateOtpTicket(email, otp, purpose) {
+function hashOtpCode(otp, salt) {
+  return crypto.createHash('sha256').update(`${String(otp).trim()}:${String(salt).trim()}:billnaw_otp_v1`).digest('hex');
+}
+
+export function getOtpDocPath(email) {
+  const norm = normalizeEmail(email);
+  if (!norm) return '';
+  const emailHash = crypto.createHash('sha256').update(norm).digest('hex');
+  return `clients/_auth/otp/${emailHash}`;
+}
+
+export function getOtpTicketDocPath(sig) {
+  const cleanSig = String(sig || '').trim();
+  if (!cleanSig) return '';
+  const sigHash = crypto.createHash('sha256').update(cleanSig).digest('hex');
+  return `clients/_auth/otp_tickets/${sigHash}`;
+}
+
+function getFirestoreDocumentsBaseUrl() {
+  if (!CONFIG?.firebase?.projectId || !CONFIG?.firebase?.firestoreDatabaseId) return '';
+  return `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
+}
+
+function hasConfiguredFirestoreOtpCredentials() {
+  return Boolean(loadFirebaseServiceAccountForCustomToken());
+}
+
+export function generateOtpTicket(email, otp, purpose, generation = '') {
   const normEmail = normalizeEmail(email);
   const cleanOtp = (otp !== undefined && otp !== null) ? String(otp).replace(/\s+/g, '').trim() : '';
   const now = Date.now();
   const expiresAt = now + (10 * 60 * 1000); // 10 minutes TTL
   const salt = crypto.randomBytes(8).toString('hex');
+  const cleanGen = generation ? String(generation).trim() : '';
   const secret = getAuthTokenSecret();
+  const hmacInput = cleanGen
+    ? `${normEmail}:${cleanOtp}:${purpose}:${expiresAt}:${salt}:${cleanGen}`
+    : `${normEmail}:${cleanOtp}:${purpose}:${expiresAt}:${salt}`;
   const sig = crypto.createHmac('sha256', secret)
-    .update(`${normEmail}:${cleanOtp}:${purpose}:${expiresAt}:${salt}`)
+    .update(hmacInput)
     .digest('hex');
   const ticketObj = {
     email: normEmail,
     purpose,
     expiresAt,
     salt,
+    ...(cleanGen ? { generation: cleanGen } : {}),
     sig
   };
   return Buffer.from(JSON.stringify(ticketObj)).toString('base64url');
 }
 
-export function verifyOtpTicket(email, submittedOtp, purpose, ticket) {
-  if (!ticket || typeof ticket !== 'string') return false;
+function parseOtpTicketPayload(ticket) {
+  if (!ticket || typeof ticket !== 'string') return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(ticket, 'base64url').toString('utf8'));
+    return (parsed && typeof parsed === 'object') ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function verifyOtpTicketSignatureOnly(email, submittedOtp, purpose, ticket, expectedGeneration = null) {
+  if (!ticket || typeof ticket !== 'string') return { valid: false, parsed: null };
   try {
     const normEmail = normalizeEmail(email);
     const cleanOtp = (submittedOtp !== undefined && submittedOtp !== null) ? String(submittedOtp).replace(/\s+/g, '').trim() : '';
-    if (!normEmail || !cleanOtp || !/^\d{6}$/.test(cleanOtp)) return false;
+    if (!normEmail || !cleanOtp || !/^\d{6}$/.test(cleanOtp)) return { valid: false, parsed: null };
 
-    const parsed = JSON.parse(Buffer.from(ticket, 'base64url').toString('utf8'));
-    if (!parsed || typeof parsed !== 'object') return false;
-    if (normalizeEmail(parsed.email) !== normEmail) return false;
+    const parsed = parseOtpTicketPayload(ticket);
+    if (!parsed) return { valid: false, parsed: null };
+    if (normalizeEmail(parsed.email) !== normEmail) return { valid: false, parsed };
 
     if (Array.isArray(purpose)) {
-      if (!purpose.includes(parsed.purpose)) return false;
+      if (!purpose.includes(parsed.purpose)) return { valid: false, parsed };
     } else if (purpose && parsed.purpose !== purpose) {
-      return false;
+      return { valid: false, parsed };
     }
 
-    if (Date.now() > parsed.expiresAt) return false;
-
-    // Check single-use / replay prevention
-    if (consumedTicketSignatures.has(parsed.sig)) {
-      return false;
+    if (expectedGeneration && parsed.generation && parsed.generation !== expectedGeneration) {
+      return { valid: false, staleGeneration: true, parsed };
     }
+
+    if (Date.now() > parsed.expiresAt) return { valid: false, parsed };
 
     const secret = getAuthTokenSecret();
+    const hmacInput = parsed.generation
+      ? `${normEmail}:${cleanOtp}:${parsed.purpose}:${parsed.expiresAt}:${parsed.salt}:${parsed.generation}`
+      : `${normEmail}:${cleanOtp}:${parsed.purpose}:${parsed.expiresAt}:${parsed.salt}`;
     const expectedSig = crypto.createHmac('sha256', secret)
-      .update(`${normEmail}:${cleanOtp}:${parsed.purpose}:${parsed.expiresAt}:${parsed.salt}`)
+      .update(hmacInput)
       .digest('hex');
 
-    const bufA = Buffer.from(parsed.sig, 'utf8');
+    const bufA = Buffer.from(String(parsed.sig || ''), 'utf8');
     const bufB = Buffer.from(expectedSig, 'utf8');
-    const matches = bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
-    if (matches) {
-      consumedTicketSignatures.add(parsed.sig);
-      setTimeout(() => consumedTicketSignatures.delete(parsed.sig), 10 * 60 * 1000).unref?.();
-      return true;
-    }
-    return false;
+    const matches = bufA.length > 0 && bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+    return { valid: matches, parsed };
   } catch (_) {
+    return { valid: false, parsed: null };
+  }
+}
+
+export function verifyOtpTicket(email, submittedOtp, purpose, ticket, expectedGeneration = null) {
+  const sigCheck = verifyOtpTicketSignatureOnly(email, submittedOtp, purpose, ticket, expectedGeneration);
+  if (!sigCheck.valid || !sigCheck.parsed?.sig) return false;
+
+  // Check single-use / replay prevention
+  if (consumedTicketSignatures.has(sigCheck.parsed.sig)) {
     return false;
   }
+
+  consumedTicketSignatures.add(sigCheck.parsed.sig);
+  setTimeout(() => consumedTicketSignatures.delete(sigCheck.parsed.sig), 10 * 60 * 1000).unref?.();
+  return true;
 }
 
 /**
@@ -1525,14 +1775,26 @@ export function hashStringServer(str) {
 }
 
 /**
- * Creates default shop schema compatible with firebase-blueprint and js/core.js
+ * Creates default shop schema compatible with firebase-blueprint and js/core.js.
+ * Never auto-seeds `'1234'` when adminPin is omitted; rejects trivial PINs (`'1234'`, `'0000'`, etc.) with status 400.
  */
 export function createDefaultShopDocument(storeCode, name, ownerEmail, ownerUid, adminPin, options = {}) {
   const shopTitle = name || 'Billnaw Cafe';
-  const effectivePin = (adminPin && /^\d{4}$/.test(String(adminPin).trim())) ? String(adminPin).trim() : '1234';
-  const pinHash = hashStringServer(effectivePin);
-  const pinSalt = crypto.randomBytes(16).toString('hex');
-  const saltedPinHash = crypto.createHash('sha256').update(`${effectivePin}:${pinSalt}:billnaw_pin_v2`).digest('hex');
+  const hasExplicitAdminPin = adminPin !== undefined && adminPin !== null && String(adminPin).trim() !== '';
+  let pinHash;
+  let pinSalt;
+  let saltedPinHash;
+  if (hasExplicitAdminPin) {
+    const cleanPin = String(adminPin).trim();
+    if (isTrivialPinServer(cleanPin)) {
+      const err = new Error('Admin PIN must be 4 non-trivial numeric digits (cannot be 1234, 0000, etc.).');
+      err.status = 400;
+      throw err;
+    }
+    pinHash = hashStringServer(cleanPin);
+    pinSalt = crypto.randomBytes(16).toString('hex');
+    saltedPinHash = crypto.createHash('sha256').update(`${cleanPin}:${pinSalt}:billnaw_pin_v2`).digest('hex');
+  }
   const seedStarterMenu = !(options && options.isExistingLogin === true);
   return {
     storeCode,
@@ -1553,9 +1815,12 @@ export function createDefaultShopDocument(storeCode, name, ownerEmail, ownerUid,
       floors: ['Ground Floor', '1st Floor', 'Outdoor'],
       tableNamingPrefix: 'Table ',
       startInvoiceNo: 1001,
-      adminPinHash: pinHash,
-      adminPinSalt: pinSalt,
-      adminSaltedPinHash: saltedPinHash,
+      hasCustomAdminPin: hasExplicitAdminPin,
+      ...(hasExplicitAdminPin ? {
+        adminPinHash: pinHash,
+        adminPinSalt: pinSalt,
+        adminSaltedPinHash: saltedPinHash
+      } : {}),
       upiId: '',
       showQr: false,
       gstMode: 'inclusive',
@@ -1567,10 +1832,13 @@ export function createDefaultShopDocument(storeCode, name, ownerEmail, ownerUid,
         id: 1,
         name: 'Store Owner',
         role: 'Admin',
-        pinSalt,
-        pin_salt: pinSalt,
-        pinHash: saltedPinHash,
-        pin_hash: saltedPinHash,
+        hasPin: hasExplicitAdminPin,
+        ...(hasExplicitAdminPin ? {
+          pinSalt,
+          pin_salt: pinSalt,
+          pinHash: saltedPinHash,
+          pin_hash: saltedPinHash
+        } : {}),
         phone: '',
         status: 'Active'
       }
@@ -1657,12 +1925,32 @@ export function resolveShopTenant(storeCode, shopName, ownerEmail, ownerUid, adm
       if (shop.profile) shop.profile.name = shopName.trim();
       updated = true;
     }
-    if (adminPin && /^\d{4}$/.test(String(adminPin).trim())) {
+    if (adminPin !== undefined && adminPin !== null && String(adminPin).trim() !== '') {
       const cleanPin = String(adminPin).trim();
-      if (shop.profile) shop.profile.adminPinHash = hashStringServer(cleanPin);
+      if (isTrivialPinServer(cleanPin)) {
+        const err = new Error('Admin PIN must be 4 non-trivial numeric digits (cannot be 1234, 0000, etc.).');
+        err.status = 400;
+        throw err;
+      }
+      const nextSalt = crypto.randomBytes(16).toString('hex');
+      const nextSaltedHash = crypto.createHash('sha256').update(`${cleanPin}:${nextSalt}:billnaw_pin_v2`).digest('hex');
+      const nextLegacyHash = hashStringServer(cleanPin);
+      if (shop.profile) {
+        shop.profile.adminPinHash = nextLegacyHash;
+        shop.profile.adminPinSalt = nextSalt;
+        shop.profile.adminSaltedPinHash = nextSaltedHash;
+        shop.profile.hasCustomAdminPin = true;
+      }
       if (Array.isArray(shop.staff)) {
-        const adminStaff = shop.staff.find(s => s.role === 'Admin');
-        if (adminStaff) adminStaff.pin = cleanPin;
+        const adminStaff = shop.staff.find(s => s && normalizeBackendRole(s.role) === 'Admin');
+        if (adminStaff) {
+          delete adminStaff.pin;
+          adminStaff.pinSalt = nextSalt;
+          adminStaff.pin_salt = nextSalt;
+          adminStaff.pinHash = nextSaltedHash;
+          adminStaff.pin_hash = nextSaltedHash;
+          adminStaff.hasPin = true;
+        }
       }
       updated = true;
     }
@@ -1744,18 +2032,26 @@ export function sendOtp(email, purpose = 'login') {
   // Purge any previous OTP for this email immediately
   otpStore.delete(normalizedEmail);
 
-  // Generate 6-digit numeric OTP (100000 to 999999)
+  // Generate 6-digit numeric OTP (100000 to 999999) + unique generation ID
   const otp = crypto.randomInt(100000, 1000000).toString();
+  const otpSalt = crypto.randomBytes(8).toString('hex');
+  const otpHash = hashOtpCode(otp, otpSalt);
+  const generation = `${now}_${crypto.randomBytes(8).toString('hex')}`;
 
   const record = {
     email: normalizedEmail,
-    otp,
+    otpHash,
+    otpSalt,
     purpose,
+    generation,
     createdAt: now,
     expiresAt: now + (OTP_TTL_SECONDS * 1000), // 10 minutes
     resendAvailableAt: now + (OTP_COOLDOWN_SECONDS * 1000), // 60 seconds
     attempts: 0,
-    consumed: false
+    maxAttempts: OTP_MAX_ATTEMPTS,
+    consumed: false,
+    locked: false,
+    updatedAt: now
   };
 
   otpStore.set(normalizedEmail, record);
@@ -1773,7 +2069,7 @@ export function sendOtp(email, purpose = 'login') {
     process.env.NODE_ENV === 'test'
   );
 
-  const otpTicket = generateOtpTicket(normalizedEmail, otp, purpose);
+  const otpTicket = generateOtpTicket(normalizedEmail, otp, purpose, generation);
 
   const responseData = {
     success: true,
@@ -1944,7 +2240,8 @@ export async function sendActualOtpEmail(toEmail, otp, purpose = 'login') {
 
 /**
  * Validates user-submitted OTP.
- * Enforces max 3 attempts, single-use consumption, and resolves user/shop tenant.
+ * Enforces max 3 attempts (committing locked tombstone), purpose binding, generation binding,
+ * single-use consumption, and resolves user/shop tenant.
  */
 export function verifyOtp(email, otp, shopName, expectedPurpose = null, otpTicket = null, allowIdempotentReplay = false) {
   const normalizedEmail = normalizeEmail(email);
@@ -1974,7 +2271,9 @@ export function verifyOtp(email, otp, shopName, expectedPurpose = null, otpTicke
   }
 
   const record = otpStore.get(normalizedEmail);
-  const allowedPurposes = expectedPurpose ? [expectedPurpose] : ['login', 'signup'];
+  const allowedPurposes = Array.isArray(expectedPurpose)
+    ? expectedPurpose
+    : (expectedPurpose ? [expectedPurpose] : ['login', 'signup']);
 
   // Lockout / consumed tombstones must strictly block all verification including tickets
   if (record && (record.locked || (record.attempts && record.attempts >= OTP_MAX_ATTEMPTS))) {
@@ -2000,34 +2299,52 @@ export function verifyOtp(email, otp, shopName, expectedPurpose = null, otpTicke
     };
   }
 
+  const parsedTicket = otpTicket ? parseOtpTicketPayload(otpTicket) : null;
+  if (record && record.generation && parsedTicket && parsedTicket.generation && parsedTicket.generation !== record.generation) {
+    return {
+      status: 401,
+      data: { success: false, error: 'Superseded or stale verification code. Please use the latest code.' }
+    };
+  }
+
   let otpValid = false;
 
   if (record && now <= record.expiresAt) {
-    if (expectedPurpose) {
-      if (record.purpose !== expectedPurpose) {
-        return {
-          status: 400,
-          data: { success: false, error: 'Invalid OTP purpose for this operation.' }
-        };
-      }
-    } else if (record.purpose === 'admin-pin-reset') {
+    if (!allowedPurposes.includes(record.purpose)) {
       return {
         status: 400,
-        data: { success: false, error: 'Invalid OTP purpose for login/signup.' }
+        data: { success: false, error: 'Invalid OTP purpose for this operation.' }
       };
     }
 
-    const cleanRecordOtp = (record.otp !== undefined && record.otp !== null) ? String(record.otp).trim() : '';
-    const isMatch = cleanOtp.length === cleanRecordOtp.length && crypto.timingSafeEqual(Buffer.from(cleanOtp), Buffer.from(cleanRecordOtp));
+    let isMatch = false;
+    if (record.otpHash && record.otpSalt) {
+      const submittedHash = hashOtpCode(cleanOtp, record.otpSalt);
+      isMatch = timingSafeEqualStrings(submittedHash, record.otpHash);
+    } else if (record.otp !== undefined && record.otp !== null) {
+      const cleanRecordOtp = String(record.otp).trim();
+      isMatch = cleanOtp.length === cleanRecordOtp.length && crypto.timingSafeEqual(Buffer.from(cleanOtp), Buffer.from(cleanRecordOtp));
+    }
 
     if (isMatch) {
       otpValid = true;
-    } else if (otpTicket && verifyOtpTicket(normalizedEmail, cleanOtp, allowedPurposes, otpTicket)) {
+      if (otpTicket) {
+        // Consume ticket too if provided so it cannot be replayed separately
+        verifyOtpTicket(normalizedEmail, cleanOtp, allowedPurposes, otpTicket, record.generation || null);
+      }
+    } else if (otpTicket && verifyOtpTicket(normalizedEmail, cleanOtp, allowedPurposes, otpTicket, record.generation || null)) {
       otpValid = true;
     } else {
-      record.attempts = (record.attempts || 0) + 1;
-      if (record.attempts >= OTP_MAX_ATTEMPTS) {
-        otpStore.delete(normalizedEmail);
+      const nextAttempts = (record.attempts || 0) + 1;
+      if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+        otpStore.set(normalizedEmail, {
+          ...record,
+          attempts: OTP_MAX_ATTEMPTS,
+          maxAttempts: OTP_MAX_ATTEMPTS,
+          locked: true,
+          consumed: true,
+          updatedAt: now
+        });
         return {
           status: 429,
           data: {
@@ -2037,8 +2354,10 @@ export function verifyOtp(email, otp, shopName, expectedPurpose = null, otpTicke
           }
         };
       }
+      record.attempts = nextAttempts;
+      record.updatedAt = now;
       otpStore.set(normalizedEmail, record);
-      const attemptsRemaining = Math.max(0, OTP_MAX_ATTEMPTS - record.attempts);
+      const attemptsRemaining = Math.max(0, OTP_MAX_ATTEMPTS - nextAttempts);
       return {
         status: 401,
         data: {
@@ -2052,7 +2371,7 @@ export function verifyOtp(email, otp, shopName, expectedPurpose = null, otpTicke
 
   // Cryptographic ticket fallback when memory record is not present
   if (!otpValid && otpTicket) {
-    if (verifyOtpTicket(normalizedEmail, cleanOtp, allowedPurposes, otpTicket)) {
+    if (verifyOtpTicket(normalizedEmail, cleanOtp, allowedPurposes, otpTicket, record?.generation || null)) {
       otpValid = true;
     }
   }
@@ -2066,6 +2385,8 @@ export function verifyOtp(email, otp, shopName, expectedPurpose = null, otpTicke
 
   // Mark single-use invalidation with tombstone to prevent replay
   otpStore.set(normalizedEmail, {
+    ...(record || {}),
+    email: normalizedEmail,
     consumed: true,
     locked: false,
     updatedAt: now,
@@ -2121,7 +2442,7 @@ export function verifyOtp(email, otp, shopName, expectedPurpose = null, otpTicke
     sessionToken,
     customToken,
     storeCode: user.storeCode,
-    shop: {
+    shop: stripCredentialsFromStorePayload({
       storeCode: shop.storeCode,
       name: shop.name,
       ownerEmail: shop.ownerEmail,
@@ -2129,7 +2450,7 @@ export function verifyOtp(email, otp, shopName, expectedPurpose = null, otpTicke
       staff: shop.staff,
       categories: shop.categories,
       menu: shop.menu
-    },
+    }),
     user: {
       uid: user.uid,
       email: user.email,
@@ -2176,8 +2497,8 @@ export function registerUser({ firstName, lastName, shopName, email, password, c
     if (!/^\d{4}$/.test(cleanAdminPin)) {
       return { status: 400, data: { success: false, error: 'Admin PIN must be exactly 4 digits' } };
     }
-    if (cleanAdminPin === '0000' || cleanAdminPin === '1234') {
-      return { status: 400, data: { success: false, error: 'Admin PIN cannot be trivial (0000, 1234)' } };
+    if (isTrivialPinServer(cleanAdminPin)) {
+      return { status: 400, data: { success: false, error: 'Admin PIN cannot be trivial (0000, 1111, 1234, 4321)' } };
     }
   }
   // Mobile phone number validation when provided (mandatory for frontend registrations)
@@ -2266,7 +2587,7 @@ export function registerUser({ firstName, lastName, shopName, email, password, c
       sessionToken,
       customToken,
       storeCode,
-      shop: {
+      shop: stripCredentialsFromStorePayload({
         storeCode: shop.storeCode,
         name: shop.name,
         phone: cleanPhone,
@@ -2275,7 +2596,7 @@ export function registerUser({ firstName, lastName, shopName, email, password, c
         staff: shop.staff,
         categories: shop.categories,
         menu: shop.menu
-      },
+      }),
       user: {
         uid: user.uid,
         email: user.email,
@@ -2337,7 +2658,7 @@ export function loginWithPassword({ email, password }) {
       sessionToken,
       customToken,
       storeCode: user.storeCode,
-      shop: {
+      shop: stripCredentialsFromStorePayload({
         storeCode: shop.storeCode,
         name: shop.name,
         ownerEmail: shop.ownerEmail,
@@ -2345,7 +2666,7 @@ export function loginWithPassword({ email, password }) {
         staff: shop.staff,
         categories: shop.categories,
         menu: shop.menu
-      },
+      }),
       user: {
         uid: user.uid,
         email: user.email,
@@ -2409,7 +2730,7 @@ export function verifySession(rawToken) {
       token,
       sessionToken: token,
       storeCode: session.storeCode,
-      shop: {
+      shop: stripCredentialsFromStorePayload({
         storeCode: shop.storeCode,
         name: shop.name,
         ownerEmail: shop.ownerEmail,
@@ -2417,7 +2738,7 @@ export function verifySession(rawToken) {
         staff: shop.staff,
         categories: shop.categories,
         menu: shop.menu
-      },
+      }),
       user: user ? {
         uid: user.uid,
         email: user.email,
@@ -2799,10 +3120,13 @@ export function resetAdminPinWithOtp(ownerEmail, otp, newPin, storeCode, staffId
   if (otpRecord && otpRecord.consumed) {
     return { status: 400, data: { success: false, error: 'Invalid or expired OTP code' } };
   }
-  if ((!otpRecord || Date.now() > otpRecord.expiresAt) && !otpTicket) {
+  if (!otpRecord && !otpTicket) {
     return { status: 400, data: { success: false, error: 'Invalid or expired OTP code' } };
   }
-  if (otpRecord && otpRecord.purpose !== 'admin-pin-reset' && !otpTicket) {
+  if (otpRecord && Date.now() > otpRecord.expiresAt && !otpTicket) {
+    return { status: 400, data: { success: false, error: 'Invalid or expired OTP code' } };
+  }
+  if (otpRecord && otpRecord.purpose !== 'admin-pin-reset') {
     return { status: 400, data: { success: false, error: 'Invalid OTP purpose for PIN reset.' } };
   }
 
@@ -2988,7 +3312,7 @@ export function resetPasswordWithOtp(email, otp, newPassword, otpTicket = null) 
   if ((!otpRecord || Date.now() > otpRecord.expiresAt) && !otpTicket) {
     return { status: 400, data: { success: false, error: 'Invalid or expired OTP code.' } };
   }
-  if (otpRecord && otpRecord.purpose !== 'password-reset' && !otpTicket) {
+  if (otpRecord && otpRecord.purpose !== 'password-reset') {
     return { status: 400, data: { success: false, error: 'Invalid OTP purpose for password reset.' } };
   }
 
@@ -3067,7 +3391,7 @@ function seedDemoData() {
   }
 
   if (!shopStore.has(DEMO_STORE_CODE)) {
-    const demoShop = createDefaultShopDocument(DEMO_STORE_CODE, 'Billnaw Cafe', 'demo@billnawcafe.com', 'usr_billnaw_demo');
+    const demoShop = createDefaultShopDocument(DEMO_STORE_CODE, 'Billnaw Cafe', 'demo@billnawcafe.com', 'usr_billnaw_demo', '4829');
     shopStore.set(DEMO_STORE_CODE, demoShop);
   }
 }
@@ -3136,9 +3460,9 @@ export function runAuthSelfTest() {
     throw new Error('verifyOtp max attempts invalidation failed');
   }
 
-  // 9. After invalidation, further verification returns 400
+  // 9. After lockout tombstone, further verification returns 429 (even with correct OTP)
   const afterInvalid = verifyOtp(testEmail, code);
-  if (afterInvalid.status !== 400) {
+  if (afterInvalid.status !== 429) {
     throw new Error('verifyOtp post-invalidation check failed');
   }
 
@@ -3605,6 +3929,803 @@ export function enforceTenantRbac(reqOrEvent, {
     staff: staffPayload,
     refreshedToken,
     refreshedStaffToken
+  };
+}
+
+// ============================================================================
+// UNIFIED ATOMIC FIRESTORE CAS OTP STORE (MULTI-CONTAINER SAFE & FAIL-CLOSED)
+// ============================================================================
+
+async function fetchOtpDocFromFirestore(normEmail) {
+  const baseUrl = getFirestoreDocumentsBaseUrl();
+  const docPath = getOtpDocPath(normEmail);
+  if (!baseUrl || !docPath) return { error: true, status: 503 };
+  const authHeaders = await getFirestoreAuthHeaders();
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => { try { controller.abort(); } catch (_) {} }, 5000) : null;
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  try {
+    const res = await fetch(`${baseUrl}/${docPath}`, {
+      headers: { ...authHeaders },
+      ...(controller ? { signal: controller.signal } : {})
+    });
+    if (!res) return { error: true, status: 503 };
+    if (res.status === 404) return { exists: false, record: null, updateTime: '' };
+    if (!res.ok) return { error: true, status: res.status };
+    const doc = await res.json();
+    const record = doc?.fields ? firestoreValueToJson({ mapValue: { fields: doc.fields } }) : null;
+    return {
+      exists: Boolean(record),
+      record,
+      updateTime: typeof doc?.updateTime === 'string' ? doc.updateTime : ''
+    };
+  } catch (err) {
+    return { error: true, status: 503, message: err?.message || 'Firestore OTP read error' };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function patchFirestoreOtpDoc(docPath, fieldsObj, queryParams = '') {
+  const baseUrl = getFirestoreDocumentsBaseUrl();
+  if (!baseUrl || !docPath) return { ok: false, status: 503 };
+  const authHeaders = await getFirestoreAuthHeaders();
+  const url = queryParams ? `${baseUrl}/${docPath}?${queryParams}` : `${baseUrl}/${docPath}`;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => { try { controller.abort(); } catch (_) {} }, 5000) : null;
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  try {
+    const res = await fetch(url, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ fields: jsonToFirestoreFields(fieldsObj) }),
+      ...(controller ? { signal: controller.signal } : {})
+    });
+    if (!res) return { ok: false, status: 503 };
+    return { ok: res.ok, status: res.status };
+  } catch (err) {
+    return { ok: false, status: 503, message: err?.message || 'Firestore OTP write error' };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Sends a 6-digit OTP and persists it atomically to Firestore clients/_auth/otp/{sha256(email)}
+ * when Firebase credentials or production runtime are active (propagating persistence errors instead of swallowing).
+ */
+export async function sendOtpAsync(email, purpose = 'login', options = {}) {
+  const normalizedEmail = normalizeEmail(email);
+  if (!isValidEmail(normalizedEmail)) {
+    return {
+      status: 400,
+      data: { success: false, error: 'Invalid email address' }
+    };
+  }
+
+  const now = Date.now();
+  const shouldUseFirestore = Boolean(
+    hasConfiguredFirestoreOtpCredentials() ||
+    isProductionRuntime() ||
+    options?.forceFirestore === true
+  );
+  const failClosed = Boolean(
+    hasConfiguredFirestoreOtpCredentials() ||
+    isProductionRuntime() ||
+    options?.forceFirestore === true
+  );
+
+  let existing = otpStore.get(normalizedEmail) || null;
+  if (shouldUseFirestore) {
+    const fsRead = await fetchOtpDocFromFirestore(normalizedEmail);
+    if (fsRead.error && failClosed) {
+      return {
+        status: 503,
+        data: { success: false, error: 'Verification service temporarily unavailable. Please try again.' }
+      };
+    }
+    if (fsRead.exists && fsRead.record) {
+      existing = fsRead.record;
+    }
+  }
+
+  // Enforce 60-second cooldown rate limit (if previous code is still active and unconsumed)
+  if (existing && !existing.consumed && !existing.locked && now < Number(existing.resendAvailableAt || 0)) {
+    const retryAfter = Math.ceil((Number(existing.resendAvailableAt) - now) / 1000);
+    return {
+      status: 429,
+      data: {
+        success: false,
+        error: `Rate limited. Try again in ${retryAfter} seconds`,
+        retryAfter
+      }
+    };
+  }
+
+  const otp = crypto.randomInt(100000, 1000000).toString();
+  const otpSalt = crypto.randomBytes(8).toString('hex');
+  const otpHash = hashOtpCode(otp, otpSalt);
+  const generation = `${now}_${crypto.randomBytes(8).toString('hex')}`;
+  const expiresAt = now + (OTP_TTL_SECONDS * 1000);
+  const resendAvailableAt = now + (OTP_COOLDOWN_SECONDS * 1000);
+  const emailHash = crypto.createHash('sha256').update(normalizedEmail).digest('hex');
+
+  const record = {
+    email: normalizedEmail,
+    emailHash,
+    otpHash,
+    otpSalt,
+    purpose,
+    generation,
+    attempts: 0,
+    maxAttempts: OTP_MAX_ATTEMPTS,
+    consumed: false,
+    locked: false,
+    createdAt: now,
+    expiresAt,
+    resendAvailableAt,
+    updatedAt: now
+  };
+
+  if (shouldUseFirestore) {
+    const fsWritePayload = {
+      emailHash,
+      otpHash,
+      otpSalt,
+      purpose,
+      generation,
+      attempts: 0,
+      maxAttempts: OTP_MAX_ATTEMPTS,
+      consumed: false,
+      locked: false,
+      createdAt: now,
+      expiresAt,
+      resendAvailableAt,
+      updatedAt: now
+    };
+    const writeRes = await patchFirestoreOtpDoc(getOtpDocPath(normalizedEmail), fsWritePayload);
+    if (!writeRes.ok && failClosed) {
+      return {
+        status: 503,
+        data: { success: false, error: 'Failed to persist verification code. Please try again.' }
+      };
+    }
+  }
+
+  otpStore.set(normalizedEmail, record);
+
+  const hasLiveEmailCredentials = Boolean((CONFIG?.email?.user && CONFIG?.email?.pass) || CONFIG?.email?.resendApiKey);
+  sendActualOtpEmail(normalizedEmail, otp, purpose).catch(err => {
+    console.warn(`[AUTH OTP] Async dispatch error for ${normalizedEmail}:`, err.message);
+  });
+
+  const isTestOrAudit = !isProductionRuntime() && (
+    normalizedEmail.includes('selftest') ||
+    normalizedEmail.includes('audit_') ||
+    normalizedEmail.endsWith('@billnawcafe.com') ||
+    process.env.NODE_ENV === 'test'
+  );
+
+  const otpTicket = generateOtpTicket(normalizedEmail, otp, purpose, generation);
+
+  const responseData = {
+    success: true,
+    message: hasLiveEmailCredentials
+      ? `A 6-digit verification code has been dispatched to your email (${normalizedEmail})`
+      : `A 6-digit verification code has been sent to ${normalizedEmail}`,
+    email: normalizedEmail,
+    otpTicket,
+    cooldownSeconds: OTP_COOLDOWN_SECONDS,
+    expiresInSeconds: OTP_TTL_SECONDS,
+    realEmailDispatched: hasLiveEmailCredentials,
+    mockDelivery: !hasLiveEmailCredentials
+  };
+
+  if (isTestOrAudit) {
+    responseData.devOtp = otp;
+  }
+
+  return {
+    status: 200,
+    data: responseData
+  };
+}
+
+/**
+ * Atomically verifies and consumes (or increments attempts / locks) an OTP record
+ * using Firestore REST CAS preconditions (`currentDocument.updateTime` & `currentDocument.exists=false`).
+ */
+export async function verifyAndConsumeOtpRecordAsync({
+  email,
+  otp,
+  expectedPurpose = null,
+  allowedPurposes = null,
+  otpTicket = null,
+  forceFirestore = false
+} = {}) {
+  const normalizedEmail = normalizeEmail(email);
+  if (!isValidEmail(normalizedEmail)) {
+    return { ok: false, status: 400, error: 'Invalid email address' };
+  }
+  const cleanOtp = (otp !== undefined && otp !== null) ? otp.toString().trim() : '';
+  if (!/^\d{6}$/.test(cleanOtp)) {
+    return { ok: false, status: 400, error: 'Invalid or expired OTP' };
+  }
+
+  const validPurposes = Array.isArray(allowedPurposes) && allowedPurposes.length > 0
+    ? allowedPurposes
+    : (expectedPurpose ? (Array.isArray(expectedPurpose) ? expectedPurpose : [expectedPurpose]) : ['login', 'signup']);
+
+  const shouldUseFirestore = Boolean(
+    hasConfiguredFirestoreOtpCredentials() ||
+    isProductionRuntime() ||
+    forceFirestore === true
+  );
+  const failClosed = Boolean(
+    hasConfiguredFirestoreOtpCredentials() ||
+    isProductionRuntime() ||
+    forceFirestore === true
+  );
+
+  for (let casAttempt = 0; casAttempt < 3; casAttempt++) {
+    const now = Date.now();
+    let record = null;
+    let updateTime = '';
+
+    if (shouldUseFirestore) {
+      const fsRead = await fetchOtpDocFromFirestore(normalizedEmail);
+      if (fsRead.error && failClosed) {
+        return { ok: false, status: 503, error: 'Verification service temporarily unavailable. Please try again.' };
+      }
+      if (fsRead.exists && fsRead.record) {
+        record = fsRead.record;
+        updateTime = fsRead.updateTime;
+      }
+    } else {
+      record = otpStore.get(normalizedEmail) || null;
+    }
+
+    if (record && (record.locked || Number(record.attempts || 0) >= Number(record.maxAttempts || OTP_MAX_ATTEMPTS))) {
+      return {
+        ok: false,
+        status: 429,
+        attemptsRemaining: 0,
+        error: 'Too many invalid attempts. Code invalidated. Please request a new code.'
+      };
+    }
+
+    if (record && record.consumed) {
+      return { ok: false, status: 400, error: 'Invalid or expired OTP' };
+    }
+
+    const parsedTicket = otpTicket ? parseOtpTicketPayload(otpTicket) : null;
+    if (record && record.generation && parsedTicket?.generation && parsedTicket.generation !== record.generation) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'Superseded or stale OTP ticket. Please use the latest verification code.'
+      };
+    }
+
+    if (record) {
+      if (!validPurposes.includes(record.purpose)) {
+        return { ok: false, status: 400, error: 'Invalid OTP purpose for this operation.' };
+      }
+      if (now > Number(record.expiresAt || 0)) {
+        return { ok: false, status: 400, error: 'Invalid or expired OTP' };
+      }
+
+      let isMatch = false;
+      if (record.otpHash && record.otpSalt) {
+        isMatch = timingSafeEqualStrings(hashOtpCode(cleanOtp, record.otpSalt), String(record.otpHash));
+      } else if (record.otp !== undefined && record.otp !== null) {
+        const cleanRecOtp = String(record.otp).trim();
+        isMatch = cleanOtp.length === cleanRecOtp.length && crypto.timingSafeEqual(Buffer.from(cleanOtp), Buffer.from(cleanRecOtp));
+      }
+
+      if (!isMatch) {
+        const nextAttempts = Number(record.attempts || 0) + 1;
+        const maxAtt = Number(record.maxAttempts || OTP_MAX_ATTEMPTS);
+        const isNowLocked = nextAttempts >= maxAtt;
+        const lockedAttempts = isNowLocked ? maxAtt : nextAttempts;
+
+        if (shouldUseFirestore) {
+          const maskParams = ['attempts', 'locked', 'consumed', 'updatedAt']
+            .map(f => `updateMask.fieldPaths=${f}`)
+            .join('&');
+          const casParam = updateTime ? `&currentDocument.updateTime=${encodeURIComponent(updateTime)}` : '';
+          const patchRes = await patchFirestoreOtpDoc(
+            getOtpDocPath(normalizedEmail),
+            {
+              attempts: lockedAttempts,
+              locked: isNowLocked,
+              consumed: isNowLocked,
+              updatedAt: now
+            },
+            `${maskParams}${casParam}`
+          );
+          if (patchRes.status === 409 || patchRes.status === 412) {
+            continue;
+          }
+          if (!patchRes.ok && failClosed) {
+            return { ok: false, status: 503, error: 'Failed to update OTP attempt state. Please try again.' };
+          }
+        }
+
+        otpStore.set(normalizedEmail, {
+          ...record,
+          attempts: lockedAttempts,
+          maxAttempts: maxAtt,
+          locked: isNowLocked,
+          consumed: isNowLocked,
+          updatedAt: now
+        });
+
+        if (isNowLocked) {
+          return {
+            ok: false,
+            status: 429,
+            attemptsRemaining: 0,
+            error: 'Too many invalid attempts. Code invalidated. Please request a new code.'
+          };
+        }
+        const attemptsRemaining = Math.max(0, maxAtt - lockedAttempts);
+        return {
+          ok: false,
+          status: 401,
+          attemptsRemaining,
+          error: `Incorrect OTP. ${attemptsRemaining} attempts remaining`
+        };
+      }
+
+      // OTP matched active record! Check read-only ticket replay first, then atomically consume OTP record via CAS
+      // BEFORE recording the ticket tombstone so a CAS 409/412 retry on the OTP doc does not self-block on retry.
+      const sigCheck = otpTicket
+        ? verifyOtpTicketSignatureOnly(normalizedEmail, cleanOtp, validPurposes, otpTicket, record.generation || null)
+        : null;
+      if (sigCheck && sigCheck.valid && sigCheck.parsed?.sig && consumedTicketSignatures.has(sigCheck.parsed.sig)) {
+        return { ok: false, status: 401, error: 'OTP ticket has already been used.' };
+      }
+
+      if (shouldUseFirestore) {
+        const maskParams = ['consumed', 'locked', 'updatedAt']
+          .map(f => `updateMask.fieldPaths=${f}`)
+          .join('&');
+        const casParam = updateTime ? `&currentDocument.updateTime=${encodeURIComponent(updateTime)}` : '';
+        const consumeRes = await patchFirestoreOtpDoc(
+          getOtpDocPath(normalizedEmail),
+          { consumed: true, locked: false, updatedAt: now },
+          `${maskParams}${casParam}`
+        );
+        if (consumeRes.status === 409 || consumeRes.status === 412) {
+          continue;
+        }
+        if (!consumeRes.ok && failClosed) {
+          return { ok: false, status: 503, error: 'Failed to consume verification code. Please try again.' };
+        }
+      }
+
+      if (sigCheck && sigCheck.valid && sigCheck.parsed?.sig) {
+        if (shouldUseFirestore) {
+          const ticketRes = await patchFirestoreOtpDoc(
+            getOtpTicketDocPath(sigCheck.parsed.sig),
+            {
+              sigHash: crypto.createHash('sha256').update(sigCheck.parsed.sig).digest('hex'),
+              emailHash: crypto.createHash('sha256').update(normalizedEmail).digest('hex'),
+              purpose: sigCheck.parsed.purpose,
+              generation: sigCheck.parsed.generation || '',
+              consumedAt: now,
+              expiresAt: sigCheck.parsed.expiresAt || (now + OTP_TTL_SECONDS * 1000)
+            },
+            'currentDocument.exists=false'
+          );
+          if (ticketRes.status === 409 || ticketRes.status === 412) {
+            return { ok: false, status: 401, error: 'OTP ticket has already been used.' };
+          }
+          if (!ticketRes.ok && failClosed) {
+            return { ok: false, status: 503, error: 'Failed to persist OTP ticket replay protection.' };
+          }
+        }
+        consumedTicketSignatures.add(sigCheck.parsed.sig);
+        setTimeout(() => consumedTicketSignatures.delete(sigCheck.parsed.sig), OTP_TTL_SECONDS * 1000).unref?.();
+      }
+
+      otpStore.set(normalizedEmail, {
+        ...record,
+        email: normalizedEmail,
+        consumed: true,
+        locked: false,
+        updatedAt: now,
+        expiresAt: now + (OTP_TTL_SECONDS * 1000)
+      });
+
+      return { ok: true, status: 200, record };
+    }
+
+    // No active record in Firestore/memory -> verify cryptographic ticket & claim atomic ticket tombstone
+    if (!otpTicket) {
+      return { ok: false, status: 400, error: 'Invalid or expired OTP' };
+    }
+    const sigCheck = verifyOtpTicketSignatureOnly(normalizedEmail, cleanOtp, validPurposes, otpTicket, null);
+    if (!sigCheck.valid || !sigCheck.parsed?.sig) {
+      return { ok: false, status: 400, error: 'Invalid or expired OTP' };
+    }
+    if (consumedTicketSignatures.has(sigCheck.parsed.sig)) {
+      return { ok: false, status: 401, error: 'OTP ticket has already been used.' };
+    }
+    if (shouldUseFirestore) {
+      const ticketRes = await patchFirestoreOtpDoc(
+        getOtpTicketDocPath(sigCheck.parsed.sig),
+        {
+          sigHash: crypto.createHash('sha256').update(sigCheck.parsed.sig).digest('hex'),
+          emailHash: crypto.createHash('sha256').update(normalizedEmail).digest('hex'),
+          purpose: sigCheck.parsed.purpose,
+          generation: sigCheck.parsed.generation || '',
+          consumedAt: now,
+          expiresAt: sigCheck.parsed.expiresAt || (now + OTP_TTL_SECONDS * 1000)
+        },
+        'currentDocument.exists=false'
+      );
+      if (ticketRes.status === 409 || ticketRes.status === 412) {
+        return { ok: false, status: 401, error: 'OTP ticket has already been used.' };
+      }
+      if (!ticketRes.ok && failClosed) {
+        return { ok: false, status: 503, error: 'Failed to persist OTP ticket consumption.' };
+      }
+    }
+    consumedTicketSignatures.add(sigCheck.parsed.sig);
+    setTimeout(() => consumedTicketSignatures.delete(sigCheck.parsed.sig), OTP_TTL_SECONDS * 1000).unref?.();
+    otpStore.set(normalizedEmail, {
+      email: normalizedEmail,
+      consumed: true,
+      locked: false,
+      updatedAt: now,
+      expiresAt: now + (OTP_TTL_SECONDS * 1000)
+    });
+    return { ok: true, status: 200, record: null };
+  }
+
+  return { ok: false, status: 409, error: 'Concurrent OTP verification conflict. Please try again.' };
+}
+
+/**
+ * Async OTP login/signup verification backed by atomic Firestore CAS OTP store.
+ */
+export async function verifyOtpAsync(email, otp, shopName, expectedPurpose = null, otpTicket = null, allowIdempotentReplay = false, options = {}) {
+  const normalizedEmail = normalizeEmail(email);
+  if (!isValidEmail(normalizedEmail)) {
+    return { status: 400, data: { success: false, error: 'Invalid email address' } };
+  }
+  const cleanOtp = (otp !== undefined && otp !== null) ? otp.toString().trim() : '';
+  if (!/^\d{6}$/.test(cleanOtp)) {
+    return { status: 400, data: { success: false, error: 'Invalid or expired OTP' } };
+  }
+
+  if (allowIdempotentReplay) {
+    const recent = getRecentVerifiedOtpSession(normalizedEmail, cleanOtp);
+    if (recent) return { status: 200, data: recent };
+  }
+
+  const check = await verifyAndConsumeOtpRecordAsync({
+    email: normalizedEmail,
+    otp: cleanOtp,
+    expectedPurpose,
+    allowedPurposes: options?.allowedPurposes || null,
+    otpTicket,
+    forceFirestore: Boolean(options?.forceFirestore)
+  });
+
+  if (!check.ok) {
+    return {
+      status: check.status || 400,
+      data: {
+        success: false,
+        error: check.error || 'Invalid or expired OTP',
+        ...(check.attemptsRemaining !== undefined ? { attemptsRemaining: check.attemptsRemaining } : {})
+      }
+    };
+  }
+
+  const now = Date.now();
+  let user = userStore.get(normalizedEmail);
+  let isNewUser = false;
+
+  if (!user) {
+    isNewUser = true;
+    const uid = 'usr_' + crypto.createHash('sha256').update(normalizedEmail).digest('hex').slice(0, 10);
+    const storeCode = generateStoreCode(shopName, normalizedEmail);
+    const effectiveShopName = (shopName && shopName.trim()) || 'Billnaw Cafe';
+
+    user = {
+      uid,
+      email: normalizedEmail,
+      firstName: '',
+      lastName: '',
+      shopName: effectiveShopName,
+      storeCode,
+      role: 'Owner',
+      createdAt: new Date().toISOString()
+    };
+    userStore.set(normalizedEmail, user);
+  } else if (!user.shopName && shopName && shopName.trim()) {
+    user.shopName = shopName.trim();
+  }
+
+  const shop = resolveShopTenant(user.storeCode, user.shopName, user.email, user.uid, undefined, { isExistingLogin: true });
+  const sessionToken = 'sess_' + crypto.randomBytes(24).toString('hex');
+  sessionStore.set(sessionToken, {
+    uid: user.uid,
+    email: user.email,
+    storeCode: user.storeCode,
+    role: user.role || 'Owner',
+    createdAt: now,
+    expiresAt: now + (SESSION_TTL_SECONDS * 1000)
+  });
+
+  saveAuthStoreToDisk();
+
+  const customToken = createCustomAuthToken({ uid: user.uid, email: user.email, storeCode: user.storeCode, role: user.role || 'Owner' });
+
+  const responseData = {
+    success: true,
+    message: 'Authentication successful.',
+    token: sessionToken,
+    sessionToken,
+    customToken,
+    storeCode: user.storeCode,
+    shop: stripCredentialsFromStorePayload({
+      storeCode: shop.storeCode,
+      name: shop.name,
+      ownerEmail: shop.ownerEmail,
+      profile: shop.profile,
+      staff: shop.staff,
+      categories: shop.categories,
+      menu: shop.menu
+    }),
+    user: {
+      uid: user.uid,
+      email: user.email,
+      shopName: user.shopName,
+      storeCode: user.storeCode,
+      role: user.role
+    },
+    isNewUser
+  };
+
+  if (allowIdempotentReplay) {
+    storeRecentVerifiedOtpSession(normalizedEmail, cleanOtp, responseData);
+  }
+
+  return { status: 200, data: responseData };
+}
+
+/**
+ * Async Admin/Staff PIN reset using atomic Firestore CAS OTP store (`expectedPurpose: 'admin-pin-reset'`).
+ */
+export async function resetAdminPinWithOtpAsync(ownerEmail, otp, newPin, storeCode, staffId = null, staffName = null, role = null, otpTicket = null, options = {}) {
+  const normEmail = normalizeEmail(ownerEmail);
+  if (!isValidEmail(normEmail)) {
+    return { status: 400, data: { success: false, error: 'Invalid store owner email.' } };
+  }
+  const cleanPin = String(newPin || '').trim();
+  if (!/^\d{4}$/.test(cleanPin)) {
+    return { status: 400, data: { success: false, error: 'PIN must be exactly 4 numeric digits.' } };
+  }
+  if (isTrivialPinServer(cleanPin)) {
+    return { status: 400, data: { success: false, error: 'Please choose a non-trivial PIN (cannot be repetitive like 0000, 1111 or sequential like 1234, 4321).' } };
+  }
+
+  const requestedCode = storeCode ? String(storeCode).trim() : generateStoreCode('Default', normEmail);
+  let shop = getShopRecord(requestedCode);
+  const code = shop?.storeCode || requestedCode;
+  if (shop) {
+    const existingOwnerEmail = normalizeEmail(shop.ownerEmail || shop.profile?.ownerEmail || shop.profile?.email || '');
+    const hasShopContent = Boolean(
+      existingOwnerEmail ||
+      (shop.profile && Object.keys(shop.profile).length > 0) ||
+      (Array.isArray(shop.staff) && shop.staff.length > 0)
+    );
+    if ((hasShopContent && !existingOwnerEmail) || (existingOwnerEmail && existingOwnerEmail !== normEmail)) {
+      return { status: 403, data: { success: false, error: 'Forbidden: email does not match store owner.' } };
+    }
+  }
+
+  const check = await verifyAndConsumeOtpRecordAsync({
+    email: normEmail,
+    otp,
+    expectedPurpose: 'admin-pin-reset',
+    otpTicket,
+    forceFirestore: Boolean(options?.forceFirestore)
+  });
+  if (!check.ok) {
+    return {
+      status: check.status || 400,
+      data: {
+        success: false,
+        error: check.error || 'Invalid or expired OTP code',
+        ...(check.attemptsRemaining !== undefined ? { attemptsRemaining: check.attemptsRemaining } : {})
+      }
+    };
+  }
+
+  const pinHash = hashStringServer(cleanPin);
+  const pinSalt = crypto.randomBytes(16).toString('hex');
+  const saltedPinHash = crypto.createHash('sha256').update(`${cleanPin}:${pinSalt}:billnaw_pin_v2`).digest('hex');
+  const hadExistingShopInMemory = Boolean(shop);
+  if (!shop) {
+    shop = {
+      storeCode: code,
+      ownerEmail: normEmail,
+      profile: { ownerEmail: normEmail },
+      staff: []
+    };
+    shopStore.set(code, shop);
+  }
+  if (!shop.profile) shop.profile = {};
+  if (!Array.isArray(shop.staff)) shop.staff = [];
+
+  let targetStaff = null;
+  if (staffId !== null && staffId !== undefined && String(staffId).trim() !== '') {
+    targetStaff = shop.staff.find(s => String(s.id) === String(staffId));
+  }
+  if (!targetStaff && role) {
+    targetStaff = shop.staff.find(s => s.role === role && (!staffName || s.name === staffName));
+  }
+  if (!targetStaff && (!staffId && (!role || role === 'Admin'))) {
+    targetStaff = shop.staff.find(s => s.role === 'Admin');
+  }
+
+  const resolvedRole = (targetStaff && targetStaff.role) || role || 'Admin';
+  const stationProfile = resolvedRole === 'Kitchen Chef' ? 'KDS' :
+    (resolvedRole === 'Floor Server' ? 'WAITER_MOBILE' :
+    (resolvedRole === 'Admin' ? 'ADMIN_MASTER' : 'BILLING_COUNTER'));
+
+  if (!targetStaff) {
+    targetStaff = {
+      id: staffId || (resolvedRole === 'Admin' ? 1 : Date.now()),
+      name: staffName || (resolvedRole === 'Admin' ? 'Store Owner' : resolvedRole),
+      role: resolvedRole,
+      stationProfile,
+      status: 'Active',
+      pin_hash: saltedPinHash,
+      pin_salt: pinSalt,
+      pinSalt,
+      pinHash: saltedPinHash,
+      mustChangePin: false,
+      otpConsumed: true,
+      updatedAt: new Date().toISOString()
+    };
+    shop.staff.push(targetStaff);
+  } else {
+    targetStaff.role = resolvedRole;
+    targetStaff.stationProfile = targetStaff.stationProfile || stationProfile;
+    if (staffName && !targetStaff.name) targetStaff.name = staffName;
+    delete targetStaff.pin;
+    delete targetStaff.initialOtp;
+    delete targetStaff.otp;
+    targetStaff.otpHash = null;
+    targetStaff.pin_hash = saltedPinHash;
+    targetStaff.pin_salt = pinSalt;
+    targetStaff.pinSalt = pinSalt;
+    targetStaff.pinHash = saltedPinHash;
+    targetStaff.mustChangePin = false;
+    targetStaff.otpConsumed = true;
+    targetStaff.updatedAt = new Date().toISOString();
+  }
+
+  if (resolvedRole === 'Admin') {
+    shop.profile.adminPinHash = pinHash;
+    shop.profile.adminPinSalt = pinSalt;
+    shop.profile.adminSaltedPinHash = saltedPinHash;
+    shop.profile.hasCustomAdminPin = true;
+  }
+
+  shop.updatedAt = new Date().toISOString();
+  saveAuthStoreToDisk();
+
+  const pinOnlyProfilePatch = resolvedRole === 'Admin'
+    ? {
+        ownerEmail: normEmail || shop.ownerEmail || '',
+        adminPinHash: pinHash,
+        adminPinSalt: pinSalt,
+        adminSaltedPinHash: saltedPinHash
+      }
+    : undefined;
+  const emailLower = String(normEmail || shop.ownerEmail || '').toLowerCase();
+  const isSyntheticAudit = !isProductionRuntime() && (
+    code.startsWith('SHOP-AUDITSHO-') ||
+    code.startsWith('SHOP-ALEXCAFE-') ||
+    code.startsWith('SHOP_TEST_') ||
+    emailLower.includes('selftest') ||
+    emailLower.includes('audit_') ||
+    emailLower.endsWith('@billnawcafe.com')
+  );
+  if (!isSyntheticAudit && CONFIG?.firebase?.projectId && CONFIG?.firebase?.firestoreDatabaseId) {
+    await syncStoreToFirestoreREST(code, {
+      ownerEmail: normEmail || shop.ownerEmail || undefined,
+      profile: hadExistingShopInMemory ? shop.profile : pinOnlyProfilePatch,
+      staff: [targetStaff]
+    }).catch(() => null);
+  }
+
+  return {
+    status: 200,
+    data: {
+      success: true,
+      message: `${targetStaff.name} (${resolvedRole}) PIN reset successfully!`,
+      adminPinHash: resolvedRole === 'Admin' ? pinHash : (shop.profile.adminPinHash || pinHash),
+      pinSalt,
+      pinHash: saltedPinHash,
+      staffId: targetStaff.id,
+      staffName: targetStaff.name,
+      role: resolvedRole,
+      stationProfile: targetStaff.stationProfile,
+      storeCode: code
+    }
+  };
+}
+
+/**
+ * Async Password reset using atomic Firestore CAS OTP store (`expectedPurpose: 'password-reset'`).
+ */
+export async function resetPasswordWithOtpAsync(email, otp, newPassword, otpTicket = null, options = {}) {
+  const normEmail = normalizeEmail(email);
+  if (!isValidEmail(normEmail)) {
+    return { status: 400, data: { success: false, error: 'Invalid email address.' } };
+  }
+  if (!newPassword || typeof newPassword !== 'string' || newPassword.length < 6) {
+    return { status: 400, data: { success: false, error: 'Password must be at least 6 characters.' } };
+  }
+
+  const check = await verifyAndConsumeOtpRecordAsync({
+    email: normEmail,
+    otp,
+    expectedPurpose: 'password-reset',
+    otpTicket,
+    forceFirestore: Boolean(options?.forceFirestore)
+  });
+  if (!check.ok) {
+    return {
+      status: check.status || 400,
+      data: {
+        success: false,
+        error: check.error || 'Invalid or expired OTP code.',
+        ...(check.attemptsRemaining !== undefined ? { attemptsRemaining: check.attemptsRemaining } : {})
+      }
+    };
+  }
+
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = await hashPasswordAsync(newPassword, salt);
+  let user = userStore.get(normEmail);
+  if (!user) {
+    const uid = 'usr_' + crypto.createHash('sha256').update(normEmail).digest('hex').slice(0, 10);
+    const storeCode = generateStoreCode('Billnaw Cafe', normEmail);
+    user = {
+      uid,
+      email: normEmail,
+      firstName: '',
+      lastName: '',
+      shopName: 'Billnaw Cafe',
+      storeCode,
+      role: 'Owner',
+      createdAt: new Date().toISOString()
+    };
+  }
+  user.salt = salt;
+  user.passwordHash = passwordHash;
+  user.updatedAt = new Date().toISOString();
+  userStore.set(normEmail, user);
+  saveAuthStoreToDisk();
+
+  return {
+    status: 200,
+    data: {
+      success: true,
+      message: 'Password updated successfully! You can now sign in.',
+      email: normEmail,
+      storeCode: user.storeCode
+    }
   };
 }
 

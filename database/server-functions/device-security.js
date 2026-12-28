@@ -43,17 +43,21 @@ function getHttpEquivalentCode(code) {
 
 export const MAX_ALLOWED_ACCOUNTS_PER_DEVICE = 2;
 
+let _ephemeralTestDeviceSecret = null;
+
 function getDeviceHmacSecret() {
   const configured = String(process.env.DEVICE_TOKEN_SECRET || '').trim();
   if (configured.length >= 16) return configured;
   if (configured.length > 0 && configured.length < 16) {
-    throw new HttpsError('internal', 'Server misconfiguration: DEVICE_TOKEN_SECRET must be at least 16 characters.');
+    throw new HttpsError('internal', 'DEVICE_TOKEN_SECRET environment variable must be configured with at least 16 characters.');
   }
-  const isProd = Boolean((process.env.NETLIFY || process.env.K_SERVICE || process.env.K_REVISION || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
-  if (isProd) {
-    throw new HttpsError('internal', 'Server misconfiguration: DEVICE_TOKEN_SECRET environment variable must be set in production.');
+  if (process.env.NODE_ENV === 'test') {
+    if (!_ephemeralTestDeviceSecret) {
+      _ephemeralTestDeviceSecret = crypto.randomBytes(32).toString('hex');
+    }
+    return _ephemeralTestDeviceSecret;
   }
-  return 'billnaw_pos_device_attestation_hmac_secret_2026';
+  throw new HttpsError('internal', 'DEVICE_TOKEN_SECRET environment variable must be configured with at least 16 characters.');
 }
 
 /**

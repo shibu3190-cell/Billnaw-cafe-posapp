@@ -27,12 +27,15 @@ import {
   checkFoodImageRateLimit
 } from './server/gemini-service.js';
 import { relayGoogleSheetsAction } from './server/sheets-service.js';
-import { getShopStatus, getPublicClientConfig, createShopExportBundle, validateShopImportBundle, syncStoreToFirestoreREST, findExistingStoreByOwnerEmailREST, getStoreAuthStateFromFirestoreREST, getStoreFromFirestoreREST, deleteStaffFromFirestoreREST, getInvoicesFromFirestoreREST, getReportsFromFirestoreREST, resolveReportsForRole, sanitizeStoreDataForRole, filterInvoicesForRole, getStoreCollectionName, getStoreStateFromPersistentCache, getFirestoreAuthHeaders } from './server/sync-service.js';
+import { getShopStatus, getPublicClientConfig, createShopExportBundle, validateShopImportBundle, syncStoreToFirestoreREST, findExistingStoreByOwnerEmailREST, getStoreAuthStateFromFirestoreREST, getStoreFromFirestoreREST, deleteStaffFromFirestoreREST, getInvoicesFromFirestoreREST, getReportsFromFirestoreREST, resolveReportsForRole, sanitizeStoreDataForRole, filterInvoicesForRole, getStoreCollectionName, getStoreStateFromPersistentCache, getFirestoreAuthHeaders, stripCredentialsFromStorePayload, upsertTenantDeviceDoc, upsertTenantSessionDoc, upsertStaffSessionPresenceDoc, voidInvoiceWithAuditInFirestore } from './server/sync-service.js';
 import { checkAiQuotaAndKey, recordSuccessfulAiUsage, getClientQuotaInfo, updateClientProfileData, releaseAiQuotaSlot, normalizeShopId, getClientProfileData, getCurrentYearMonth } from './server/quota-service.js';
 import { parseMenuFromText } from './server/menu-parser.js';
 import {
   sendOtp,
+  sendOtpAsync,
   verifyOtp,
+  verifyOtpAsync,
+  verifyAndConsumeOtpRecordAsync,
   registerUser,
   loginWithPassword,
   verifySession,
@@ -44,8 +47,10 @@ import {
   resetStoreCloudData,
   requestAdminPinResetOtp,
   resetAdminPinWithOtp,
+  resetAdminPinWithOtpAsync,
   requestPasswordResetOtp,
   resetPasswordWithOtp,
+  resetPasswordWithOtpAsync,
   getShopRecord,
   generateStoreCode,
   generateLegacyStoreCodes,
@@ -58,11 +63,14 @@ import {
   createSignedAuthToken,
   createFirebaseCustomToken,
   verifySignedAuthToken,
+  verifyStaffSessionToken,
   verifyTenantAuthorization,
   hasRolePermission,
   verifyEndpointAccess,
   issueStaffSessionTokenForStore,
   completeStaffFirstLoginPinForStore,
+  isTrivialPinServer,
+  flushAuthStoreWrites,
   checkRateLimit,
   enforceTenantRbac,
   computeSlidingTokenRefreshes,
@@ -132,6 +140,8 @@ if (!isProductionRuntime()) {
   }
 }
 
+let serverInstance = null;
+
 // Global Process Exception & Rejection Handlers for Server Resilience
 process.on('unhandledRejection', (reason, promise) => {
   const ts = new Date().toISOString();
@@ -147,6 +157,21 @@ process.on('uncaughtException', (err, origin) => {
   if (err && err.stack) {
     console.error(`[${ts}] [Server Uncaught Exception Stack]:`, err.stack);
   }
+  const failSafeTimer = setTimeout(() => {
+    process.exit(1);
+  }, 1500);
+  if (typeof failSafeTimer.unref === 'function') failSafeTimer.unref();
+  try {
+    if (serverInstance && typeof serverInstance.close === 'function') {
+      serverInstance.close(() => {});
+    }
+  } catch (_) {}
+  Promise.resolve(flushAuthStoreWrites())
+    .catch(() => {})
+    .finally(() => {
+      clearTimeout(failSafeTimer);
+      process.exit(1);
+    });
 });
 
 // Persistent Disk Storage for Food Images & Offloaded Reports (reports stored outside public /uploads)
@@ -1478,12 +1503,31 @@ function enforceIpRateLimit(req, res, prefix, limit, windowSeconds, message) {
   return true;
 }
 
+const ROLE_RANK_MAP = {
+  SuperAdmin: 100,
+  Owner: 90,
+  Admin: 80,
+  Manager: 60,
+  Cashier: 40,
+  'Floor Server': 30,
+  'Kitchen Chef': 20
+};
+
+function minRoleByRank(roleA, roleB) {
+  const normA = normalizeBackendRole(roleA || 'Floor Server');
+  const normB = normalizeBackendRole(roleB || 'Floor Server');
+  const rankA = ROLE_RANK_MAP[normA] || 0;
+  const rankB = ROLE_RANK_MAP[normB] || 0;
+  return rankA <= rankB ? normA : normB;
+}
+
 // 1. Send OTP (Passwordless Login / Signup initiation)
-app.post('/api/auth/send-otp', (req, res) => {
+app.post('/api/auth/send-otp', async (req, res) => {
   try {
     if (!enforceIpRateLimit(req, res, 'otp_send', 30, 300, 'Too many verification code requests. Please wait 5 minutes.')) return;
     const { email, purpose } = req.body || {};
-    const result = sendOtp(email, purpose);
+    const safePurpose = (typeof purpose === 'string' && ['login', 'signup'].includes(purpose.trim())) ? purpose.trim() : 'login';
+    const result = await sendOtpAsync(email, safePurpose);
     res.status(result.status).json(result.data);
   } catch (err) {
     sendSafe500(res, err, 'Failed to dispatch verification code');
@@ -1497,7 +1541,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     const { email, otp, shopName, otpTicket } = req.body || {};
     const normEmailPre = normalizeEmail(email);
     const hadPriorUser = hasAuthUser(normEmailPre);
-    const result = verifyOtp(email, otp, shopName, null, otpTicket, true);
+    const result = await verifyOtpAsync(email, otp, shopName, ['login', 'signup'], otpTicket, true);
     if (result.status === 200 && result.data?.success && result.data?.storeCode) {
       const normEmail = normalizeEmail(email);
       const mintedStoreCode = result.data.storeCode;
@@ -1557,7 +1601,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
             error: 'Forbidden: storeCode belongs to another owner.'
           });
         }
-        result.data.shop = {
+        result.data.shop = stripCredentialsFromStorePayload({
           ...(result.data.shop || {}),
           storeCode: result.data.storeCode,
           name: (cloudShop.profile?.name && cloudShop.profile.name !== 'My Cafe' && cloudShop.profile.name !== 'billnaw')
@@ -1571,7 +1615,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
           categories: Array.isArray(cloudShop.categories) && cloudShop.categories.length > 0 ? cloudShop.categories : result.data.shop?.categories,
           deletedMenuIds: Array.isArray(cloudShop.deletedMenuIds) ? cloudShop.deletedMenuIds : [],
           deletedMenuNames: Array.isArray(cloudShop.deletedMenuNames) ? cloudShop.deletedMenuNames : []
-        };
+        });
       } else {
         const isAllowedTestMiss = process.env.NODE_ENV === 'test' && (lookupThrew || !cloudShop || !cloudShop.status || String(cloudShop.error || '').includes('Firebase configuration missing'));
         if (!(cloudShop && cloudShop.status === 404) && !isAllowedTestMiss) {
@@ -1584,18 +1628,22 @@ app.post('/api/auth/verify-otp', async (req, res) => {
         }
       }
     }
-    res.status(result.status).json(result.data);
+    res.status(result.status).json(stripCredentialsFromStorePayload(result.data));
   } catch (err) {
     sendSafe500(res, err, 'Failed to verify verification code');
   }
 });
 
 // 2B. Admin Forgot PIN: Send OTP to store owner email
-app.post('/api/auth/admin-forgot-pin/send-otp', (req, res) => {
+app.post('/api/auth/admin-forgot-pin/send-otp', async (req, res) => {
   try {
     if (!enforceIpRateLimit(req, res, 'pin_otp_send', 20, 300, 'Too many PIN reset requests. Please wait 5 minutes.')) return;
-    const { email, storeCode } = req.body || {};
-    const result = requestAdminPinResetOtp(email, storeCode);
+    const { email } = req.body || {};
+    const normEmail = normalizeEmail(email);
+    if (!isValidEmail(normEmail)) {
+      return res.status(400).json({ success: false, error: 'Please enter a valid store owner email address' });
+    }
+    const result = await sendOtpAsync(normEmail, 'admin-pin-reset');
     res.status(result.status).json(result.data);
   } catch (err) {
     sendSafe500(res, err, 'Failed to dispatch reset code');
@@ -1608,6 +1656,13 @@ app.post('/api/auth/admin-forgot-pin/reset', async (req, res) => {
     if (!enforceIpRateLimit(req, res, 'pin_reset_req', 15, 300, 'Too many PIN reset attempts. Please wait 5 minutes.')) return;
     const { email, otp, newPin, storeCode, staffId, staffName, role, otpTicket } = req.body || {};
     const normEmail = normalizeEmail(email);
+    const cleanPin = String(newPin || '').trim();
+    if (!/^\d{4}$/.test(cleanPin)) {
+      return res.status(400).json({ success: false, error: 'PIN must be exactly 4 numeric digits.' });
+    }
+    if (isTrivialPinServer(cleanPin)) {
+      return res.status(400).json({ success: false, error: 'Please choose a non-trivial PIN (cannot be repetitive like 0000, 1111 or sequential like 1234, 4321).' });
+    }
     const cleanCode = storeCode ? String(storeCode).trim() : '';
     if (cleanCode && !getShopRecord(cleanCode)) {
       const cloudShop = await getStoreFromFirestoreREST(cleanCode).catch(() => null);
@@ -1634,7 +1689,7 @@ app.post('/api/auth/admin-forgot-pin/reset', async (req, res) => {
         }
       }
     }
-    const result = resetAdminPinWithOtp(email, otp, newPin, storeCode, staffId, staffName, role, otpTicket);
+    const result = await resetAdminPinWithOtpAsync(email, otp, cleanPin, storeCode, staffId, staffName, role, otpTicket);
     if (result && result.status === 200 && result.data?.success && result.data?.storeCode) {
       const updatedShop = getShopRecord(result.data.storeCode);
       if (updatedShop) {
@@ -1645,29 +1700,41 @@ app.post('/api/auth/admin-forgot-pin/reset', async (req, res) => {
         }).catch(() => null);
       }
     }
-    res.status(result.status || (result.data?.success ? 200 : 400)).json(result.data);
+    const safeData = (result?.data && typeof result.data === 'object') ? { ...result.data } : {};
+    delete safeData.adminPinHash;
+    delete safeData.pinSalt;
+    delete safeData.pinHash;
+    if (result?.status === 200 && safeData.success) {
+      safeData.hasPin = true;
+      if (safeData.role === 'Admin' || safeData.role === 'Owner') safeData.hasCustomAdminPin = true;
+    }
+    res.status(result.status || (safeData.success ? 200 : 400)).json(safeData);
   } catch (err) {
     sendSafe500(res, err, 'Failed to reset PIN');
   }
 });
 
 // 2C-2. Account Forgot Password: Send OTP & Reset Password via Email Verification
-app.post('/api/auth/forgot-password/send-otp', (req, res) => {
+app.post('/api/auth/forgot-password/send-otp', async (req, res) => {
   try {
     if (!enforceIpRateLimit(req, res, 'pw_otp_send', 20, 300, 'Too many password reset requests. Please wait 5 minutes.')) return;
     const { email } = req.body || {};
-    const result = requestPasswordResetOtp(email);
+    const normEmail = normalizeEmail(email);
+    if (!isValidEmail(normEmail)) {
+      return res.status(400).json({ success: false, error: 'Please enter a valid email address.' });
+    }
+    const result = await sendOtpAsync(normEmail, 'password-reset');
     res.status(result.status).json(result.data);
   } catch (err) {
     sendSafe500(res, err, 'Failed to dispatch password reset code');
   }
 });
 
-app.post('/api/auth/forgot-password/reset', (req, res) => {
+app.post('/api/auth/forgot-password/reset', async (req, res) => {
   try {
     if (!enforceIpRateLimit(req, res, 'pw_reset_req', 15, 300, 'Too many password reset attempts. Please wait 5 minutes.')) return;
     const { email, otp, newPassword, otpTicket } = req.body || {};
-    const result = resetPasswordWithOtp(email, otp, newPassword, otpTicket);
+    const result = await resetPasswordWithOtpAsync(email, otp, newPassword, otpTicket);
     res.status(result.status).json(result.data);
   } catch (err) {
     sendSafe500(res, err, 'Failed to reset password');
@@ -1793,16 +1860,229 @@ app.post('/api/devices/resume', async (req, res) => {
   }
 });
 
+// 2F. Admin SDK Parity Routes for Locked Firestore Collections (devices, sessions, staffSessions, invoices/void)
+app.post('/api/devices/sync', async (req, res) => {
+  try {
+    const code = sanitizeTenantStoreCode(req);
+    if (!code) {
+      return res.status(400).json({ success: false, error: 'Valid storeCode is required.' });
+    }
+    const auth = guardRoute(req, res, {
+      targetStoreCode: code,
+      requiredPermission: null
+    });
+    if (!auth) return;
+
+    const body = req.body || {};
+    const action = String(body.action || 'register').trim().toLowerCase();
+    const ALLOWED_ACTIONS = ['register', 'heartbeat', 'printer_capability', 'pair_request', 'approve_pair', 'revoke', 'resume'];
+    if (!ALLOWED_ACTIONS.includes(action)) {
+      return res.status(400).json({ success: false, error: 'Invalid device sync action.' });
+    }
+
+    const adminOnlyActions = new Set(['approve_pair', 'revoke', 'resume']);
+    if (adminOnlyActions.has(action)) {
+      const rbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'manage_devices' });
+      if (!rbac.allowed) {
+        return sendRbacDenied(res, rbac);
+      }
+    }
+
+    const rawDevice = (body.device && typeof body.device === 'object' && !Array.isArray(body.device)) ? body.device : {};
+    const { token: _t, authToken: _at, storeCode: _sc, action: _act, device: _dev, ...topFields } = body;
+    const mergedDevice = { ...topFields, ...rawDevice };
+    mergedDevice.deviceId = String(mergedDevice.deviceId || mergedDevice.id || '').trim();
+    if (!mergedDevice.deviceId) {
+      return res.status(400).json({ success: false, error: 'Valid deviceId is required.' });
+    }
+
+    const canManageDevices = Boolean(
+      auth.isSuperAdmin ||
+      auth.isAdminSecret ||
+      hasRolePermission(auth.role, 'manage_devices')
+    );
+    if (action === 'approve_pair' || action === 'resume') {
+      mergedDevice.status = 'AUTHORIZED';
+    } else if (action === 'revoke') {
+      mergedDevice.status = 'REVOKED';
+    } else if (action === 'pair_request') {
+      mergedDevice.status = 'PENDING';
+      mergedDevice.isMaster = false;
+    } else if (!canManageDevices) {
+      // Non-admin staff cannot self-authorize or promote a device to Master
+      if (action === 'register') {
+        mergedDevice.status = 'PENDING';
+        mergedDevice.isMaster = false;
+      } else {
+        delete mergedDevice.status;
+        delete mergedDevice.isMaster;
+        delete mergedDevice.approvedAt;
+        delete mergedDevice.revokedAt;
+      }
+    }
+
+    const result = await upsertTenantDeviceDoc(code, mergedDevice);
+    return res.status(result.success ? 200 : (result.status >= 400 ? result.status : 502)).json(result);
+  } catch (err) {
+    sendSafe500(res, err, 'Device sync failed');
+  }
+});
+
+app.post('/api/sessions/sync', async (req, res) => {
+  try {
+    const code = sanitizeTenantStoreCode(req);
+    if (!code) {
+      return res.status(400).json({ success: false, error: 'Valid storeCode is required.' });
+    }
+    const auth = guardRoute(req, res, {
+      targetStoreCode: code,
+      requiredPermission: null
+    });
+    if (!auth) return;
+
+    const body = req.body || {};
+    const action = String(body.action || 'upsert').trim().toLowerCase();
+    const ALLOWED_ACTIONS = ['upsert', 'heartbeat', 'end', 'remote_lock'];
+    if (!ALLOWED_ACTIONS.includes(action)) {
+      return res.status(400).json({ success: false, error: 'Invalid session sync action.' });
+    }
+
+    if (action === 'remote_lock') {
+      const rbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'manage_staff' });
+      if (!rbac.allowed) {
+        return sendRbacDenied(res, rbac);
+      }
+    }
+
+    const rawSession = (body.session && typeof body.session === 'object' && !Array.isArray(body.session)) ? body.session : {};
+    const { token: _t, authToken: _at, storeCode: _sc, action: _act, session: _sess, ...topFields } = body;
+    const mergedSession = { ...topFields, ...rawSession };
+    mergedSession.sessionId = String(mergedSession.sessionId || mergedSession.id || '').trim();
+    if (!mergedSession.sessionId) {
+      return res.status(400).json({ success: false, error: 'Valid sessionId is required.' });
+    }
+
+    const canManageStaff = Boolean(auth.isSuperAdmin || auth.isAdminSecret || hasRolePermission(auth.role, 'manage_staff'));
+    if (action === 'remote_lock') {
+      mergedSession.status = 'REMOTE_LOCKED';
+      mergedSession.isLocked = true;
+    } else if (action === 'end') {
+      mergedSession.status = 'ENDED';
+      mergedSession.isLocked = true;
+    } else if (!canManageStaff && auth.staff?.staffId) {
+      if (mergedSession.staffId && String(mergedSession.staffId) !== String(auth.staff.staffId)) {
+        return res.status(403).json({ success: false, reason: 'PERMISSION_DENIED', error: 'Cannot modify another staff member session.' });
+      }
+      mergedSession.staffId = String(auth.staff.staffId);
+    }
+
+    const result = await upsertTenantSessionDoc(code, mergedSession);
+    return res.status(result.success ? 200 : (result.status >= 400 ? result.status : 502)).json(result);
+  } catch (err) {
+    sendSafe500(res, err, 'Session sync failed');
+  }
+});
+
+app.post('/api/staff-sessions/presence', async (req, res) => {
+  try {
+    const code = sanitizeTenantStoreCode(req);
+    if (!code) {
+      return res.status(400).json({ success: false, error: 'Valid storeCode is required.' });
+    }
+    const auth = guardRoute(req, res, {
+      targetStoreCode: code,
+      requiredPermission: null
+    });
+    if (!auth) return;
+
+    const body = req.body || {};
+    const action = String(body.action || 'online').trim().toLowerCase();
+    const ALLOWED_ACTIONS = ['online', 'away', 'offline', 'heartbeat'];
+    if (!ALLOWED_ACTIONS.includes(action)) {
+      return res.status(400).json({ success: false, error: 'Invalid staff presence action.' });
+    }
+
+    const canManageStaff = Boolean(auth.isSuperAdmin || auth.isAdminSecret || hasRolePermission(auth.role, 'manage_staff'));
+    const requestedStaffId = String(body.staffId ?? body.id ?? '').trim();
+
+    if (String(body.status || '').trim().toUpperCase() === 'REVOKED' && !canManageStaff) {
+      return res.status(403).json({ success: false, reason: 'PERMISSION_DENIED', error: 'Only Admin/Owner can mark staff presence REVOKED.' });
+    }
+
+    let effectiveStaffId = requestedStaffId;
+    if (auth.staff && auth.staff.staffId && !canManageStaff) {
+      if (requestedStaffId && requestedStaffId !== String(auth.staff.staffId)) {
+        return res.status(403).json({ success: false, reason: 'PERMISSION_DENIED', error: 'Staff members can only update their own presence.' });
+      }
+      effectiveStaffId = String(auth.staff.staffId);
+    }
+    if (!effectiveStaffId) {
+      return res.status(400).json({ success: false, error: 'Valid staffId is required.' });
+    }
+
+    const { token: _t, authToken: _at, storeCode: _sc, action: _act, ...presenceFields } = body;
+    const payload = {
+      ...presenceFields,
+      staffId: effectiveStaffId,
+      status: presenceFields.status || (action === 'offline' ? 'OFFLINE' : (action === 'away' ? 'AWAY' : 'ONLINE'))
+    };
+
+    const result = await upsertStaffSessionPresenceDoc(code, payload);
+    return res.status(result.success ? 200 : (result.status >= 400 ? result.status : 502)).json(result);
+  } catch (err) {
+    sendSafe500(res, err, 'Staff presence update failed');
+  }
+});
+
+app.post('/api/invoices/void', async (req, res) => {
+  try {
+    const code = sanitizeTenantStoreCode(req);
+    if (!code) {
+      return res.status(400).json({ success: false, error: 'Valid storeCode is required.' });
+    }
+    const auth = guardRoute(req, res, {
+      targetStoreCode: code,
+      requiredPermission: 'void_invoice'
+    });
+    if (!auth) return;
+
+    const body = req.body || {};
+    const orderObj = (body.order && typeof body.order === 'object' && !Array.isArray(body.order)) ? body.order : {};
+    const staffClaims = auth.staff || null;
+    const verifiedVoidedById = String(staffClaims?.staffId || body.voidedByStaffId || orderObj.void_audit?.voided_by_staff_id || auth.user?.uid || 'admin');
+    const verifiedVoidedByName = String(staffClaims?.staffName || body.voidedBy || orderObj.void_audit?.voided_by_name || auth.user?.email || auth.role);
+    const verifiedApprovedById = String(staffClaims?.approvedById || staffClaims?.staffId || body.approvedById || body.void_audit?.approvedById || orderObj.void_audit?.approvedById || auth.user?.uid || 'admin');
+    const verifiedApprovedByName = String(staffClaims?.approvedByName || staffClaims?.staffName || body.approvedByName || body.void_audit?.approvedByName || orderObj.void_audit?.approvedByName || verifiedVoidedByName);
+    const verifiedApprovedByRole = String(staffClaims?.approvedByRole || auth.role || 'Admin');
+
+    const voidPayload = {
+      invoiceId: body.invoiceId || body.id || body.billNo || orderObj.id || orderObj.billNo,
+      voidReason: body.voidReason || body.void_reason || body.void_audit?.void_reason || orderObj.void_reason || orderObj.void_audit?.void_reason,
+      voidedAt: body.voidedAt || body.voided_at || orderObj.voided_at || new Date().toISOString(),
+      voidedByStaffId: verifiedVoidedById,
+      voidedBy: verifiedVoidedByName,
+      approvedById: verifiedApprovedById,
+      approvedByName: verifiedApprovedByName,
+      approvedByRole: verifiedApprovedByRole
+    };
+
+    const result = await voidInvoiceWithAuditInFirestore(code, voidPayload);
+    return res.status(result.success ? 200 : (result.status >= 400 ? result.status : 502)).json(result);
+  } catch (err) {
+    sendSafe500(res, err, 'Invoice void failed');
+  }
+});
+
 // Mints a 1-hour RS256 Firebase Auth Custom Token for authenticated shop sessions (enables live onSnapshot)
 app.all('/api/auth/firebase-token', (req, res) => {
   if (req.method !== 'GET' && req.method !== 'POST') {
     return res.status(405).json({ success: false, error: 'Method not allowed' });
   }
-  if (req.query && req.query.token) {
+  if ((req.query && (req.query.token || req.query.authToken)) || (req.query && req.query.staffToken)) {
     return res.status(401).json({ success: false, error: 'Query-string bearer tokens are not permitted on this endpoint.' });
   }
   const requestedCode = sanitizeTenantStoreCode(req) || undefined;
-  const auth = checkTenantAuth(req, res, requestedCode, false);
+  const auth = checkTenantAuth(req, res, requestedCode, false, { allowQueryToken: false, allowBodyToken: false });
   if (!auth.authorized) {
     return res.status(auth.status || 401).json({ success: false, error: auth.error || 'Unauthorized' });
   }
@@ -1814,17 +2094,53 @@ app.all('/api/auth/firebase-token', (req, res) => {
   if (!authUser.role) {
     return res.status(403).json({ success: false, error: 'Authenticated role claim is required to issue a Firebase token.' });
   }
+
+  const staffTokenHeader = String(req.headers['x-staff-token'] || '').trim();
+  let effectiveRole;
+  let staffId = '';
+  let authScope = '';
+
+  if (staffTokenHeader) {
+    const staffCheck = verifyStaffSessionToken(staffTokenHeader, targetStore);
+    if (!staffCheck.valid) {
+      res.setHeader('x-staff-token-invalid', '1');
+      return res.status(401).json({
+        success: false,
+        staffTokenInvalid: true,
+        error: staffCheck.error || 'Staff session token is invalid or expired.'
+      });
+    }
+    effectiveRole = minRoleByRank(staffCheck.role, authUser.role);
+    staffId = String(staffCheck.payload?.staffId || '').trim();
+    authScope = staffCheck.payload?.elevatedVoid
+      ? 'elevated_void'
+      : (staffCheck.payload?.elevatedMenu ? 'elevated_menu' : 'staff');
+  } else {
+    const callerNormRole = normalizeBackendRole(authUser.role);
+    if (callerNormRole === 'Owner' || callerNormRole === 'Admin' || callerNormRole === 'SuperAdmin') {
+      effectiveRole = 'staff_gate';
+      authScope = 'gate';
+    } else {
+      effectiveRole = authUser.role;
+    }
+  }
+
   const rsToken = createFirebaseCustomToken({
     uid: authUser.uid,
     email: authUser.email || '',
     storeCode: targetStore,
-    role: authUser.role
+    role: effectiveRole,
+    ...(staffId ? { staffId } : {}),
+    ...(authScope ? { authScope } : {})
   });
   return res.json({
     success: true,
     firebaseAuthReady: Boolean(rsToken),
     customToken: rsToken || null,
-    storeCode: targetStore
+    storeCode: targetStore,
+    role: String(effectiveRole).toLowerCase(),
+    ...(staffId ? { staffId } : {}),
+    ...(authScope ? { authScope } : {})
   });
 });
 
@@ -1832,8 +2148,15 @@ app.all('/api/auth/firebase-token', (req, res) => {
 app.post(['/api/auth/signup', '/api/auth/register'], async (req, res) => {
   try {
     if (!enforceIpRateLimit(req, res, 'signup_req', 20, 600, 'Too many signup attempts from this connection. Please wait 10 minutes.')) return;
-    const normEmail = normalizeEmail(req.body?.email || '');
-    const provisionalStoreCode = generateStoreCode(req.body?.shopName, normEmail);
+    const body = req.body || {};
+    const normEmail = normalizeEmail(body.email || '');
+    if (body.adminPin !== undefined && body.adminPin !== null && String(body.adminPin).trim() !== '') {
+      const cleanPin = String(body.adminPin).trim();
+      if (!/^\d{4}$/.test(cleanPin) || isTrivialPinServer(cleanPin)) {
+        return res.status(400).json({ success: false, error: 'Admin PIN must be 4 non-trivial numeric digits (cannot be 1234, 0000, 1111, 4321).' });
+      }
+    }
+    const provisionalStoreCode = generateStoreCode(body.shopName, normEmail);
     if (normEmail && provisionalStoreCode) {
       let existingTargetShop = null;
       let lookupThrew = false;
@@ -1859,8 +2182,35 @@ app.post(['/api/auth/signup', '/api/auth/register'], async (req, res) => {
         }
       }
     }
-    const result = registerUser(req.body || {});
-    res.status(result.status).json(result.data);
+
+    let otpPreVerified = false;
+    if (body.otp !== undefined && body.otp !== null && String(body.otp).trim() !== '') {
+      if (
+        isValidEmail(normEmail) &&
+        body.firstName && typeof body.firstName === 'string' && body.firstName.trim() &&
+        body.shopName && typeof body.shopName === 'string' && body.shopName.trim() &&
+        body.password && typeof body.password === 'string' && body.password.length >= 6 &&
+        (body.confirmPassword === undefined || body.confirmPassword === body.password) &&
+        !hasAuthUser(normEmail)
+      ) {
+        const otpCheck = await verifyAndConsumeOtpRecordAsync({
+          email: normEmail,
+          otp: body.otp,
+          expectedPurpose: 'signup',
+          otpTicket: body.otpTicket || null
+        });
+        if (!otpCheck.ok) {
+          return res.status(otpCheck.status || 400).json({
+            success: false,
+            error: otpCheck.error || 'Invalid or expired email verification code'
+          });
+        }
+        otpPreVerified = true;
+      }
+    }
+
+    const result = registerUser(otpPreVerified ? { ...body, otp: undefined, otpTicket: undefined } : body);
+    res.status(result.status).json(stripCredentialsFromStorePayload(result.data));
   } catch (err) {
     sendSafe500(res, err, 'Failed to create account');
   }
@@ -1875,7 +2225,7 @@ app.post(['/api/auth/login', '/api/auth/login-password'], async (req, res) => {
       try {
         const cloudShop = await getStoreFromFirestoreREST(result.data.storeCode).catch(() => null);
         if (cloudShop && cloudShop.success) {
-          result.data.shop = {
+          result.data.shop = stripCredentialsFromStorePayload({
             ...(result.data.shop || {}),
             storeCode: result.data.storeCode,
             name: (cloudShop.profile?.name && cloudShop.profile.name !== 'My Cafe' && cloudShop.profile.name !== 'billnaw')
@@ -1889,11 +2239,11 @@ app.post(['/api/auth/login', '/api/auth/login-password'], async (req, res) => {
             categories: Array.isArray(cloudShop.categories) && cloudShop.categories.length > 0 ? cloudShop.categories : result.data.shop?.categories,
             deletedMenuIds: Array.isArray(cloudShop.deletedMenuIds) ? cloudShop.deletedMenuIds : [],
             deletedMenuNames: Array.isArray(cloudShop.deletedMenuNames) ? cloudShop.deletedMenuNames : []
-          };
+          });
         }
       } catch (_) {}
     }
-    res.status(result.status).json(result.data);
+    res.status(result.status).json(stripCredentialsFromStorePayload(result.data));
   } catch (err) {
     sendSafe500(res, err, 'Failed to authenticate');
   }
@@ -1908,7 +2258,7 @@ app.all('/api/auth/session', (req, res) => {
     const authHeader = req.headers.authorization;
     const token = authHeader || req.headers['x-session-token'] || req.query.token || req.body?.token;
     const result = verifySession(token);
-    res.status(result.status).json(result.data);
+    res.status(result.status).json(stripCredentialsFromStorePayload(result.data));
   } catch (err) {
     sendSafe500(res, err, 'Failed to verify session');
   }
@@ -1975,16 +2325,35 @@ app.post('/api/auth/staff-token', async (req, res) => {
       }
     }
 
+    const callerStaffToken = String(req.headers['x-staff-token'] || '').trim();
     const issued = issueStaffSessionTokenForStore({
       authResult: auth,
       storeState,
       pin,
       staffId,
       elevateMenu: Boolean(elevateMenu),
-      elevateVoid: Boolean(elevateVoid)
+      elevateVoid: Boolean(elevateVoid),
+      callerStaffToken
     });
     if (!issued.ok) {
-      return res.status(issued.status || 401).json({ success: false, error: issued.error });
+      if (issued.staffTokenInvalid) {
+        res.setHeader('x-staff-token-invalid', '1');
+      }
+      return res.status(issued.status || 401).json({
+        success: false,
+        ...(issued.staffTokenInvalid ? { staffTokenInvalid: true } : {}),
+        ...(issued.adminPinSetupRequired ? { adminPinSetupRequired: true } : {}),
+        error: issued.error
+      });
+    }
+    if (issued.requiresFirstLoginPinChange === true) {
+      return res.status(200).json({
+        success: true,
+        requiresFirstLoginPinChange: true,
+        staffToken: null,
+        staff: issued.staff,
+        expiresIn: null
+      });
     }
     return res.status(200).json({
       success: true,
@@ -1992,7 +2361,8 @@ app.post('/api/auth/staff-token', async (req, res) => {
       staff: issued.staff,
       expiresIn: issued.expiresIn,
       elevatedMenu: Boolean(issued.elevatedMenu),
-      elevatedVoid: Boolean(issued.elevatedVoid)
+      elevatedVoid: Boolean(issued.elevatedVoid),
+      ...(issued.approvedBy ? { approvedBy: issued.approvedBy } : {})
     });
   } catch (err) {
     sendSafe500(res, err, 'Failed to issue staff session token');
@@ -2066,9 +2436,6 @@ app.post('/api/auth/staff-first-login-pin', async (req, res) => {
     return res.status(200).json({
       success: true,
       staffToken: result.staffToken,
-      pinSalt: result.pinSalt,
-      pinHash: result.pinHash,
-      adminPinHash: result.adminPinHash,
       staff: result.staff,
       expiresIn: result.expiresIn
     });
@@ -2742,14 +3109,36 @@ app.post('/api/subscription/manage', async (req, res) => {
   }
 });
 
-app.get('/api/subscription/features', (req, res) => {
+app.get('/api/subscription/features', async (req, res) => {
   try {
+    let resolvedValidUntil = null;
+    try {
+      const storeCode = sanitizeTenantStoreCode(req) || '';
+      const rawEmail = req.query?.email || req.query?.shopEmail || req.headers['x-shop-email'] || '';
+      const cleanEmail = rawEmail ? normalizeEmail(rawEmail) : '';
+      const authHeader = req.headers.authorization || req.headers['x-auth-token'] || req.headers['x-session-token'] || '';
+      let lookupStore = storeCode;
+      let lookupEmail = cleanEmail;
+      if (authHeader) {
+        const authCheck = verifyTenantAuthorization({ token: String(authHeader), targetStoreCode: storeCode || null, allowGracefulMigration: false });
+        if (authCheck.authorized) {
+          lookupStore = lookupStore || authCheck.storeCode || '';
+          lookupEmail = lookupEmail || normalizeEmail(authCheck.user?.email || '');
+        }
+      }
+      if (lookupStore || (lookupEmail && isValidEmail(lookupEmail))) {
+        const sub = await getShopSubscription(lookupStore, lookupEmail).catch(() => null);
+        if (sub && sub.validUntil) {
+          resolvedValidUntil = sub.validUntil;
+        }
+      }
+    } catch (_) {}
     res.json({
       success: true,
       plan: 'Pro Plan',
       tier: 'pro',
       status: 'active',
-      validUntil: '2026-12-31',
+      validUntil: resolvedValidUntil,
       features: {
         culinaryBatchEngine: true,
         aiMenuOcr: true,
@@ -3309,6 +3698,95 @@ function escapeCsvCell(val) {
   return `"${formulaSafe.replace(/"/g, '""')}"`;
 }
 
+function _sanitizePdfAscii(val, maxLen = 120) {
+  return String(val ?? '')
+    .replace(/\u20B9/g, 'Rs.')
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function _escapePdfLiteral(str) {
+  return String(str || '').replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+}
+
+function buildMinimalStatementPdfBuffer({ storeCode, start, end, transactions }) {
+  const safeStore = _sanitizePdfAscii(storeCode || 'STORE', 48);
+  const startDay = _sanitizePdfAscii(String(start || '').slice(0, 10), 16);
+  const endDay = _sanitizePdfAscii(String(end || '').slice(0, 10), 16);
+  const rows = Array.isArray(transactions) ? transactions : [];
+  let sumGross = 0;
+  let sumTax = 0;
+  let sumNet = 0;
+  for (const tx of rows) {
+    sumGross += Number(tx?.grossTotal ?? tx?.subtotal ?? tx?.total ?? tx?.amount ?? 0) || 0;
+    sumTax += Number(tx?.tax ?? tx?.gst ?? 0) || 0;
+    sumNet += Number(tx?.total ?? tx?.amount ?? 0) || 0;
+  }
+
+  const lines = [
+    `Billnaw POS Statement - ${safeStore}`,
+    `Period: ${startDay} to ${endDay}`,
+    `Records: ${rows.length} | Gross: Rs.${sumGross.toFixed(2)} | Tax: Rs.${sumTax.toFixed(2)} | Net: Rs.${sumNet.toFixed(2)}`,
+    '--------------------------------------------------------------------------',
+    'Date       | Bill No        | Mode    | Customer         | Net (Rs)'
+  ];
+  for (const tx of rows) {
+    const dt = _sanitizePdfAscii(String(tx.date || tx.createdAt || tx.created_at || tx.settled_at || '').slice(0, 10), 10).padEnd(10, ' ');
+    const bill = _sanitizePdfAscii(tx.billNo || tx.invoiceNo || tx.id || '-', 14).padEnd(14, ' ');
+    const mode = _sanitizePdfAscii(tx.paymentMode || tx.paymentMethod || 'Cash', 7).padEnd(7, ' ');
+    const cust = _sanitizePdfAscii(tx.customerName || tx.customer?.name || 'Walk-in', 16).padEnd(16, ' ');
+    const net = (Number(tx.total ?? tx.amount ?? 0) || 0).toFixed(2);
+    lines.push(`${dt} | ${bill} | ${mode} | ${cust} | ${net}`);
+  }
+
+  const LINES_PER_PAGE = 44;
+  const pageChunks = [];
+  for (let i = 0; i < lines.length; i += LINES_PER_PAGE) {
+    pageChunks.push(lines.slice(i, i + LINES_PER_PAGE));
+  }
+  if (pageChunks.length === 0) pageChunks.push(['Billnaw POS Statement (No records)']);
+
+  const objects = [];
+  const pageObjNums = pageChunks.map((_, idx) => 4 + idx * 2);
+  objects.push(`1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n`);
+  objects.push(`2 0 obj\n<< /Type /Pages /Kids [${pageObjNums.map(n => `${n} 0 R`).join(' ')}] /Count ${pageObjNums.length} >>\nendobj\n`);
+  objects.push(`3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n`);
+
+  pageChunks.forEach((chunk, idx) => {
+    const pageNum = 4 + idx * 2;
+    const contentNum = 5 + idx * 2;
+    const streamParts = ['BT', '/F1 10 Tf', '40 760 Td', '15 TL'];
+    chunk.forEach((line, lineIdx) => {
+      const esc = _escapePdfLiteral(line);
+      streamParts.push(lineIdx === 0 ? `(${esc}) Tj` : `T* (${esc}) Tj`);
+    });
+    streamParts.push('ET');
+    const streamStr = streamParts.join('\n') + '\n';
+    const streamLen = Buffer.byteLength(streamStr, 'latin1');
+    objects.push(`${pageNum} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentNum} 0 R >>\nendobj\n`);
+    objects.push(`${contentNum} 0 obj\n<< /Length ${streamLen} >>\nstream\n${streamStr}endstream\nendobj\n`);
+  });
+
+  const chunks = ['%PDF-1.4\n'];
+  let offset = Buffer.byteLength(chunks[0], 'latin1');
+  const offsets = [0];
+  for (const objStr of objects) {
+    offsets.push(offset);
+    chunks.push(objStr);
+    offset += Buffer.byteLength(objStr, 'latin1');
+  }
+  const xrefStart = offset;
+  let xref = `xref\n0 ${offsets.length}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i++) {
+    xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  const trailer = `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+  chunks.push(xref, trailer);
+  return Buffer.from(chunks.join(''), 'latin1');
+}
+
 // Offloaded Analytical Reports Generation Endpoint (Requirement R3)
 app.post('/api/reports/generate-statement', async (req, res) => {
   try {
@@ -3328,7 +3806,14 @@ app.post('/api/reports/generate-statement', async (req, res) => {
 
     pruneExpiredReportTokens();
 
-    const { startDate, endDate, format = 'csv', transactions } = req.body || {};
+    const { startDate, endDate, format, transactions } = req.body || {};
+    const fmt = (format === undefined || format === null || String(format).trim() === '')
+      ? 'csv'
+      : String(format).trim().toLowerCase();
+    if (!['csv', 'pdf'].includes(fmt)) {
+      return res.status(400).json({ success: false, error: "Invalid format. Supported formats: 'csv', 'pdf'." });
+    }
+
     const startMs = startDate ? Date.parse(startDate) : (Date.now() - 30 * 86400000);
     const parseEndMs = (val) => {
       if (!val) return Date.now();
@@ -3383,34 +3868,43 @@ app.post('/api/reports/generate-statement', async (req, res) => {
       }
     } catch (_) {}
 
-    const safeFormat = format === 'pdf' ? 'pdf' : 'csv';
+    const safeFormat = fmt;
     const token = crypto.randomBytes(32).toString('hex');
     const safeStoreSlug = code.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
     const filename = `statement_${safeStoreSlug}_${start.slice(0, 10)}_to_${end.slice(0, 10)}.${safeFormat}`;
     const filePath = path.join(uploadsReportsDir, `${token}_${filename}`);
 
-    const header = 'Date,Bill No,Table,Customer,Items,Payment Mode,Gross (Rs),Tax (Rs),Net Total (Rs),Status';
-    const rows = [header];
-    for (const tx of collected) {
-      const itemsStr = Array.isArray(tx.items)
-        ? tx.items.map(i => `${i.name || 'Item'} (x${i.qty || i.quantity || 1})`).join('; ')
-        : String(tx.items || '');
-      rows.push([
-        escapeCsvCell(String(tx.date || tx.createdAt || tx.created_at || tx.settled_at || '').slice(0, 10)),
-        escapeCsvCell(tx.billNo || tx.invoiceNo || tx.id || ''),
-        escapeCsvCell(tx.table || tx.tableName || 'Counter'),
-        escapeCsvCell(tx.customerName || tx.customer?.name || 'Walk-in'),
-        escapeCsvCell(itemsStr),
-        escapeCsvCell(tx.paymentMode || tx.paymentMethod || 'Cash'),
-        escapeCsvCell(Number(tx.grossTotal ?? tx.subtotal ?? tx.total ?? tx.amount ?? 0).toFixed(2)),
-        escapeCsvCell(Number(tx.tax ?? tx.gst ?? 0).toFixed(2)),
-        escapeCsvCell(Number(tx.total ?? tx.amount ?? 0).toFixed(2)),
-        escapeCsvCell(String(tx.status || 'SETTLED').toUpperCase())
-      ].join(','));
+    if (safeFormat === 'pdf') {
+      const pdfBuffer = buildMinimalStatementPdfBuffer({
+        storeCode: code,
+        start,
+        end,
+        transactions: collected
+      });
+      await fs.promises.writeFile(filePath, pdfBuffer);
+    } else {
+      const header = 'Date,Bill No,Table,Customer,Items,Payment Mode,Gross (Rs),Tax (Rs),Net Total (Rs),Status';
+      const rows = [header];
+      for (const tx of collected) {
+        const itemsStr = Array.isArray(tx.items)
+          ? tx.items.map(i => `${i.name || 'Item'} (x${i.qty || i.quantity || 1})`).join('; ')
+          : String(tx.items || '');
+        rows.push([
+          escapeCsvCell(String(tx.date || tx.createdAt || tx.created_at || tx.settled_at || '').slice(0, 10)),
+          escapeCsvCell(tx.billNo || tx.invoiceNo || tx.id || ''),
+          escapeCsvCell(tx.table || tx.tableName || 'Counter'),
+          escapeCsvCell(tx.customerName || tx.customer?.name || 'Walk-in'),
+          escapeCsvCell(itemsStr),
+          escapeCsvCell(tx.paymentMode || tx.paymentMethod || 'Cash'),
+          escapeCsvCell(Number(tx.grossTotal ?? tx.subtotal ?? tx.total ?? tx.amount ?? 0).toFixed(2)),
+          escapeCsvCell(Number(tx.tax ?? tx.gst ?? 0).toFixed(2)),
+          escapeCsvCell(Number(tx.total ?? tx.amount ?? 0).toFixed(2)),
+          escapeCsvCell(String(tx.status || 'SETTLED').toUpperCase())
+        ].join(','));
+      }
+      const csvContent = rows.join('\n');
+      await fs.promises.writeFile(filePath, csvContent, 'utf8');
     }
-
-    const csvContent = rows.join('\n');
-    await fs.promises.writeFile(filePath, csvContent, 'utf8');
 
     const expiresAtMs = Date.now() + 15 * 60 * 1000;
     reportTokens.set(token, {
@@ -3425,6 +3919,7 @@ app.post('/api/reports/generate-statement', async (req, res) => {
     res.json({
       success: true,
       token,
+      format: safeFormat,
       downloadUrl: `/api/reports/download/${token}?filename=${encodeURIComponent(filename)}`,
       filename,
       totalRecords: collected.length,
@@ -3487,12 +3982,14 @@ app.get('/api/reports/download/:token', (req, res) => {
     const safeFilename = `${safeStem}${ext}`;
 
     res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
-    res.setHeader('Content-Type', info.format === 'pdf' ? 'application/pdf' : 'text/csv');
+    res.setHeader('Content-Type', info.format === 'pdf' ? 'application/pdf' : 'text/csv; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
 
     if (fs.existsSync(resolvedFile)) {
       const stream = fs.createReadStream(resolvedFile);
       stream.pipe(res);
+    } else if (info.format === 'pdf') {
+      res.send(buildMinimalStatementPdfBuffer({ storeCode: info.storeCode, start: '', end: '', transactions: [] }));
     } else {
       res.send('Date,Bill No,Table,Customer,Items,Payment Mode,Gross (Rs),Tax (Rs),Net Total (Rs),Status\n');
     }
@@ -3609,7 +4106,6 @@ function validateProductionStartupConfig() {
   }
 }
 
-let serverInstance = null;
 if (process.env.NODE_ENV !== 'test') {
   validateProductionStartupConfig();
   serverInstance = app.listen(CONFIG.port, CONFIG.host, () => {
@@ -3634,16 +4130,30 @@ if (process.env.NODE_ENV !== 'test') {
       process.exit(1);
     }, 8500);
     if (typeof forceTimer.unref === 'function') forceTimer.unref();
+    const flushAndExit = async () => {
+      let flushTimeout = null;
+      try {
+        await Promise.race([
+          flushAuthStoreWrites(),
+          new Promise((resolve) => {
+            flushTimeout = setTimeout(resolve, 5000);
+            if (typeof flushTimeout.unref === 'function') flushTimeout.unref();
+          })
+        ]);
+      } catch (_) {}
+      if (flushTimeout) clearTimeout(flushTimeout);
+      clearTimeout(forceTimer);
+      process.exit(0);
+    };
     if (serverInstance) {
       serverInstance.close(() => {
-        clearTimeout(forceTimer);
-        process.exit(0);
+        flushAndExit();
       });
       if (typeof serverInstance.closeIdleConnections === 'function') {
         serverInstance.closeIdleConnections();
       }
     } else {
-      process.exit(0);
+      flushAndExit();
     }
   };
   process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

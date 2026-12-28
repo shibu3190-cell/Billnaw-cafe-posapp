@@ -12,11 +12,22 @@ service cloud.firestore {
     }
 
     function hasVerifiedEmail() {
-      return 'email' in request.auth.token &&
-             request.auth.token.email is string &&
-             request.auth.token.email.size() > 0 &&
-             'email_verified' in request.auth.token &&
-             request.auth.token.email_verified == true;
+      return ('email' in request.auth.token &&
+              request.auth.token.email is string &&
+              request.auth.token.email.size() > 0 &&
+              'email_verified' in request.auth.token &&
+              request.auth.token.email_verified == true) ||
+             ('shopEmail' in request.auth.token &&
+              request.auth.token.shopEmail is string &&
+              request.auth.token.shopEmail.size() > 0 &&
+              'isOwner' in request.auth.token &&
+              request.auth.token.isOwner == true);
+    }
+
+    function effectiveAuthEmail() {
+      return ('email' in request.auth.token && request.auth.token.email is string && request.auth.token.email.size() > 0)
+        ? request.auth.token.email
+        : (('shopEmail' in request.auth.token && request.auth.token.shopEmail is string) ? request.auth.token.shopEmail : '');
     }
 
     function matchesTenantId(tenantId) {
@@ -39,7 +50,7 @@ service cloud.firestore {
              'ownerEmail' in resource.data &&
              resource.data.ownerEmail is string &&
              resource.data.ownerEmail.size() > 0 &&
-             resource.data.ownerEmail.lower() == request.auth.token.email.lower();
+             resource.data.ownerEmail.lower() == effectiveAuthEmail().lower();
     }
 
     function matchesCreateOwnerEmail() {
@@ -49,24 +60,25 @@ service cloud.firestore {
              'ownerEmail' in request.resource.data &&
              request.resource.data.ownerEmail is string &&
              request.resource.data.ownerEmail.size() > 0 &&
-             request.resource.data.ownerEmail.lower() == request.auth.token.email.lower();
+             request.resource.data.ownerEmail.lower() == effectiveAuthEmail().lower();
     }
 
     function preservesOwnerEmailOnUpdate() {
       return ('ownerEmail' in resource.data && resource.data.ownerEmail is string && resource.data.ownerEmail.size() > 0)
         ? ('ownerEmail' in request.resource.data && request.resource.data.ownerEmail is string && request.resource.data.ownerEmail.lower() == resource.data.ownerEmail.lower())
         : (!('ownerEmail' in request.resource.data) ||
-           (hasVerifiedEmail() && request.resource.data.ownerEmail is string && request.resource.data.ownerEmail.lower() == request.auth.token.email.lower()) ||
+           (hasVerifiedEmail() && request.resource.data.ownerEmail is string && request.resource.data.ownerEmail.lower() == effectiveAuthEmail().lower()) ||
            ('isOwner' in request.auth.token && request.auth.token.isOwner == true) ||
            ('role' in request.auth.token && request.auth.token.role is string && request.auth.token.role == 'owner'));
     }
 
     function docMatchesVerifiedOwnerEmail(docPath) {
-      return exists(docPath) &&
+      return hasVerifiedEmail() &&
+             exists(docPath) &&
              'ownerEmail' in get(docPath).data &&
              get(docPath).data.ownerEmail is string &&
              get(docPath).data.ownerEmail.size() > 0 &&
-             get(docPath).data.ownerEmail.lower() == request.auth.token.email.lower();
+             get(docPath).data.ownerEmail.lower() == effectiveAuthEmail().lower();
     }
 
     function matchesSiblingOrMissing(tenantId) {
@@ -219,7 +231,7 @@ service cloud.firestore {
         allow delete: if false;
         
         // CANCEL / VOID MUTATION AUDIT (Financial & identity fields strictly locked)
-        allow update: if isTenantStaff(cafeId) &&
+        allow update: if isTenantAdmin(cafeId) &&
           isWithin30DayEditWindow() &&
           (resource.data.status == 'PAID' || resource.data.status == 'SETTLED') &&
           request.resource.data.status == 'VOID' &&
@@ -264,17 +276,17 @@ service cloud.firestore {
       // DEVICE PAIRING & AUTHORIZATION
       match /devices/{deviceId} {
         allow read: if isTenantStaff(cafeId);
-        allow write: if isTenantStaff(cafeId);
+        allow create, update, delete: if isTenantAdmin(cafeId);
       }
 
       // LIVE STAFF SESSIONS & PRESENCE
       match /sessions/{sessionId} {
         allow read: if isTenantStaff(cafeId);
-        allow write: if isTenantStaff(cafeId);
+        allow create, update, delete: if isTenantAdmin(cafeId);
       }
       match /staffSessions/{staffId} {
         allow read: if isTenantStaff(cafeId);
-        allow write: if isTenantStaff(cafeId);
+        allow create, update, delete: if isTenantAdmin(cafeId);
       }
 
       // DISTRIBUTED CLOUD PRINT RELAY (CamelCase alias)
@@ -307,11 +319,11 @@ service cloud.firestore {
       match /inventory_stock/{docId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
       match /customers/{customerId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
       match /khata_payments/{paymentId} { allow read, create: if isTenantStaff(cafeId); allow update, delete: if false; }
-      match /expenses/{expenseId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
+      match /expenses/{expenseId} { allow read: if isTenantStaff(cafeId); allow create, update, delete: if isTenantAdmin(cafeId); }
       match /settings/{settingId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantAdmin(cafeId); }
       match /counters/{counterId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
       match /khata/{khataId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
-      match /history/{historyId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
+      match /history/{historyId} { allow read: if isTenantStaff(cafeId); allow create, update, delete: if isTenantAdmin(cafeId); }
       match /raw_materials/{matId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
       match /recipes/{recipeId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantAdmin(cafeId); }
       match /stock_logs/{logId} { allow read, create: if isTenantStaff(cafeId); allow update, delete: if false; }
@@ -319,7 +331,8 @@ service cloud.firestore {
       match /reports/{reportId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantAdmin(cafeId); }
       match /daily_summaries/{summaryId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantAdmin(cafeId); }
       match /marketing_logs/{logId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantAdmin(cafeId); }
-      match /quota/{quotaId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantAdmin(cafeId); }
+      match /quota/{quotaId} { allow read: if isTenantAdmin(cafeId); allow write: if false; }
+      match /private/{docId} { allow read, write: if false; }
     }
 
     // Aligned Dual-Path Backward-Compatibility Paths (/shops/{shopId})
@@ -340,7 +353,7 @@ service cloud.firestore {
         allow read: if isTenantStaff(shopId);
         allow create: if isTenantStaff(shopId) && isValidInvoiceCreate();
         allow delete: if false;
-        allow update: if isTenantStaff(shopId) &&
+        allow update: if isTenantAdmin(shopId) &&
           isWithin30DayEditWindow() &&
           (resource.data.status == 'PAID' || resource.data.status == 'SETTLED') &&
           request.resource.data.status == 'VOID' &&
@@ -384,17 +397,17 @@ service cloud.firestore {
       // DEVICE PAIRING & AUTHORIZATION
       match /devices/{deviceId} {
         allow read: if isTenantStaff(shopId);
-        allow write: if isTenantStaff(shopId);
+        allow create, update, delete: if isTenantAdmin(shopId);
       }
 
       // LIVE STAFF SESSIONS & PRESENCE
       match /sessions/{sessionId} {
         allow read: if isTenantStaff(shopId);
-        allow write: if isTenantStaff(shopId);
+        allow create, update, delete: if isTenantAdmin(shopId);
       }
       match /staffSessions/{staffId} {
         allow read: if isTenantStaff(shopId);
-        allow write: if isTenantStaff(shopId);
+        allow create, update, delete: if isTenantAdmin(shopId);
       }
 
       // DISTRIBUTED CLOUD PRINT RELAY (CamelCase alias)
@@ -427,11 +440,11 @@ service cloud.firestore {
       match /inventory_stock/{docId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
       match /customers/{customerId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
       match /khata_payments/{paymentId} { allow read, create: if isTenantStaff(shopId); allow update, delete: if false; }
-      match /expenses/{expenseId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
+      match /expenses/{expenseId} { allow read: if isTenantStaff(shopId); allow create, update, delete: if isTenantAdmin(shopId); }
       match /settings/{settingId} { allow read: if isTenantStaff(shopId); allow write: if isTenantAdmin(shopId); }
       match /counters/{counterId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
       match /khata/{khataId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
-      match /history/{historyId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
+      match /history/{historyId} { allow read: if isTenantStaff(shopId); allow create, update, delete: if isTenantAdmin(shopId); }
       match /raw_materials/{matId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
       match /recipes/{recipeId} { allow read: if isTenantStaff(shopId); allow write: if isTenantAdmin(shopId); }
       match /stock_logs/{logId} { allow read, create: if isTenantStaff(shopId); allow update, delete: if false; }
@@ -439,7 +452,8 @@ service cloud.firestore {
       match /reports/{reportId} { allow read: if isTenantStaff(shopId); allow write: if isTenantAdmin(shopId); }
       match /daily_summaries/{summaryId} { allow read: if isTenantStaff(shopId); allow write: if isTenantAdmin(shopId); }
       match /marketing_logs/{logId} { allow read: if isTenantStaff(shopId); allow write: if isTenantAdmin(shopId); }
-      match /quota/{quotaId} { allow read: if isTenantStaff(shopId); allow write: if isTenantAdmin(shopId); }
+      match /quota/{quotaId} { allow read: if isTenantAdmin(shopId); allow write: if false; }
+      match /private/{docId} { allow read, write: if false; }
     }
 
     // Legacy Client Collection (/clients/{clientId}) — Replicated explicit subcollections, zero wildcards
@@ -462,7 +476,7 @@ service cloud.firestore {
         allow read: if isTenantStaff(clientId);
         allow create: if isTenantStaff(clientId) && isValidInvoiceCreate();
         allow delete: if false;
-        allow update: if isTenantStaff(clientId) &&
+        allow update: if isTenantAdmin(clientId) &&
           isWithin30DayEditWindow() &&
           (resource.data.status == 'PAID' || resource.data.status == 'SETTLED') &&
           request.resource.data.status == 'VOID' &&
@@ -506,17 +520,17 @@ service cloud.firestore {
       // DEVICE PAIRING & AUTHORIZATION
       match /devices/{deviceId} {
         allow read: if isTenantStaff(clientId);
-        allow write: if isTenantStaff(clientId);
+        allow create, update, delete: if isTenantAdmin(clientId);
       }
 
       // LIVE STAFF SESSIONS & PRESENCE
       match /sessions/{sessionId} {
         allow read: if isTenantStaff(clientId);
-        allow write: if isTenantStaff(clientId);
+        allow create, update, delete: if isTenantAdmin(clientId);
       }
       match /staffSessions/{staffId} {
         allow read: if isTenantStaff(clientId);
-        allow write: if isTenantStaff(clientId);
+        allow create, update, delete: if isTenantAdmin(clientId);
       }
 
       // DISTRIBUTED CLOUD PRINT RELAY (CamelCase alias)
@@ -549,11 +563,11 @@ service cloud.firestore {
       match /inventory_stock/{docId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }
       match /customers/{customerId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }
       match /khata_payments/{paymentId} { allow read, create: if isTenantStaff(clientId); allow update, delete: if false; }
-      match /expenses/{expenseId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }
+      match /expenses/{expenseId} { allow read: if isTenantStaff(clientId); allow create, update, delete: if isTenantAdmin(clientId); }
       match /settings/{settingId} { allow read: if isTenantStaff(clientId); allow write: if isTenantAdmin(clientId); }
       match /counters/{counterId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }
       match /khata/{khataId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }
-      match /history/{historyId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }
+      match /history/{historyId} { allow read: if isTenantStaff(clientId); allow create, update, delete: if isTenantAdmin(clientId); }
       match /raw_materials/{matId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }
       match /recipes/{recipeId} { allow read: if isTenantStaff(clientId); allow write: if isTenantAdmin(clientId); }
       match /stock_logs/{logId} { allow read, create: if isTenantStaff(clientId); allow update, delete: if false; }
@@ -561,7 +575,8 @@ service cloud.firestore {
       match /reports/{reportId} { allow read: if isTenantStaff(clientId); allow write: if isTenantAdmin(clientId); }
       match /daily_summaries/{summaryId} { allow read: if isTenantStaff(clientId); allow write: if isTenantAdmin(clientId); }
       match /marketing_logs/{logId} { allow read: if isTenantStaff(clientId); allow write: if isTenantAdmin(clientId); }
-      match /quota/{quotaId} { allow read: if isTenantStaff(clientId); allow write: if isTenantAdmin(clientId); }
+      match /quota/{quotaId} { allow read: if isTenantAdmin(clientId); allow write: if false; }
+      match /private/{docId} { allow read, write: if false; }
     }
 
     // EXPLICIT DEFAULT DENY FOR ALL UNMAPPED PATHS

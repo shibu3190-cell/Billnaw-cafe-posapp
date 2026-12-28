@@ -150,9 +150,86 @@ export function getCurrentYearMonth(date = new Date()) {
   return `${yyyy}-${mm}`;
 }
 
+function _parseQuotaFirestoreDoc(doc) {
+  if (!doc || !doc.fields) return null;
+  const data = {};
+  for (const [key, valueObj] of Object.entries(doc.fields)) {
+    if ('stringValue' in valueObj) data[key] = valueObj.stringValue;
+    else if ('integerValue' in valueObj) data[key] = parseInt(valueObj.integerValue, 10);
+    else if ('doubleValue' in valueObj) data[key] = parseFloat(valueObj.doubleValue);
+    else if ('booleanValue' in valueObj) data[key] = valueObj.booleanValue;
+    else if ('nullValue' in valueObj) data[key] = null;
+  }
+  return data;
+}
+
+function _maskGeminiKey(cleanKey) {
+  return cleanKey && cleanKey.length > 0
+    ? `${cleanKey.substring(0, 7)}...${cleanKey.slice(-4)}`
+    : 'Global Server Key (Default)';
+}
+
+function _isSyntheticQuotaTestId(targetId) {
+  const isProdQuotaRuntime = Boolean((process.env.NETLIFY || process.env.K_SERVICE || process.env.K_REVISION || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
+  const idStr = String(targetId || '');
+  return Boolean(
+    !isProdQuotaRuntime && (
+      idStr.includes('TEST') ||
+      idStr.includes('ADV_') ||
+      idStr.includes('AUDITOR') ||
+      idStr.includes('BURST') ||
+      idStr.includes('EXHAUST') ||
+      idStr.includes('BYOK') ||
+      idStr.includes('PROBE') ||
+      idStr.includes('FAIL_RELEASE') ||
+      idStr.includes('MULTI_SHOP') ||
+      idStr.includes('SHOP_GUARD') ||
+      idStr.includes('SHOP_TENANT') ||
+      idStr.includes('SHOP_AUTH')
+    )
+  );
+}
+
+async function _writePrivateAiConfigAndScrubQuota(targetId, cleanKey, fsAuthHeaders) {
+  const hasCustomKey = Boolean(cleanKey && cleanKey.length > 0);
+  const keyMasked = _maskGeminiKey(cleanKey);
+  const timestamp = new Date().toISOString();
+  const privateAiUrl = `${FIRESTORE_BASE}/shops/${encodeURIComponent(targetId)}/private/ai_config?updateMask.fieldPaths=customGeminiKey&updateMask.fieldPaths=hasCustomKey&updateMask.fieldPaths=updatedAt`;
+  const scrubQuotaUrl = `${FIRESTORE_BASE}/shops/${encodeURIComponent(targetId)}/quota/menu_scans?updateMask.fieldPaths=hasCustomKey&updateMask.fieldPaths=keyMasked&updateMask.fieldPaths=customGeminiKey&updateMask.fieldPaths=updatedAt`;
+
+  await Promise.allSettled([
+    fetch(privateAiUrl, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...fsAuthHeaders },
+      body: JSON.stringify({
+        fields: {
+          customGeminiKey: { stringValue: cleanKey },
+          hasCustomKey: { booleanValue: hasCustomKey },
+          updatedAt: { stringValue: timestamp }
+        }
+      }),
+      signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined
+    }).catch(() => null),
+    fetch(scrubQuotaUrl, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...fsAuthHeaders },
+      body: JSON.stringify({
+        fields: {
+          hasCustomKey: { booleanValue: hasCustomKey },
+          keyMasked: { stringValue: keyMasked },
+          customGeminiKey: { nullValue: null },
+          updatedAt: { stringValue: timestamp }
+        }
+      }),
+      signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined
+    }).catch(() => null)
+  ]);
+}
+
 /**
  * Fetch client/shop quota document directly from Firestore REST API or memory store.
  * Checks /shops/{shopId}/quota/menu_scans, falling back to /clients/{clientId}.
+ * Reads BYOK customGeminiKey from backend-private /shops/{shopId}/private/ai_config (with one-time legacy migration).
  * Caches positive hits & confirmed dual-404 misses in bounded memory with TTL to eliminate repeat reads.
  */
 export async function getClientProfileData(clientId, { forceRefresh = false } = {}) {
@@ -170,6 +247,7 @@ export async function getClientProfileData(clientId, { forceRefresh = false } = 
   // Try subcollection /shops/{shopId}/quota/menu_scans first
   const shopQuotaUrl = `${FIRESTORE_BASE}/shops/${encodeURIComponent(targetId)}/quota/menu_scans`;
   const legacyClientUrl = `${FIRESTORE_BASE}/clients/${encodeURIComponent(targetId)}`;
+  const privateAiConfigUrl = `${FIRESTORE_BASE}/shops/${encodeURIComponent(targetId)}/private/ai_config`;
 
   let confirmedNotFoundCount = 0;
   const fsAuthHeaders = await getFirestoreAuthHeaders();
@@ -183,15 +261,43 @@ export async function getClientProfileData(clientId, { forceRefresh = false } = 
         confirmedNotFoundCount++;
       } else if (res && res.ok) {
         const doc = await res.json();
-        if (doc && doc.fields) {
-          const data = {};
-          for (const [key, valueObj] of Object.entries(doc.fields)) {
-            if ('stringValue' in valueObj) data[key] = valueObj.stringValue;
-            else if ('integerValue' in valueObj) data[key] = parseInt(valueObj.integerValue, 10);
-            else if ('doubleValue' in valueObj) data[key] = parseFloat(valueObj.doubleValue);
-            else if ('booleanValue' in valueObj) data[key] = valueObj.booleanValue;
+        const data = _parseQuotaFirestoreDoc(doc);
+        if (data) {
+          const legacyPlainKey = String(data.customGeminiKey || '').trim();
+          let privateKey = '';
+          if (data.hasCustomKey === true && !legacyPlainKey) {
+            try {
+              const aiRes = await fetch(privateAiConfigUrl, {
+                headers: { ...fsAuthHeaders },
+                signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined
+              });
+              if (aiRes && aiRes.ok) {
+                const aiDoc = await aiRes.json();
+                const aiData = _parseQuotaFirestoreDoc(aiDoc);
+                if (aiData && typeof aiData.customGeminiKey === 'string') {
+                  privateKey = aiData.customGeminiKey.trim();
+                }
+              }
+            } catch (_) {}
+          } else if (legacyPlainKey && !_isSyntheticQuotaTestId(targetId)) {
+            // One-time transparent migration from legacy /quota/menu_scans or /clients/{id} into /private/ai_config
+            _writePrivateAiConfigAndScrubQuota(targetId, legacyPlainKey, fsAuthHeaders).catch(() => null);
           }
+
           const merged = { ...memoryCached, ...data };
+          if (privateKey) {
+            merged.customGeminiKey = privateKey;
+            merged.hasCustomKey = true;
+            merged.keyMasked = _maskGeminiKey(privateKey);
+          } else if (data.hasCustomKey === false && !legacyPlainKey) {
+            merged.customGeminiKey = '';
+            merged.hasCustomKey = false;
+            merged.keyMasked = 'Global Server Key (Default)';
+          } else if (legacyPlainKey) {
+            merged.customGeminiKey = legacyPlainKey;
+            merged.hasCustomKey = true;
+            merged.keyMasked = _maskGeminiKey(legacyPlainKey);
+          }
           setBoundedMapEntry(localClientMemoryStore, targetId, merged);
           setBoundedMapEntry(quotaReadCacheMeta, targetId, { fetchedAt: Date.now(), found: true });
           return merged;
@@ -213,73 +319,127 @@ export const getShopQuotaData = getClientProfileData;
 
 /**
  * Update shop/client quota data in memory and Firestore REST API.
- * Writes to /shops/{shopId}/quota/menu_scans, /cafes/{shopId}/quota/menu_scans, and /clients/{clientId}.
+ * Isolates customGeminiKey into backend-private /shops/{shopId}/private/ai_config and
+ * NEVER writes plaintext customGeminiKey onto /shops/{shopId}/quota/menu_scans.
  */
 export async function updateClientProfileData(clientId, fieldsToUpdate) {
   const targetId = normalizeShopId(clientId);
   if (!targetId || targetId === '__proto__' || targetId === 'constructor' || targetId === 'prototype') {
     return false;
   }
+  const safeInput = (fieldsToUpdate && typeof fieldsToUpdate === 'object') ? fieldsToUpdate : {};
+  const hasKeyUpdate = Object.prototype.hasOwnProperty.call(safeInput, 'customGeminiKey') ||
+    Object.prototype.hasOwnProperty.call(safeInput, 'geminiApiKey');
+  const rawKey = Object.prototype.hasOwnProperty.call(safeInput, 'customGeminiKey')
+    ? safeInput.customGeminiKey
+    : safeInput.geminiApiKey;
+  const cleanKey = hasKeyUpdate ? String(rawKey || '').trim() : undefined;
+  const hasCustomKey = hasKeyUpdate ? Boolean(cleanKey && cleanKey.length > 0) : undefined;
+  const keyMasked = hasKeyUpdate ? _maskGeminiKey(cleanKey) : undefined;
+
+  const memoryUpdate = { ...safeInput };
+  delete memoryUpdate.geminiApiKey;
+  if (hasKeyUpdate) {
+    memoryUpdate.customGeminiKey = cleanKey;
+    memoryUpdate.hasCustomKey = hasCustomKey;
+    memoryUpdate.keyMasked = keyMasked;
+  }
+
   const existingMemory = localClientMemoryStore.get(targetId) || {};
-  setBoundedMapEntry(localClientMemoryStore, targetId, { ...existingMemory, ...fieldsToUpdate });
+  setBoundedMapEntry(localClientMemoryStore, targetId, { ...existingMemory, ...memoryUpdate });
   setBoundedMapEntry(quotaReadCacheMeta, targetId, { fetchedAt: Date.now(), found: true });
   saveQuotaStoreToDisk();
 
-  const fieldPaths = Object.keys(fieldsToUpdate);
-  if (fieldPaths.length === 0) return true;
+  const quotaFieldsToPatch = {};
+  for (const [k, v] of Object.entries(safeInput)) {
+    if (k === 'customGeminiKey' || k === 'geminiApiKey' || k === '__proto__' || k === 'constructor' || k === 'prototype') {
+      continue;
+    }
+    quotaFieldsToPatch[k] = v;
+  }
+  if (hasKeyUpdate) {
+    quotaFieldsToPatch.hasCustomKey = hasCustomKey;
+    quotaFieldsToPatch.keyMasked = keyMasked;
+    if (!quotaFieldsToPatch.updatedAt) {
+      quotaFieldsToPatch.updatedAt = new Date().toISOString();
+    }
+  }
 
-  const updateMask = fieldPaths.map(p => `updateMask.fieldPaths=${encodeURIComponent(p)}`).join('&');
+  const fieldPaths = Object.keys(quotaFieldsToPatch);
+  if (fieldPaths.length === 0 && !hasKeyUpdate) return true;
+
   const firestoreFields = {};
-  for (const [k, v] of Object.entries(fieldsToUpdate)) {
+  for (const [k, v] of Object.entries(quotaFieldsToPatch)) {
     if (typeof v === 'string') firestoreFields[k] = { stringValue: v };
     else if (typeof v === 'number') firestoreFields[k] = Number.isInteger(v) ? { integerValue: v.toString() } : { doubleValue: v };
     else if (typeof v === 'boolean') firestoreFields[k] = { booleanValue: v };
+    else if (v === null) firestoreFields[k] = { nullValue: null };
+  }
+  if (hasKeyUpdate) {
+    // Scrub any legacy plaintext customGeminiKey field from /quota/menu_scans without writing the secret
+    fieldPaths.push('customGeminiKey');
+    firestoreFields.customGeminiKey = { nullValue: null };
   }
 
   // Skip synthetic test IDs from polluting live Cloud Firestore (disabled in production runtime)
-  const isProdQuotaRuntime = Boolean((process.env.NETLIFY || process.env.K_SERVICE || process.env.K_REVISION || process.env.NODE_ENV === 'production') && process.env.NODE_ENV !== 'test');
-  const idStr = String(targetId || '');
-  if (
-    !isProdQuotaRuntime && (
-      idStr.includes('TEST') ||
-      idStr.includes('ADV_') ||
-      idStr.includes('AUDITOR') ||
-      idStr.includes('BURST') ||
-      idStr.includes('EXHAUST') ||
-      idStr.includes('BYOK') ||
-      idStr.includes('PROBE') ||
-      idStr.includes('FAIL_RELEASE') ||
-      idStr.includes('MULTI_SHOP') ||
-      idStr.includes('SHOP_GUARD') ||
-      idStr.includes('SHOP_TENANT') ||
-      idStr.includes('SHOP_AUTH')
-    )
-  ) {
+  if (_isSyntheticQuotaTestId(targetId)) {
     return true;
   }
 
-  const targets = [
-    `${FIRESTORE_BASE}/shops/${encodeURIComponent(targetId)}/quota/menu_scans?${updateMask}`
-  ];
   const fsAuthHeaders = await getFirestoreAuthHeaders();
+  const writeTasks = [];
 
-  for (const url of targets) {
-    try {
-      await fetch(url, {
+  if (fieldPaths.length > 0) {
+    const updateMask = fieldPaths.map(p => `updateMask.fieldPaths=${encodeURIComponent(p)}`).join('&');
+    const quotaUrl = `${FIRESTORE_BASE}/shops/${encodeURIComponent(targetId)}/quota/menu_scans?${updateMask}`;
+    writeTasks.push(
+      fetch(quotaUrl, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', ...fsAuthHeaders },
         body: JSON.stringify({ fields: firestoreFields }),
         signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined
-      }).catch(() => null);
-    } catch (err) {
-      // Memory store is already updated
-    }
+      }).catch(() => null)
+    );
+  }
+
+  if (hasKeyUpdate) {
+    const privateAiUrl = `${FIRESTORE_BASE}/shops/${encodeURIComponent(targetId)}/private/ai_config?updateMask.fieldPaths=customGeminiKey&updateMask.fieldPaths=hasCustomKey&updateMask.fieldPaths=updatedAt`;
+    const ts = quotaFieldsToPatch.updatedAt || new Date().toISOString();
+    writeTasks.push(
+      fetch(privateAiUrl, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...fsAuthHeaders },
+        body: JSON.stringify({
+          fields: {
+            customGeminiKey: { stringValue: cleanKey },
+            hasCustomKey: { booleanValue: hasCustomKey },
+            updatedAt: { stringValue: ts }
+          }
+        }),
+        signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined
+      }).catch(() => null)
+    );
+  }
+
+  try {
+    await Promise.all(writeTasks);
+  } catch (err) {
+    // Memory store is already updated
   }
 
   return true;
 }
 
 export const updateShopQuotaData = updateClientProfileData;
+export const saveClientQuotaData = updateClientProfileData;
+
+export async function setCustomGeminiKey(shopId, apiKey = '') {
+  const cleanKey = String(apiKey || '').trim();
+  return await updateClientProfileData(shopId, {
+    customGeminiKey: cleanKey,
+    updatedAt: new Date().toISOString()
+  });
+}
 
 /**
  * Check and resolve client/shop AI key, enforcing the 15 scans/month quota.

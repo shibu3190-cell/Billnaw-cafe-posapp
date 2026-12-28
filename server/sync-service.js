@@ -205,7 +205,7 @@ export function sanitizeStaffForTenant(storeCode, data) {
 }
 
 async function getNetlifyBlobStore() {
-  if (!isNetlifyEnv) return null;
+  if (!process.env.NETLIFY) return null;
   try {
     const blobs = await import('@netlify/blobs');
     if (blobs && typeof blobs.getStore === 'function') {
@@ -224,16 +224,18 @@ async function getNetlifyBlobStore() {
  */
 export function getStoreCacheAdapter() {
   if (_customStoreCacheAdapter) return _customStoreCacheAdapter;
+  const netlifyActive = Boolean(process.env.NETLIFY);
+  const cloudRunActive = Boolean(process.env.K_SERVICE || process.env.K_REVISION);
   return {
-    name: isNetlifyEnv ? 'netlify-blobs-strong' : (isCloudRunEnv ? 'cloudrun-memory-tmp' : 'local-memory-disk'),
+    name: netlifyActive ? 'netlify-blobs-strong' : (cloudRunActive ? 'cloudrun-memory-tmp' : 'local-memory-disk'),
     async get(code) {
-      if (!isNetlifyEnv) return null;
+      if (!process.env.NETLIFY) return null;
       const blobStore = await getNetlifyBlobStore();
       if (!blobStore) return null;
       return await blobStore.get(code, { type: 'json' });
     },
     async set(code, state) {
-      if (!isNetlifyEnv) return false;
+      if (!process.env.NETLIFY) return false;
       const blobStore = await getNetlifyBlobStore();
       if (!blobStore) return false;
       await blobStore.setJSON(code, state);
@@ -391,6 +393,14 @@ export async function saveStoreStateToPersistentCache(code, state) {
     if (state && state.staff === undefined && existing.staff !== undefined) {
       mergedState.staff = existing.staff;
     }
+    if (existing._authSecrets || state?._authSecrets) {
+      const exSec = (existing._authSecrets && typeof existing._authSecrets === 'object') ? existing._authSecrets : {};
+      const stSec = (state?._authSecrets && typeof state._authSecrets === 'object') ? state._authSecrets : {};
+      mergedState._authSecrets = {
+        profile: { ...(exSec.profile || {}), ...(stSec.profile || {}) },
+        staff: { ...(exSec.staff || {}), ...(stSec.staff || {}) }
+      };
+    }
     const cleanState = sanitizeStaffForTenant(cleanCode, {
       ...mergedState,
       _hasFullSnapshot: Boolean(mergedState._hasFullSnapshot || existing._hasFullSnapshot),
@@ -399,16 +409,20 @@ export async function saveStoreStateToPersistentCache(code, state) {
     serverStoreMemoryCache.set(cleanCode, cleanState);
     // Never skip persistence during active Firestore 429 quota fallback (durability critical!)
     if (isSyntheticTestStoreCode(cleanCode) && !cleanState._quotaFallbackActive) {
-      return;
+      return { ok: true, diskSaved: true, externalSaved: false };
     }
-    saveServerStoreCacheToDisk();
+    const diskSaved = saveServerStoreCacheToDisk();
+    let externalSaved = false;
     try {
       if (adapter && typeof adapter.set === 'function') {
-        await adapter.set(cleanCode, cleanState);
+        const setRes = await adapter.set(cleanCode, cleanState);
+        externalSaved = Boolean(setRes);
       }
     } catch (e) {
+      externalSaved = false;
       console.warn('[SYNC CACHE] External cache write error:', e.message);
     }
+    return { ok: Boolean(diskSaved || externalSaved), diskSaved, externalSaved };
   } finally {
     releaseLock();
     if (_storeCacheWriteLocks.get(cleanCode) === chained) {
@@ -434,9 +448,12 @@ function isSyntheticTestStoreCode(code) {
   return /^(SHOP_TEST_|SHOP_SCALING_|SHOP_STAGE1_|SHOP_RESET_TEST_|SHOP_DIAG_|SHOP_P1_|SHOP_P2_|SHOP_WA_RBAC_|SHOP_AUDIT_|SHOP_MULTIDEVICE_BENCHMARK_|SHOP_LWW_|SHOP_DEBUG_|SHOP_RESTORE_|SHOP_QUOTA_|SHOP_SENIOR_AUDIT_|SHOP_STAFF_DEL$|SHOP_PIN_01$|SHOP_CLEAR_TEST$|TEST_TOMB$)/i.test(String(code || '').trim());
 }
 
+let _storeCacheDiskSeq = 0;
+
 function saveServerStoreCacheToDisk() {
+  const dir = path.dirname(STORE_CACHE_FILE);
+  const tmpPath = `${STORE_CACHE_FILE}.tmp.${process.pid}.${Date.now()}.${++_storeCacheDiskSeq}`;
   try {
-    const dir = path.dirname(STORE_CACHE_FILE);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     const serialized = Object.create(null);
     for (const [k, v] of serverStoreMemoryCache.entries()) {
@@ -444,8 +461,15 @@ function saveServerStoreCacheToDisk() {
         serialized[k] = v;
       }
     }
-    fs.writeFileSync(STORE_CACHE_FILE, JSON.stringify(serialized), 'utf8');
-  } catch (e) {}
+    fs.writeFileSync(tmpPath, JSON.stringify(serialized), 'utf8');
+    fs.renameSync(tmpPath, STORE_CACHE_FILE);
+    return true;
+  } catch (e) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch (_) {}
+    return false;
+  }
 }
 
 export function getShopStatus() {
@@ -1174,6 +1198,146 @@ function _mergeTableEntryCore(existingTable, incomingTable, options = {}) {
   };
 }
 
+const PROFILE_SECRET_KEYS = ['customGeminiKey', 'geminiApiKey', 'adminPinHash', 'adminPinSalt', 'adminSaltedPinHash', 'adminPin'];
+const AUTH_PROFILE_SECRET_KEYS = ['adminPinHash', 'adminPinSalt', 'adminSaltedPinHash', 'adminPin'];
+const STAFF_SECRET_KEYS = ['pin', 'pinHash', 'pin_hash', 'pinSalt', 'pin_salt', 'hash', 'salt', 'initialOtp', 'otp', 'otpHash', 'otpSalt', 'otpFailedAttempts'];
+
+function _stripProfileCredentials(profile) {
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile)) return profile;
+  const hasCustomGeminiKey = Boolean(
+    profile.hasCustomGeminiKey === true ||
+    String(profile.customGeminiKey || '').trim() ||
+    String(profile.geminiApiKey || '').trim()
+  );
+  const hasCustomAdminPin = Boolean(
+    profile.hasCustomAdminPin === true ||
+    String(profile.adminPinHash || '').trim() ||
+    String(profile.adminSaltedPinHash || '').trim() ||
+    String(profile.adminPin || '').trim()
+  );
+  const clean = { ...profile };
+  for (const k of PROFILE_SECRET_KEYS) {
+    delete clean[k];
+  }
+  clean.hasCustomGeminiKey = hasCustomGeminiKey;
+  clean.hasCustomAdminPin = hasCustomAdminPin;
+  return clean;
+}
+
+function _stripStaffMemberCredentials(staffMember) {
+  if (!staffMember || typeof staffMember !== 'object' || Array.isArray(staffMember)) return staffMember;
+  const hasPin = Boolean(
+    staffMember.hasPin === true ||
+    String(staffMember.pin_hash || '').trim() ||
+    String(staffMember.pinHash || '').trim() ||
+    String(staffMember.hash || '').trim() ||
+    (staffMember.pin !== undefined && staffMember.pin !== null && String(staffMember.pin).trim() !== '')
+  );
+  const mustChangePin = Boolean(staffMember.mustChangePin === true);
+  const hasOnboardingSecret = Boolean(
+    (staffMember.initialOtp !== undefined && staffMember.initialOtp !== null && String(staffMember.initialOtp).trim() !== '') ||
+    (staffMember.otp !== undefined && staffMember.otp !== null && String(staffMember.otp).trim() !== '') ||
+    String(staffMember.otpHash || '').trim()
+  );
+  const otpConsumed = staffMember.otpConsumed !== undefined
+    ? Boolean(staffMember.otpConsumed)
+    : (!mustChangePin && !hasOnboardingSecret);
+  const clean = { ...staffMember };
+  for (const k of STAFF_SECRET_KEYS) {
+    delete clean[k];
+  }
+  clean.hasPin = hasPin;
+  clean.mustChangePin = mustChangePin;
+  clean.otpConsumed = otpConsumed;
+  return clean;
+}
+
+/**
+ * Strips all PIN hashes, salts, OTPs, and BYOK Gemini keys from store/shop HTTP payloads
+ * across all roles while preserving safe boolean metadata (`hasPin`, `mustChangePin`,
+ * `otpConsumed`, `hasCustomAdminPin`, `hasCustomGeminiKey`).
+ */
+export function stripCredentialsFromStorePayload(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
+  const clean = { ...data };
+  delete clean._authSecrets;
+  for (const k of PROFILE_SECRET_KEYS) {
+    delete clean[k];
+  }
+  if (clean.profile && typeof clean.profile === 'object') {
+    clean.profile = _stripProfileCredentials(clean.profile);
+  }
+  if (Array.isArray(clean.staff)) {
+    clean.staff = clean.staff.map(_stripStaffMemberCredentials);
+  }
+  if (clean.shop && typeof clean.shop === 'object') {
+    clean.shop = stripCredentialsFromStorePayload(clean.shop);
+  }
+  return clean;
+}
+
+function _extractProfileAuthSecrets(profile) {
+  const sec = {};
+  if (!profile || typeof profile !== 'object') return sec;
+  for (const k of AUTH_PROFILE_SECRET_KEYS) {
+    const val = profile[k];
+    if (val !== undefined && val !== null && String(val).trim() !== '') {
+      sec[k] = val;
+    }
+  }
+  return sec;
+}
+
+function _extractStaffMemberAuthSecrets(staffMember) {
+  const sec = {};
+  if (!staffMember || typeof staffMember !== 'object') return sec;
+  for (const k of STAFF_SECRET_KEYS) {
+    const val = staffMember[k];
+    if (val !== undefined && val !== null && String(val).trim() !== '') {
+      sec[k] = val;
+    }
+  }
+  return sec;
+}
+
+function _mergeSecretsIntoAuthState(profile, staffList, authSecrets, legacyStaffMap = null) {
+  const secProfile = _extractProfileAuthSecrets(authSecrets?.profile);
+  const secStaffMap = (authSecrets && authSecrets.staff && typeof authSecrets.staff === 'object') ? authSecrets.staff : {};
+
+  let mergedProfile = profile && typeof profile === 'object' ? { ...profile } : null;
+  if (Object.keys(secProfile).length > 0) {
+    mergedProfile = { ...(mergedProfile || {}), ...secProfile };
+  }
+
+  const baseStaff = Array.isArray(staffList) ? staffList : [];
+  const mergedStaff = baseStaff.map(s => {
+    if (!s || typeof s !== 'object') return s;
+    const sid = String(s.id ?? s.staffId ?? '').trim();
+    const privateRecRaw = sid && secStaffMap[sid] && typeof secStaffMap[sid] === 'object' ? secStaffMap[sid] : null;
+    const privateRec = privateRecRaw ? _extractStaffMemberAuthSecrets(privateRecRaw) : null;
+    const legacyRec = sid && legacyStaffMap && legacyStaffMap.get(sid) ? legacyStaffMap.get(sid) : null;
+    if ((!privateRec || Object.keys(privateRec).length === 0) && !legacyRec) return { ...s };
+    return {
+      ...s,
+      ...(legacyRec ? _extractStaffMemberAuthSecrets(legacyRec) : {}),
+      ...(privateRec || {})
+    };
+  });
+
+  // Also include staff records that might exist only in legacyStaffMap if baseStaff was empty
+  if (mergedStaff.length === 0 && legacyStaffMap && legacyStaffMap.size > 0) {
+    for (const [sid, legacyRec] of legacyStaffMap.entries()) {
+      const privateRec = secStaffMap[sid] && typeof secStaffMap[sid] === 'object' ? secStaffMap[sid] : null;
+      mergedStaff.push({
+        ...legacyRec,
+        ...(privateRec || {})
+      });
+    }
+  }
+
+  return { profile: mergedProfile, staff: mergedStaff };
+}
+
 /**
  * High-Reliability Native Server Sync directly into Cloud Firestore REST API.
  * Replicates root shop document and operational subcollections (staff, tables).
@@ -1273,10 +1437,19 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
         .catch(() => null)
     : Promise.resolve(null);
 
-  const [rootReadRes, cachedStore, existingStockDoc] = await Promise.all([
+  const needsAuthSecretsRead = Boolean(needsProfileMerge || Array.isArray(payload.staff) || deletedStaffIdSet.size > 0);
+  const authSecretsUrl = `${rootUrl}/private/auth_secrets`;
+  const authSecretsReadPromise = needsAuthSecretsRead
+    ? fetchWithTimeout(authSecretsUrl)
+        .then(async (r) => (r && r.ok && typeof r.json === 'function') ? await r.json() : null)
+        .catch(() => null)
+    : Promise.resolve(null);
+
+  const [rootReadRes, cachedStore, existingStockDoc, existingAuthSecretsDoc] = await Promise.all([
     rootReadPromise,
     getStoreStateFromPersistentCache(code),
-    stockReadPromise
+    stockReadPromise,
+    authSecretsReadPromise
   ]);
   existingRootFields = rootReadRes.fields;
   rootReadSucceeded = rootReadRes.ok;
@@ -1376,6 +1549,97 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       });
     }
     fieldsToPatch.staff = finalStaffArray;
+  }
+
+  // Isolate PIN/OTP secrets into backend-only private/auth_secrets and strip credentials
+  // from root /shops/{code} and /staff/{id} Firestore payloads before writing.
+  const existingCloudAuthSecretsRaw = existingAuthSecretsDoc?.fields
+    ? firestoreValueToJson({ mapValue: { fields: existingAuthSecretsDoc.fields } })
+    : null;
+  const existingCloudAuthSecretsProfile = _extractProfileAuthSecrets(existingCloudAuthSecretsRaw?.profile);
+  const existingCloudAuthSecretsStaff = {};
+  if (existingCloudAuthSecretsRaw?.staff && typeof existingCloudAuthSecretsRaw.staff === 'object') {
+    for (const [k, v] of Object.entries(existingCloudAuthSecretsRaw.staff)) {
+      if (!isSafeObjectKey(k)) continue;
+      const extracted = _extractStaffMemberAuthSecrets(v);
+      if (Object.keys(extracted).length > 0) existingCloudAuthSecretsStaff[k] = extracted;
+    }
+  }
+  const existingCloudAuthSecrets = (Object.keys(existingCloudAuthSecretsProfile).length > 0 || Object.keys(existingCloudAuthSecretsStaff).length > 0)
+    ? { profile: existingCloudAuthSecretsProfile, staff: existingCloudAuthSecretsStaff }
+    : null;
+  const cachedAuthSecrets = (cachedStore?._authSecrets && typeof cachedStore._authSecrets === 'object') ? cachedStore._authSecrets : {};
+  const existingRootProfile = existingRootFields?.profile ? firestoreValueToJson(existingRootFields.profile) : null;
+  const legacyRootProfileSecrets = _extractProfileAuthSecrets(existingRootProfile);
+  const legacyRootStaffSecrets = {};
+  existingStaff.forEach(es => {
+    const esId = String(es?.id || es?.staffId || '').trim();
+    if (!esId) return;
+    const sec = _extractStaffMemberAuthSecrets(es);
+    if (Object.keys(sec).length > 0) legacyRootStaffSecrets[esId] = sec;
+  });
+
+  const mergedProfileSecrets = {
+    ...legacyRootProfileSecrets,
+    ...(cachedAuthSecrets.profile || {}),
+    ...existingCloudAuthSecretsProfile,
+    ...(fieldsToPatch.profile ? _extractProfileAuthSecrets(fieldsToPatch.profile) : {})
+  };
+  const mergedStaffSecrets = {
+    ...legacyRootStaffSecrets,
+    ...(cachedAuthSecrets.staff || {}),
+    ...existingCloudAuthSecretsStaff
+  };
+  if (Array.isArray(finalStaffArray)) {
+    for (const s of finalStaffArray) {
+      if (!s || typeof s !== 'object') continue;
+      const sId = String(s.id ?? s.staffId ?? '').trim();
+      if (!sId || deletedStaffIdSet.has(sId)) continue;
+      const prevRec = (mergedStaffSecrets[sId] && typeof mergedStaffSecrets[sId] === 'object') ? { ...mergedStaffSecrets[sId] } : {};
+      const incomingSec = _extractStaffMemberAuthSecrets(s);
+      const nextRec = { ...prevRec, ...incomingSec };
+      if (s.otpConsumed === true || s.otpHash === null) {
+        delete nextRec.initialOtp;
+        delete nextRec.otp;
+        delete nextRec.otpHash;
+        delete nextRec.otpFailedAttempts;
+      }
+      if (Object.keys(nextRec).length > 0) {
+        mergedStaffSecrets[sId] = nextRec;
+      }
+    }
+  }
+  for (const delId of deletedStaffIdSet) {
+    delete mergedStaffSecrets[delId];
+  }
+  const hasAuthSecretsData = Object.keys(mergedProfileSecrets).length > 0 || Object.keys(mergedStaffSecrets).length > 0;
+  const resolvedAuthSecrets = hasAuthSecretsData
+    ? { profile: mergedProfileSecrets, staff: mergedStaffSecrets }
+    : null;
+
+  if (fieldsToPatch.profile && typeof fieldsToPatch.profile === 'object') {
+    const hasSecretAdminPin = Boolean(
+      String(mergedProfileSecrets.adminPinHash || '').trim() ||
+      String(mergedProfileSecrets.adminSaltedPinHash || '').trim() ||
+      String(mergedProfileSecrets.adminPin || '').trim()
+    );
+    const strippedProfile = _stripProfileCredentials(fieldsToPatch.profile);
+    if (hasSecretAdminPin) strippedProfile.hasCustomAdminPin = true;
+    fieldsToPatch.profile = strippedProfile;
+  }
+  if (Array.isArray(fieldsToPatch.staff)) {
+    fieldsToPatch.staff = fieldsToPatch.staff.map(s => {
+      const stripped = _stripStaffMemberCredentials(s);
+      if (stripped && typeof stripped === 'object') {
+        const sId = String(stripped.id ?? stripped.staffId ?? '').trim();
+        const secRec = sId ? mergedStaffSecrets[sId] : null;
+        if (secRec && (secRec.pin_hash || secRec.pinHash || secRec.hash || (secRec.pin !== undefined && secRec.pin !== null && String(secRec.pin).trim() !== ''))) {
+          stripped.hasPin = true;
+        }
+      }
+      return stripped;
+    });
+    finalStaffArray = fieldsToPatch.staff;
   }
 
   if (Array.isArray(payload.deletedStaffIds)) {
@@ -2275,7 +2539,34 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
 
   if (rootPatchError) {
     if (rootPatchStatus === 429) {
-      // Firestore free-tier daily write quota exhausted: persist authoritative LWW state in server cache, disk & Netlify Blobs
+      const isCloudRunRuntime = Boolean(process.env.K_SERVICE || process.env.K_REVISION);
+      const isEphemeralServerless = Boolean(
+        isCloudRunRuntime ||
+        process.env.AWS_LAMBDA_FUNCTION_NAME ||
+        process.env.LAMBDA_TASK_ROOT
+      );
+      const hasDurableAdapter = Boolean(
+        _customStoreCacheAdapter ||
+        process.env.NETLIFY ||
+        process.env.NETLIFY_BLOBS_CONTEXT
+      );
+      const hasDurableFallback = Boolean(
+        hasDurableAdapter ||
+        process.env.BILLNAW_ALLOW_EPHEMERAL_QUOTA_FALLBACK === 'true'
+      );
+
+      if (isEphemeralServerless && !hasDurableFallback) {
+        return {
+          success: false,
+          status: 503,
+          quotaExceeded: true,
+          retryable: true,
+          storeCode: code,
+          error: 'Firestore quota exceeded on ephemeral Cloud Run instance; write not durably persisted. Please retry.'
+        };
+      }
+
+      // Firestore free-tier daily write quota exhausted: persist authoritative LWW state in durable cache
       const shouldPersist429Tables = Boolean(hasTablesPayload || (payload.tables && payload.replaceTables));
       const mergedTablesState = {};
       if (shouldPersist429Tables && fieldsToPatch.tables && typeof fieldsToPatch.tables === 'object') {
@@ -2299,15 +2590,32 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
           ? { menu: hasAnyStockLevels ? _overlayStockLevelsOnMenu(fallbackMenuBase, carriedStockLevels, nowStockMs) : fallbackMenuBase }
           : {}),
         ...(hasAnyStockLevels ? { _stockLevels: carriedStockLevels } : {}),
+        ...(resolvedAuthSecrets ? { _authSecrets: resolvedAuthSecrets } : {}),
         staff: effectiveStaff,
         history: fullMergedHistory,
         ...(shouldPersist429Tables ? { tables: mergedTablesState } : { tables: undefined }),
         ...(payload.replaceTables ? { _replaceTables: true } : {}),
         _quotaFallbackActive: true
       };
-      await saveStoreStateToPersistentCache(code, updatedState);
+      const cacheSaveRes = await saveStoreStateToPersistentCache(code, updatedState);
+      const durableWriteSucceeded = hasDurableAdapter
+        ? Boolean(cacheSaveRes?.externalSaved || (process.env.BILLNAW_ALLOW_EPHEMERAL_QUOTA_FALLBACK === 'true' && cacheSaveRes?.diskSaved))
+        : Boolean(cacheSaveRes?.diskSaved);
+
+      if (!durableWriteSucceeded) {
+        return {
+          success: false,
+          status: 503,
+          quotaExceeded: true,
+          retryable: true,
+          storeCode: code,
+          error: 'Firestore quota exceeded and durable fallback persistence failed. Please retry.'
+        };
+      }
+
       return {
         success: true,
+        status: 200,
         quotaFallback: true,
         storeCode: code,
         syncedFields: currentFieldsKeys,
@@ -2392,11 +2700,13 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     ...fullCachedBase,
     ...hydratedRootSnapshot,
     ...fieldsToPatch,
+    ...(hydratedRootSnapshot.profile && !fieldsToPatch.profile ? { profile: _stripProfileCredentials(hydratedRootSnapshot.profile) } : {}),
     ...(mergedMenuForState !== undefined
       ? { menu: hasAnyStockLevels ? _overlayStockLevelsOnMenu(mergedMenuForState, carriedStockLevels, nowStockMs) : mergedMenuForState }
       : {}),
     ...(hasAnyStockLevels ? { _stockLevels: carriedStockLevels } : {}),
-    staff: effectiveStaff,
+    ...(resolvedAuthSecrets ? { _authSecrets: resolvedAuthSecrets } : {}),
+    staff: Array.isArray(effectiveStaff) ? effectiveStaff.map(_stripStaffMemberCredentials) : effectiveStaff,
     history: fullMergedHistory.length > 0 ? fullMergedHistory : (hydratedRootSnapshot.history || []),
     ...(shouldPersistTablesInCache ? { tables: mergedTablesState } : { tables: undefined }),
     ...(payload.replaceTables ? { _replaceTables: true } : {}),
@@ -2409,6 +2719,24 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   const postRootTasks = [
     saveStoreStateToPersistentCache(code, updatedState)
   ];
+
+  if (needsAuthSecretsRead && (resolvedAuthSecrets || existingCloudAuthSecrets)) {
+    const authSecretsPayload = {
+      storeCode: code,
+      updatedAt: timestamp,
+      profile: mergedProfileSecrets,
+      staff: mergedStaffSecrets
+    };
+    postRootTasks.push(
+      fetchWithTimeout(authSecretsUrl, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: jsonToFirestoreFields(authSecretsPayload) })
+      }).catch((err) => {
+        console.warn('[SYNC REST] private/auth_secrets patch notice:', err?.message || err);
+      })
+    );
+  }
 
   // 2. Sync Staff Subcollection (/{collection}/{storeCode}/staff/{staffId})
   // Cost Guard: Only execute Firestore DELETE + staffSessions revoke PATCH for explicitly requested deletions
@@ -2471,16 +2799,14 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       id: String(st.id ?? st.staffId ?? '').trim(),
       name: String(st.name ?? '').trim(),
       role: String(st.role ?? '').trim(),
-      pin: st.pin ?? null,
-      pinHash: st.pinHash ?? st.pin_hash ?? null,
-      pinSalt: st.pinSalt ?? st.pin_salt ?? null,
+      hasPin: Boolean(st.hasPin || st.pin || st.pinHash || st.pin_hash || st.hash),
       pinVersion: st.pinVersion ?? null,
       status: st.status ?? null,
       active: st.active ?? null,
       isActive: st.isActive ?? null,
       isLocked: Boolean(st.isLocked),
-      mustChangePin: st.mustChangePin ?? null,
-      otpConsumed: st.otpConsumed ?? null,
+      mustChangePin: Boolean(st.mustChangePin === true),
+      otpConsumed: st.otpConsumed !== undefined ? Boolean(st.otpConsumed) : !st.mustChangePin,
       stationProfile: st.stationProfile ?? null,
       allowedTabs: st.allowedTabs ?? null,
       phone: st.phone ?? null,
@@ -2502,7 +2828,8 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     if (s && (s.id || s.staffId)) {
       const sId = String(s.id || s.staffId).trim();
       if (!sId || deletedStaffIdSet.has(sId)) continue;
-      if (existingStaffKeyMap.size > 0 && existingStaffKeyMap.has(sId) && existingStaffKeyMap.get(sId) === _staffSemanticKey(s)) {
+      const sanitizedSubdoc = _stripStaffMemberCredentials(s);
+      if (existingStaffKeyMap.size > 0 && existingStaffKeyMap.has(sId) && existingStaffKeyMap.get(sId) === _staffSemanticKey(sanitizedSubdoc)) {
         continue;
       }
       const subdocUrl = `${base}/${collection}/${encodeURIComponent(code)}/staff/${encodeURIComponent(sId)}`;
@@ -2510,7 +2837,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
         fetchWithTimeout(subdocUrl, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fields: jsonToFirestoreFields({ ...s, storeCode: code, updatedAt: timestamp }) })
+          body: JSON.stringify({ fields: jsonToFirestoreFields({ ...sanitizedSubdoc, storeCode: code, updatedAt: timestamp }) })
         }).catch(() => null)
       );
     }
@@ -3052,6 +3379,7 @@ export async function getStoreAuthStateFromFirestoreREST(storeCode) {
     .map(f => `mask.fieldPaths=${encodeURIComponent(f)}`)
     .join('&');
   const url = `${base}/${collection}/${encodeURIComponent(cleanCode)}?${maskParams}`;
+  const authSecretsUrl = `${base}/${collection}/${encodeURIComponent(cleanCode)}/private/auth_secrets`;
 
   const _applyDeletedTombstones = (staffArr, deletedArr) => {
     const list = Array.isArray(staffArr) ? staffArr : [];
@@ -3064,21 +3392,37 @@ export async function getStoreAuthStateFromFirestoreREST(storeCode) {
   };
 
   try {
-    const [res, cached] = await Promise.all([
+    const [res, authSecretsRes, cached] = await Promise.all([
       fetchWithTimeout(url).catch(() => null),
+      fetchWithTimeout(authSecretsUrl).catch(() => null),
       getStoreStateFromPersistentCache(cleanCode).catch(() => null)
     ]);
+
+    let cloudAuthSecrets = null;
+    if (authSecretsRes && authSecretsRes.ok && typeof authSecretsRes.json === 'function') {
+      try {
+        const secDoc = await authSecretsRes.json();
+        if (secDoc && secDoc.fields) {
+          cloudAuthSecrets = firestoreValueToJson({ mapValue: { fields: secDoc.fields } });
+        }
+      } catch (_) {}
+    }
 
     if (!res || !res.ok) {
       const status = res?.status || 502;
       if (status !== 404 && cached && cached._quotaFallbackActive === true) {
         const delIds = Array.isArray(cached.deletedStaffIds) ? cached.deletedStaffIds : [];
+        const mergedCached = _mergeSecretsIntoAuthState(
+          cached.profile || null,
+          _applyDeletedTombstones(cached.staff, delIds),
+          cached._authSecrets || cloudAuthSecrets
+        );
         return sanitizeStaffForTenant(cleanCode, {
           success: true,
           storeCode: cleanCode,
           ownerEmail: cached.ownerEmail || cached.profile?.ownerEmail || null,
-          profile: cached.profile || null,
-          staff: _applyDeletedTombstones(cached.staff, delIds),
+          profile: mergedCached.profile,
+          staff: mergedCached.staff,
           deletedStaffIds: delIds,
           updatedAt: cached.updatedAt || null,
           _fromCache: false,
@@ -3107,25 +3451,63 @@ export async function getStoreAuthStateFromFirestoreREST(storeCode) {
       )
     );
 
-    const resolvedProfile = useCacheOverlay && cached.profile ? cached.profile : fsProfile;
-    const resolvedStaffRaw = useCacheOverlay && Array.isArray(cached.staff) ? cached.staff : (Array.isArray(fsStaff) ? fsStaff : []);
+    const resolvedProfileBase = useCacheOverlay && cached.profile ? cached.profile : fsProfile;
+    const resolvedStaffBase = useCacheOverlay && Array.isArray(cached.staff) ? cached.staff : (Array.isArray(fsStaff) ? fsStaff : []);
     const resolvedDeletedIds = Array.from(new Set([
       ...(Array.isArray(fsDeletedStaffIds) ? fsDeletedStaffIds : []),
       ...(useCacheOverlay && Array.isArray(cached.deletedStaffIds) ? cached.deletedStaffIds : [])
     ].map(id => String(id ?? '').trim()).filter(Boolean)));
 
+    // Legacy read-fallback: if private/auth_secrets was absent and root staff lacks hashes, inspect /staff subcollection
+    let legacyStaffMap = null;
+    const hasSecretStaffEntries = Boolean(cloudAuthSecrets?.staff && Object.keys(cloudAuthSecrets.staff).length > 0);
+    const hasRootStaffHashes = Array.isArray(resolvedStaffBase) && resolvedStaffBase.some(s => (
+      s && (s.pin_hash || s.pinHash || s.hash || s.otpHash || s.initialOtp || (s.pin !== undefined && s.pin !== null && String(s.pin).trim() !== ''))
+    ));
+    if (!hasSecretStaffEntries && !hasRootStaffHashes && resolvedStaffBase.some(s => s && s.hasPin === true)) {
+      try {
+        const staffSubRes = await fetchWithTimeout(`${base}/${collection}/${encodeURIComponent(cleanCode)}/staff?pageSize=100`).catch(() => null);
+        if (staffSubRes && staffSubRes.ok && typeof staffSubRes.json === 'function') {
+          const staffSubJson = await staffSubRes.json();
+          if (Array.isArray(staffSubJson?.documents)) {
+            legacyStaffMap = new Map();
+            for (const sDoc of staffSubJson.documents) {
+              const docId = sDoc?.name ? String(sDoc.name.split('/').pop() || '').trim() : '';
+              const sObj = sDoc?.fields ? firestoreValueToJson({ mapValue: { fields: sDoc.fields } }) : null;
+              const sId = String(sObj?.id ?? sObj?.staffId ?? docId).trim();
+              if (sId && sObj) legacyStaffMap.set(sId, sObj);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    const effectiveAuthSecrets = useCacheOverlay && cached?._authSecrets
+      ? {
+          profile: { ...(cloudAuthSecrets?.profile || {}), ...(cached._authSecrets.profile || {}) },
+          staff: { ...(cloudAuthSecrets?.staff || {}), ...(cached._authSecrets.staff || {}) }
+        }
+      : (cloudAuthSecrets || cached?._authSecrets || null);
+
+    const mergedAuth = _mergeSecretsIntoAuthState(
+      resolvedProfileBase,
+      _applyDeletedTombstones(resolvedStaffBase, resolvedDeletedIds),
+      effectiveAuthSecrets,
+      legacyStaffMap
+    );
+
     // Fail closed on empty/uninitialized skeleton docs (no profile and no staff) so default '1234' is never enabled
-    const hasProfileData = Boolean(resolvedProfile && typeof resolvedProfile === 'object' && Object.keys(resolvedProfile).length > 0);
-    if (!hasProfileData && resolvedStaffRaw.length === 0) {
+    const hasProfileData = Boolean(mergedAuth.profile && typeof mergedAuth.profile === 'object' && Object.keys(mergedAuth.profile).length > 0);
+    if (!hasProfileData && mergedAuth.staff.length === 0) {
       return { success: false, status: 404, error: 'Store auth state is uninitialized.' };
     }
 
     return sanitizeStaffForTenant(cleanCode, {
       success: true,
       storeCode: cleanCode,
-      ownerEmail: (useCacheOverlay ? (cached.ownerEmail || resolvedProfile?.ownerEmail) : null) || fsOwnerEmail,
-      profile: resolvedProfile,
-      staff: _applyDeletedTombstones(resolvedStaffRaw, resolvedDeletedIds),
+      ownerEmail: (useCacheOverlay ? (cached.ownerEmail || mergedAuth.profile?.ownerEmail) : null) || fsOwnerEmail,
+      profile: mergedAuth.profile,
+      staff: mergedAuth.staff,
       deletedStaffIds: resolvedDeletedIds,
       updatedAt: useCacheOverlay ? (cached.updatedAt || fsUpdatedAt) : fsUpdatedAt,
       _fromCache: false,
@@ -3148,7 +3530,7 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
   }
 
   const sinceMs = parseComparableTimestamp(since);
-  const buildCachedStoreResponse = (cachedObj) => sanitizeStaffForTenant(code, {
+  const buildCachedStoreResponse = (cachedObj) => stripCredentialsFromStorePayload(sanitizeStaffForTenant(code, {
     success: true,
     storeCode: code,
     ownerEmail: cachedObj.ownerEmail || cachedObj.profile?.ownerEmail || null,
@@ -3174,7 +3556,7 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
     updatedAt: cachedObj.updatedAt || new Date().toISOString(),
     _fromCache: true,
     _hasFullSnapshot: Boolean(cachedObj._hasFullSnapshot)
-  });
+  }));
 
   const maybeNotModified = (payloadObj) => {
     if (sinceMs !== null && payloadObj && payloadObj.updatedAt) {
@@ -3343,6 +3725,25 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
 
     // Warm in-memory TTL cache as a complete snapshot (_hasFullSnapshot: true),
     // merging authoritative finalResponse.history OVER cached.history so new/voided bills are NEVER reverted!
+    const legacyProfSec = _extractProfileAuthSecrets(baseResult.profile);
+    const legacyStaffSec = {};
+    if (Array.isArray(baseResult.staff)) {
+      for (const s of baseResult.staff) {
+        const sid = String(s?.id ?? s?.staffId ?? '').trim();
+        if (!sid) continue;
+        const sec = _extractStaffMemberAuthSecrets(s);
+        if (Object.keys(sec).length > 0) legacyStaffSec[sid] = sec;
+      }
+    }
+    const preservedAuthSecrets = (cached?._authSecrets || Object.keys(legacyProfSec).length > 0 || Object.keys(legacyStaffSec).length > 0)
+      ? {
+          profile: { ...legacyProfSec, ...(cached?._authSecrets?.profile || {}) },
+          staff: { ...legacyStaffSec, ...(cached?._authSecrets?.staff || {}) }
+        }
+      : undefined;
+
+    finalResponse = stripCredentialsFromStorePayload(finalResponse);
+
     if (!cached?._quotaFallbackActive) {
       let mergedCachedHistory = Array.isArray(finalResponse.history) ? finalResponse.history : [];
       if (Array.isArray(cached?.history) && cached.history.length > 0) {
@@ -3365,6 +3766,7 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
       serverStoreMemoryCache.set(code, {
         ...(cached || {}),
         ...finalResponse,
+        ...(preservedAuthSecrets ? { _authSecrets: preservedAuthSecrets } : {}),
         history: mergedCachedHistory,
         _hasFullSnapshot: true,
         _quotaFallbackActive: false,
@@ -3535,8 +3937,11 @@ function sanitizeReportForCashier(report = {}, targetDate = '') {
 }
 
 export function sanitizeStoreDataForRole(result, { hasFullReports = false, hasSettleBills = false } = {}) {
-  if (!result || !result.success || hasFullReports) return result;
-  const safe = { ...result };
+  if (!result || typeof result !== 'object') return result;
+  if (!result.success) return result;
+  // Always strip credentials (PIN hashes, salts, OTPs, customGeminiKey) for ALL roles including Owner/Admin/Manager
+  const safe = stripCredentialsFromStorePayload(result);
+  if (hasFullReports) return safe;
   delete safe.expenses;
   delete safe.dailyReport;
   if (!hasSettleBills) {
@@ -3619,4 +4024,307 @@ export async function resolveReportsForRole({
     };
   }
   return res;
+}
+
+function _sanitizeFirestoreSubdocFields(rawObj, extraForbidden = []) {
+  const out = {};
+  if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) return out;
+  const forbidden = new Set(['__proto__', 'constructor', 'prototype', ...extraForbidden]);
+  for (const [k, v] of Object.entries(rawObj)) {
+    if (!k || forbidden.has(k) || !isSafeObjectKey(k) || v === undefined) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+/**
+ * Admin SDK / Firestore REST helper: upserts /{collection}/{storeCode}/devices/{deviceId}
+ * with merge updateMask semantics.
+ */
+export async function upsertTenantDeviceDoc(storeCode, devicePayload = {}) {
+  const cleanCode = (typeof storeCode === 'string') ? storeCode.trim() : '';
+  if (!cleanCode || !/^[A-Za-z0-9_-]{3,64}$/.test(cleanCode)) {
+    return { success: false, status: 400, error: 'Tenant isolation error: valid storeCode required.' };
+  }
+  if (!CONFIG?.firebase?.projectId || !CONFIG?.firebase?.firestoreDatabaseId) {
+    return { success: false, status: 503, error: 'Firebase configuration missing on server' };
+  }
+  const rawDeviceId = devicePayload?.deviceId || devicePayload?.id || '';
+  const deviceId = String(rawDeviceId).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 128);
+  if (!deviceId) {
+    return { success: false, status: 400, error: 'Valid deviceId is required.' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const docFields = {
+    ..._sanitizeFirestoreSubdocFields(devicePayload, ['id']),
+    deviceId,
+    storeCode: cleanCode,
+    lastSeenAt: devicePayload?.lastSeenAt || nowIso,
+    updatedAt: nowIso
+  };
+  const collection = getStoreCollectionName(cleanCode);
+  const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
+  const maskParams = Object.keys(docFields).map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join('&');
+  const docUrl = `${base}/${collection}/${encodeURIComponent(cleanCode)}/devices/${encodeURIComponent(deviceId)}?${maskParams}`;
+
+  try {
+    const res = await fetchWithTimeout(docUrl, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fields: jsonToFirestoreFields(docFields) })
+    });
+    if (!res || !res.ok) {
+      const errText = (res && typeof res.text === 'function') ? await res.text().catch(() => '') : '';
+      return { success: false, status: res?.status || 502, error: errText || 'Failed to upsert tenant device document.' };
+    }
+    return { success: true, storeCode: cleanCode, deviceId, data: docFields };
+  } catch (err) {
+    return { success: false, status: 502, error: err?.message || 'Failed to upsert tenant device document.' };
+  }
+}
+
+/**
+ * Admin SDK / Firestore REST helper: upserts /{collection}/{storeCode}/sessions/{sessionId}
+ * with merge updateMask semantics.
+ */
+export async function upsertTenantSessionDoc(storeCode, sessionPayload = {}) {
+  const cleanCode = (typeof storeCode === 'string') ? storeCode.trim() : '';
+  if (!cleanCode || !/^[A-Za-z0-9_-]{3,64}$/.test(cleanCode)) {
+    return { success: false, status: 400, error: 'Tenant isolation error: valid storeCode required.' };
+  }
+  if (!CONFIG?.firebase?.projectId || !CONFIG?.firebase?.firestoreDatabaseId) {
+    return { success: false, status: 503, error: 'Firebase configuration missing on server' };
+  }
+  const rawSessionId = sessionPayload?.sessionId || sessionPayload?.id || '';
+  const sessionId = String(rawSessionId).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 128);
+  if (!sessionId) {
+    return { success: false, status: 400, error: 'Valid sessionId is required.' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const docFields = {
+    ..._sanitizeFirestoreSubdocFields(sessionPayload, ['id']),
+    sessionId,
+    storeCode: cleanCode,
+    lastActiveAt: sessionPayload?.lastActiveAt || nowIso,
+    updatedAt: nowIso
+  };
+  const collection = getStoreCollectionName(cleanCode);
+  const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
+  const maskParams = Object.keys(docFields).map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join('&');
+  const docUrl = `${base}/${collection}/${encodeURIComponent(cleanCode)}/sessions/${encodeURIComponent(sessionId)}?${maskParams}`;
+
+  try {
+    const res = await fetchWithTimeout(docUrl, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fields: jsonToFirestoreFields(docFields) })
+    });
+    if (!res || !res.ok) {
+      const errText = (res && typeof res.text === 'function') ? await res.text().catch(() => '') : '';
+      return { success: false, status: res?.status || 502, error: errText || 'Failed to upsert tenant session document.' };
+    }
+    return { success: true, storeCode: cleanCode, sessionId, data: docFields };
+  } catch (err) {
+    return { success: false, status: 502, error: err?.message || 'Failed to upsert tenant session document.' };
+  }
+}
+
+/**
+ * Admin SDK / Firestore REST helper: upserts /{collection}/{storeCode}/staffSessions/{staffId}
+ * with merge updateMask semantics.
+ */
+export async function upsertStaffSessionPresenceDoc(storeCode, presencePayload = {}) {
+  const cleanCode = (typeof storeCode === 'string') ? storeCode.trim() : '';
+  if (!cleanCode || !/^[A-Za-z0-9_-]{3,64}$/.test(cleanCode)) {
+    return { success: false, status: 400, error: 'Tenant isolation error: valid storeCode required.' };
+  }
+  if (!CONFIG?.firebase?.projectId || !CONFIG?.firebase?.firestoreDatabaseId) {
+    return { success: false, status: 503, error: 'Firebase configuration missing on server' };
+  }
+  const rawStaffId = presencePayload?.staffId ?? presencePayload?.id ?? '';
+  const staffId = String(rawStaffId).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64);
+  if (!staffId) {
+    return { success: false, status: 400, error: 'Valid staffId is required.' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const docFields = {
+    ..._sanitizeFirestoreSubdocFields(presencePayload, ['id']),
+    staffId,
+    storeCode: cleanCode,
+    lastHeartbeat: presencePayload?.lastHeartbeat || nowIso,
+    updatedAt: nowIso
+  };
+  const collection = getStoreCollectionName(cleanCode);
+  const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
+  const maskParams = Object.keys(docFields).map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join('&');
+  const docUrl = `${base}/${collection}/${encodeURIComponent(cleanCode)}/staffSessions/${encodeURIComponent(staffId)}?${maskParams}`;
+
+  try {
+    const res = await fetchWithTimeout(docUrl, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fields: jsonToFirestoreFields(docFields) })
+    });
+    if (!res || !res.ok) {
+      const errText = (res && typeof res.text === 'function') ? await res.text().catch(() => '') : '';
+      return { success: false, status: res?.status || 502, error: errText || 'Failed to upsert staff session presence document.' };
+    }
+    return { success: true, storeCode: cleanCode, staffId, data: docFields };
+  } catch (err) {
+    return { success: false, status: 502, error: err?.message || 'Failed to upsert staff session presence document.' };
+  }
+}
+
+/**
+ * Admin SDK / Firestore REST helper: voids an invoice in /{collection}/{storeCode}/invoices/{invoiceId}
+ * enforcing 30-day edit window, immutable financial fields, and full approvedBy audit metadata.
+ */
+export async function voidInvoiceWithAuditInFirestore(storeCode, voidPayload = {}) {
+  const cleanCode = (typeof storeCode === 'string') ? storeCode.trim() : '';
+  if (!cleanCode || !/^[A-Za-z0-9_-]{3,64}$/.test(cleanCode)) {
+    return { success: false, status: 400, error: 'Tenant isolation error: valid storeCode required.' };
+  }
+  if (!CONFIG?.firebase?.projectId || !CONFIG?.firebase?.firestoreDatabaseId) {
+    return { success: false, status: 503, error: 'Firebase configuration missing on server' };
+  }
+  const rawInvoiceId = String(voidPayload?.invoiceId || voidPayload?.id || voidPayload?.billNo || '').trim();
+  if (!rawInvoiceId) {
+    return { success: false, status: 400, error: 'Valid invoiceId is required.' };
+  }
+  const voidReason = String(
+    voidPayload?.voidReason ||
+    voidPayload?.void_reason ||
+    voidPayload?.void_audit?.void_reason ||
+    ''
+  ).trim();
+  if (voidReason.length < 3) {
+    return { success: false, status: 400, error: 'Void reason must be at least 3 characters.' };
+  }
+
+  const invId = rawInvoiceId.replace(/[\/\s#?]/g, '_');
+  const collection = getStoreCollectionName(cleanCode);
+  const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
+  const invoiceDocUrl = `${base}/${collection}/${encodeURIComponent(cleanCode)}/invoices/${encodeURIComponent(invId)}`;
+
+  try {
+    const getRes = await fetchWithTimeout(invoiceDocUrl);
+    if (!getRes) {
+      return { success: false, status: 502, error: 'Failed to read invoice document from Firestore.' };
+    }
+    if (getRes.status === 404) {
+      return { success: false, status: 404, error: 'Invoice not found.' };
+    }
+    if (!getRes.ok) {
+      const errText = typeof getRes.text === 'function' ? await getRes.text().catch(() => '') : '';
+      return { success: false, status: getRes.status || 502, error: errText || 'Failed to read invoice from Firestore.' };
+    }
+    const rawDoc = await getRes.json();
+    const existingInv = rawDoc?.fields ? firestoreValueToJson({ mapValue: { fields: rawDoc.fields } }) : {};
+
+    if (String(existingInv.status || '').toUpperCase() === 'VOID' || existingInv.isVoided === true || existingInv.voided === true) {
+      return { success: false, status: 409, error: 'Invoice is already voided.' };
+    }
+
+    const rawCreated = existingInv.createdAt ?? existingInv.created_at ?? existingInv.settled_at ?? existingInv.timestamp ?? existingInv.date ?? rawDoc.createTime;
+    const createdMs = parseComparableTimestamp(rawCreated);
+    const thirtyDaysMs = 30 * 86400 * 1000;
+    if (!createdMs || (Date.now() - createdMs) > thirtyDaysMs) {
+      return { success: false, status: 403, error: 'Invoice void rejected: outside the 30-day edit window.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const safeReason = voidReason.slice(0, 200);
+    const cleanVoidedAt = String(voidPayload?.voidedAt || voidPayload?.voided_at || nowIso);
+    const cleanVoidedById = String(
+      voidPayload?.voidedByStaffId ||
+      voidPayload?.void_audit?.voided_by_staff_id ||
+      voidPayload?.voidedBy ||
+      voidPayload?.voided_by ||
+      'admin'
+    ).slice(0, 64);
+    const cleanVoidedByName = String(
+      voidPayload?.voidedBy ||
+      voidPayload?.voided_by ||
+      cleanVoidedById
+    ).slice(0, 80);
+    const cleanApprovedById = String(
+      voidPayload?.approvedById ||
+      voidPayload?.void_audit?.approvedById ||
+      cleanVoidedById
+    ).slice(0, 64);
+    const cleanApprovedByName = String(
+      voidPayload?.approvedByName ||
+      voidPayload?.void_audit?.approvedByName ||
+      cleanVoidedByName
+    ).slice(0, 80);
+    const cleanApprovedByRole = String(
+      voidPayload?.approvedByRole ||
+      voidPayload?.void_audit?.approvedByRole ||
+      'Admin'
+    ).slice(0, 32);
+
+    const voidAudit = {
+      void_reason: safeReason,
+      voided_by_staff_id: cleanVoidedById,
+      voided_by_name: cleanVoidedByName,
+      voided_at: cleanVoidedAt,
+      approvedById: cleanApprovedById,
+      approvedByName: cleanApprovedByName,
+      approvedByRole: cleanApprovedByRole
+    };
+
+    const maskParams = ['status', 'void_audit', 'void_reason', 'voided_by', 'voided_at', 'updatedAt', 'updated_at']
+      .map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`)
+      .join('&');
+    const casParam = (rawDoc?.updateTime && typeof rawDoc.updateTime === 'string')
+      ? `&currentDocument.updateTime=${encodeURIComponent(rawDoc.updateTime)}`
+      : '';
+    const patchUrl = `${invoiceDocUrl}?${maskParams}${casParam}`;
+
+    const patchBody = {
+      status: 'VOID',
+      void_audit: voidAudit,
+      void_reason: safeReason,
+      voided_by: cleanVoidedByName,
+      voided_at: cleanVoidedAt,
+      updatedAt: nowIso,
+      updated_at: nowIso
+    };
+    const patchRes = await fetchWithTimeout(patchUrl, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fields: jsonToFirestoreFields(patchBody) })
+    });
+    if (!patchRes || !patchRes.ok) {
+      const st = patchRes?.status || 502;
+      const errText = (patchRes && typeof patchRes.text === 'function') ? await patchRes.text().catch(() => '') : '';
+      return { success: false, status: st === 412 ? 409 : st, error: errText || 'Failed to void invoice in Firestore.' };
+    }
+
+    // Best-effort update in server warm cache so immediate reads see VOID status
+    const cached = await getStoreStateFromPersistentCache(cleanCode).catch(() => null);
+    if (cached && Array.isArray(cached.history)) {
+      const updatedHistory = cached.history.map(item => {
+        const key = String(item?.id || item?.billNo || item?.bill_no || item?.invoiceNo || '').trim();
+        if (key === invId || key === rawInvoiceId) {
+          return { ...item, ...patchBody };
+        }
+        return item;
+      });
+      await saveStoreStateToPersistentCache(cleanCode, { history: updatedHistory, updatedAt: nowIso }).catch(() => null);
+    }
+
+    return {
+      success: true,
+      status: 200,
+      storeCode: cleanCode,
+      invoiceId: invId,
+      ...patchBody
+    };
+  } catch (err) {
+    return { success: false, status: 502, error: err?.message || 'Failed to void invoice in Firestore.' };
+  }
 }

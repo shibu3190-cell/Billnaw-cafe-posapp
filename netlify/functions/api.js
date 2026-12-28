@@ -50,7 +50,14 @@ import {
   getPublicClientConfig,
   createShopExportBundle,
   validateShopImportBundle,
-  getFirestoreAuthHeaders
+  getFirestoreAuthHeaders,
+  stripCredentialsFromStorePayload,
+  upsertTenantDeviceDoc,
+  upsertTenantSessionDoc,
+  upsertStaffSessionPresenceDoc,
+  voidInvoiceWithAuditInFirestore,
+  jsonToFirestoreFields,
+  firestoreValueToJson
 } from '../../server/sync-service.js';
 import {
   getInventorySnapshot,
@@ -95,6 +102,10 @@ import {
   createFirebaseCustomToken,
   createCustomAuthToken,
   verifySignedAuthToken,
+  verifyStaffSessionToken,
+  getAuthTokenSecret,
+  getOtpDocPath,
+  getOtpTicketDocPath,
   generateOtpTicket,
   verifyOtpTicket,
   verifyTenantAuthorization,
@@ -102,6 +113,8 @@ import {
   verifyEndpointAccess,
   issueStaffSessionTokenForStore,
   completeStaffFirstLoginPinForStore,
+  isTrivialPinServer,
+  isProductionRuntime,
   getShopRecord,
   checkRateLimit,
   normalizeBackendRole,
@@ -246,6 +259,95 @@ function pruneExpiredReportTokens() {
     changed = true;
   }
   if (changed) persistReportTokensNetlify();
+}
+
+function _sanitizePdfAscii(val, maxLen = 120) {
+  return String(val ?? '')
+    .replace(/\u20B9/g, 'Rs.')
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function _escapePdfLiteral(str) {
+  return String(str || '').replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+}
+
+function buildMinimalStatementPdfBuffer({ storeCode, start, end, transactions }) {
+  const safeStore = _sanitizePdfAscii(storeCode || 'STORE', 48);
+  const startDay = _sanitizePdfAscii(String(start || '').slice(0, 10), 16);
+  const endDay = _sanitizePdfAscii(String(end || '').slice(0, 10), 16);
+  const rows = Array.isArray(transactions) ? transactions : [];
+  let sumGross = 0;
+  let sumTax = 0;
+  let sumNet = 0;
+  for (const tx of rows) {
+    sumGross += Number(tx?.grossTotal ?? tx?.subtotal ?? tx?.total ?? tx?.amount ?? 0) || 0;
+    sumTax += Number(tx?.tax ?? tx?.gst ?? 0) || 0;
+    sumNet += Number(tx?.total ?? tx?.amount ?? 0) || 0;
+  }
+
+  const lines = [
+    `Billnaw POS Statement - ${safeStore}`,
+    `Period: ${startDay} to ${endDay}`,
+    `Records: ${rows.length} | Gross: Rs.${sumGross.toFixed(2)} | Tax: Rs.${sumTax.toFixed(2)} | Net: Rs.${sumNet.toFixed(2)}`,
+    '--------------------------------------------------------------------------',
+    'Date       | Bill No        | Mode    | Customer         | Net (Rs)'
+  ];
+  for (const tx of rows) {
+    const dt = _sanitizePdfAscii(String(tx.date || tx.createdAt || tx.created_at || tx.settled_at || '').slice(0, 10), 10).padEnd(10, ' ');
+    const bill = _sanitizePdfAscii(tx.billNo || tx.invoiceNo || tx.id || '-', 14).padEnd(14, ' ');
+    const mode = _sanitizePdfAscii(tx.paymentMode || tx.paymentMethod || 'Cash', 7).padEnd(7, ' ');
+    const cust = _sanitizePdfAscii(tx.customerName || tx.customer?.name || 'Walk-in', 16).padEnd(16, ' ');
+    const net = (Number(tx.total ?? tx.amount ?? 0) || 0).toFixed(2);
+    lines.push(`${dt} | ${bill} | ${mode} | ${cust} | ${net}`);
+  }
+
+  const LINES_PER_PAGE = 44;
+  const pageChunks = [];
+  for (let i = 0; i < lines.length; i += LINES_PER_PAGE) {
+    pageChunks.push(lines.slice(i, i + LINES_PER_PAGE));
+  }
+  if (pageChunks.length === 0) pageChunks.push(['Billnaw POS Statement (No records)']);
+
+  const objects = [];
+  const pageObjNums = pageChunks.map((_, idx) => 4 + idx * 2);
+  objects.push(`1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n`);
+  objects.push(`2 0 obj\n<< /Type /Pages /Kids [${pageObjNums.map(n => `${n} 0 R`).join(' ')}] /Count ${pageObjNums.length} >>\nendobj\n`);
+  objects.push(`3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n`);
+
+  pageChunks.forEach((chunk, idx) => {
+    const pageNum = 4 + idx * 2;
+    const contentNum = 5 + idx * 2;
+    const streamParts = ['BT', '/F1 10 Tf', '40 760 Td', '15 TL'];
+    chunk.forEach((line, lineIdx) => {
+      const esc = _escapePdfLiteral(line);
+      streamParts.push(lineIdx === 0 ? `(${esc}) Tj` : `T* (${esc}) Tj`);
+    });
+    streamParts.push('ET');
+    const streamStr = streamParts.join('\n') + '\n';
+    const streamLen = Buffer.byteLength(streamStr, 'latin1');
+    objects.push(`${pageNum} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentNum} 0 R >>\nendobj\n`);
+    objects.push(`${contentNum} 0 obj\n<< /Length ${streamLen} >>\nstream\n${streamStr}endstream\nendobj\n`);
+  });
+
+  const chunks = ['%PDF-1.4\n'];
+  let offset = Buffer.byteLength(chunks[0], 'latin1');
+  const offsets = [0];
+  for (const objStr of objects) {
+    offsets.push(offset);
+    chunks.push(objStr);
+    offset += Buffer.byteLength(objStr, 'latin1');
+  }
+  const xrefStart = offset;
+  let xref = `xref\n0 ${offsets.length}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i++) {
+    xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  const trailer = `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+  chunks.push(xref, trailer);
+  return Buffer.from(chunks.join(''), 'latin1');
 }
 
 function getClientIp(headers = {}) {
@@ -399,8 +501,101 @@ function sanitizeTenantStoreCode(event, body) {
 // -------------------------------------------------------------
 // Cloud Firestore & Netlify Blobs Helpers for Cross-Container State
 // -------------------------------------------------------------
-const FIRESTORE_OTP_URL = (email) =>
-  `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/clients/_auth/otp/${encodeURIComponent(email)}`;
+const ROLE_RANK_MAP = {
+  SuperAdmin: 100,
+  Owner: 90,
+  Admin: 80,
+  Manager: 60,
+  Cashier: 40,
+  'Floor Server': 30,
+  'Kitchen Chef': 20
+};
+
+function minRoleByRank(roleA, roleB) {
+  const normA = normalizeBackendRole(roleA || 'Floor Server');
+  const normB = normalizeBackendRole(roleB || 'Floor Server');
+  const rankA = ROLE_RANK_MAP[normA] || 0;
+  const rankB = ROLE_RANK_MAP[normB] || 0;
+  return rankA <= rankB ? normA : normB;
+}
+
+const consumedNetlifyTicketSigs = new Set();
+
+function hasConfiguredFirebaseCredentials() {
+  try {
+    if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+      const parsed = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+      if (parsed && parsed.client_email && parsed.private_key) return true;
+    }
+  } catch (_) {}
+  return Boolean(String(process.env.FIREBASE_CLIENT_EMAIL || '').trim() && String(process.env.FIREBASE_PRIVATE_KEY || '').trim());
+}
+
+function shouldFailClosedOtp() {
+  return Boolean(hasConfiguredFirebaseCredentials() || isProductionRuntime());
+}
+
+function hashOtpCode(otp, salt) {
+  return crypto.createHash('sha256').update(`${String(otp).trim()}:${String(salt).trim()}:billnaw_otp_v1`).digest('hex');
+}
+
+function timingSafeEqualStrings(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function parseOtpTicketPayloadLocal(ticket) {
+  if (!ticket || typeof ticket !== 'string') return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(ticket, 'base64url').toString('utf8'));
+    return (parsed && typeof parsed === 'object') ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function checkOtpTicketSignatureOnly(email, submittedOtp, allowedPurposes, ticket, expectedGeneration = null) {
+  if (!ticket || typeof ticket !== 'string') return { valid: false, parsed: null };
+  try {
+    const normEmail = normalizeEmail(email);
+    const cleanOtp = cleanOtpInput(submittedOtp);
+    if (!normEmail || !cleanOtp || !/^\d{6}$/.test(cleanOtp)) return { valid: false, parsed: null };
+    const parsed = parseOtpTicketPayloadLocal(ticket);
+    if (!parsed) return { valid: false, parsed: null };
+    if (normalizeEmail(parsed.email) !== normEmail) return { valid: false, parsed };
+    const purpList = Array.isArray(allowedPurposes) ? allowedPurposes : [allowedPurposes];
+    if (purpList.length > 0 && !purpList.includes(parsed.purpose)) {
+      return { valid: false, wrongPurpose: true, parsed };
+    }
+    if (expectedGeneration && parsed.generation && parsed.generation !== expectedGeneration) {
+      return { valid: false, staleGeneration: true, parsed };
+    }
+    if (Date.now() > Number(parsed.expiresAt || 0)) return { valid: false, parsed };
+    const secret = getAuthTokenSecret();
+    const hmacInput = parsed.generation
+      ? `${normEmail}:${cleanOtp}:${parsed.purpose}:${parsed.expiresAt}:${parsed.salt}:${parsed.generation}`
+      : `${normEmail}:${cleanOtp}:${parsed.purpose}:${parsed.expiresAt}:${parsed.salt}`;
+    const expectedSig = crypto.createHmac('sha256', secret).update(hmacInput).digest('hex');
+    const bufA = Buffer.from(String(parsed.sig || ''), 'utf8');
+    const bufB = Buffer.from(expectedSig, 'utf8');
+    const matches = bufA.length > 0 && bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+    return { valid: matches, parsed };
+  } catch (_) {
+    return { valid: false, parsed: null };
+  }
+}
+
+const FIRESTORE_OTP_URL = (email) => {
+  const docPath = getOtpDocPath(email) || `clients/_auth/otp/${encodeURIComponent(email)}`;
+  return `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/${docPath}`;
+};
+
+const FIRESTORE_OTP_TICKET_URL = (sig) => {
+  const docPath = getOtpTicketDocPath(sig);
+  return `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/${docPath}`;
+};
 
 async function getNetlifyOtpBlobStore() {
   try {
@@ -431,16 +626,38 @@ export { generateOtpTicket, verifyOtpTicket, memoryOtpStore, recentVerifiedOtpSt
 async function persistOtpToFirestore(record) {
   if (!record || !record.email) return false;
   const email = normalizeEmail(record.email);
+  const emailHash = crypto.createHash('sha256').update(email).digest('hex');
+  const otpSalt = record.otpSalt || crypto.randomBytes(8).toString('hex');
+  const otpHash = record.otpHash || (record.otp ? hashOtpCode(record.otp, otpSalt) : '');
+  const generation = record.generation || `${record.createdAt || Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
+  const normalizedRecord = {
+    ...record,
+    email,
+    emailHash,
+    otpSalt,
+    otpHash,
+    generation,
+    maxAttempts: Number(record.maxAttempts || 3),
+    locked: Boolean(record.locked),
+    consumed: Boolean(record.consumed),
+    updatedAt: record.updatedAt || Date.now()
+  };
 
   // 1. In-memory cache (L1 - instant local)
-  memoryOtpStore.set(email, record);
+  memoryOtpStore.set(email, normalizedRecord);
+
+  const failClosed = shouldFailClosedOtp();
 
   // 2. Netlify Blobs (L2 - shared across all Netlify serverless containers)
+  let blobOk = false;
+  let blobStorePresent = false;
   try {
     const blobStore = await getNetlifyOtpBlobStore();
     if (blobStore) {
+      blobStorePresent = true;
       const key = getOtpBlobKey(email);
-      await blobStore.setJSON(key, record);
+      await blobStore.setJSON(key, normalizedRecord);
+      blobOk = true;
     }
   } catch (blobErr) {
     if (process.env.NODE_ENV !== 'test') {
@@ -448,29 +665,36 @@ async function persistOtpToFirestore(record) {
     }
   }
 
-  // 3. Firestore REST API (L3 - external cloud db)
+  // 3. Firestore REST API (L3 - atomic external cloud db, hashed OTP only)
   try {
     const fsAuth = await getFirestoreAuthHeaders();
+    const fields = {
+      emailHash: normalizedRecord.emailHash,
+      otpHash: normalizedRecord.otpHash,
+      otpSalt: normalizedRecord.otpSalt,
+      purpose: normalizedRecord.purpose || 'login',
+      generation: normalizedRecord.generation,
+      createdAt: Number(normalizedRecord.createdAt || Date.now()),
+      expiresAt: Number(normalizedRecord.expiresAt || Date.now() + 600000),
+      resendAvailableAt: Number(normalizedRecord.resendAvailableAt || 0),
+      attempts: Number(normalizedRecord.attempts || 0),
+      maxAttempts: Number(normalizedRecord.maxAttempts || 3),
+      consumed: Boolean(normalizedRecord.consumed),
+      locked: Boolean(normalizedRecord.locked),
+      updatedAt: Number(normalizedRecord.updatedAt || Date.now())
+    };
     const res = await fetch(FIRESTORE_OTP_URL(email), {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', ...fsAuth },
-      body: JSON.stringify({
-        fields: {
-          otp: { stringValue: String(record.otp) },
-          email: { stringValue: email },
-          purpose: { stringValue: record.purpose || 'login' },
-          createdAt: { integerValue: String(record.createdAt) },
-          expiresAt: { integerValue: String(record.expiresAt) },
-          resendAvailableAt: { integerValue: String(record.resendAvailableAt || 0) },
-          attempts: { integerValue: String(record.attempts || 0) },
-          consumed: { booleanValue: Boolean(record.consumed) }
-        }
-      })
+      body: JSON.stringify({ fields: jsonToFirestoreFields(fields) })
     });
-    return Boolean(res && res.ok);
+    if (res && res.ok) return true;
+    if (failClosed) return false;
+    return blobOk;
   } catch (err) {
     console.warn('[SERVERLESS OTP] Firestore write warning:', err.message);
-    return false;
+    if (failClosed) return false;
+    return blobOk || !blobStorePresent;
   }
 }
 
@@ -479,6 +703,7 @@ async function retrieveOtpFromFirestore(email) {
   if (!normEmail) return null;
 
   const memRecord = memoryOtpStore.get(normEmail);
+  const failClosed = shouldFailClosedOtp();
 
   // 1. Query L2 Netlify Blobs (authoritative multi-instance persistence)
   let blobStoreFound = false;
@@ -509,59 +734,86 @@ async function retrieveOtpFromFirestore(email) {
     return blobRecord;
   }
 
-  // 2. Check local memory (L1) - DO NOT DELETE if Blobs was null or empty!
-  if (memRecord && !memRecord.consumed && !memRecord.locked && Date.now() <= memRecord.expiresAt) {
-    return memRecord;
-  }
-
-  // 3. Fallback to L3 Firestore REST API
+  // 2. Check L3 Firestore REST API first when Firebase credentials/prod are active (multi-container authoritative)
+  let fsError = false;
+  let fsErrorStatus = 503;
   try {
     const fsAuth = await getFirestoreAuthHeaders();
     const res = await fetch(FIRESTORE_OTP_URL(normEmail), { headers: { ...fsAuth } });
     if (res && res.ok) {
       const json = await res.json();
       if (json && json.fields) {
+        const parsed = firestoreValueToJson({ mapValue: { fields: json.fields } });
         const firestoreRecord = {
-          otp: json.fields.otp?.stringValue,
-          email: json.fields.email?.stringValue,
-          purpose: json.fields.purpose?.stringValue || 'login',
-          createdAt: parseInt(json.fields.createdAt?.integerValue || '0', 10),
-          expiresAt: parseInt(json.fields.expiresAt?.integerValue || '0', 10),
-          resendAvailableAt: parseInt(json.fields.resendAvailableAt?.integerValue || '0', 10),
-          attempts: parseInt(json.fields.attempts?.integerValue || '0', 10),
-          consumed: json.fields.consumed?.booleanValue === true,
-          locked: json.fields.locked?.booleanValue === true
+          otp: parsed.otp,
+          otpHash: parsed.otpHash || '',
+          otpSalt: parsed.otpSalt || '',
+          email: parsed.email || normEmail,
+          emailHash: parsed.emailHash || '',
+          purpose: parsed.purpose || 'login',
+          generation: parsed.generation || '',
+          createdAt: Number(parsed.createdAt || 0),
+          expiresAt: Number(parsed.expiresAt || 0),
+          resendAvailableAt: Number(parsed.resendAvailableAt || 0),
+          attempts: Number(parsed.attempts || 0),
+          maxAttempts: Number(parsed.maxAttempts || 3),
+          consumed: parsed.consumed === true,
+          locked: parsed.locked === true,
+          _updateTime: typeof json.updateTime === 'string' ? json.updateTime : ''
         };
         if (!firestoreRecord.consumed && !firestoreRecord.locked && Date.now() <= firestoreRecord.expiresAt) {
           memoryOtpStore.set(normEmail, firestoreRecord);
           return firestoreRecord;
-        } else if (firestoreRecord.consumed || firestoreRecord.locked) {
-          memoryOtpStore.delete(normEmail);
-          return firestoreRecord;
         }
+        memoryOtpStore.delete(normEmail);
+        return firestoreRecord;
       }
+    } else if (res && res.status !== 404) {
+      fsError = true;
+      fsErrorStatus = res.status;
     }
   } catch (err) {
     console.warn('[SERVERLESS OTP] Firestore read warning:', err.message);
+    fsError = true;
+  }
+
+  if (fsError && failClosed) {
+    return { _fetchError: true, status: fsErrorStatus };
+  }
+
+  // 3. Fallback to local memory (L1) only in local/non-fail-closed or 404 miss
+  if (memRecord && !memRecord.consumed && !memRecord.locked && Date.now() <= memRecord.expiresAt) {
+    return memRecord;
   }
 
   return null;
 }
 
-async function markOtpConsumedOrLocked(email, status = 'consumed') {
+async function markOtpConsumedOrLocked(email, status = 'consumed', expectedUpdateTime = '', existingRecord = null) {
   const normEmail = normalizeEmail(email);
-  if (!normEmail) return;
+  if (!normEmail) return { ok: false, status: 400 };
+  const now = Date.now();
+  const emailHash = crypto.createHash('sha256').update(normEmail).digest('hex');
+  const isLocked = status === 'locked';
+  const maxAtt = Number(existingRecord?.maxAttempts || 3);
+  const nextAttempts = isLocked ? maxAtt : Number(existingRecord?.attempts || 0);
 
   const tombstone = {
+    ...(existingRecord && typeof existingRecord === 'object' ? existingRecord : {}),
     email: normEmail,
+    emailHash,
     consumed: true,
-    locked: status === 'locked',
+    locked: isLocked,
+    attempts: nextAttempts,
+    maxAttempts: maxAtt,
     status,
-    updatedAt: Date.now(),
-    expiresAt: Date.now() + (10 * 60 * 1000)
+    updatedAt: now,
+    expiresAt: now + (10 * 60 * 1000)
   };
+  delete tombstone.otp;
 
   memoryOtpStore.set(normEmail, tombstone);
+  const failClosed = shouldFailClosedOtp();
 
   try {
     const blobStore = await getNetlifyOtpBlobStore();
@@ -569,27 +821,319 @@ async function markOtpConsumedOrLocked(email, status = 'consumed') {
       const key = getOtpBlobKey(normEmail);
       await blobStore.setJSON(key, tombstone);
     }
-  } catch (_) {}
+  } catch (blobErr) {
+    if (failClosed) {
+      return { ok: false, status: 503, error: blobErr?.message || 'Failed to persist OTP tombstone in Blobs.' };
+    }
+  }
 
   try {
     const fsAuth = await getFirestoreAuthHeaders();
-    await fetch(FIRESTORE_OTP_URL(normEmail), {
+    const maskFields = ['emailHash', 'consumed', 'locked', 'attempts', 'maxAttempts', 'updatedAt', 'expiresAt'];
+    const maskQuery = maskFields.map(f => `updateMask.fieldPaths=${f}`).join('&');
+    const casQuery = expectedUpdateTime ? `&currentDocument.updateTime=${encodeURIComponent(expectedUpdateTime)}` : '';
+    const res = await fetch(`${FIRESTORE_OTP_URL(normEmail)}?${maskQuery}${casQuery}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', ...fsAuth },
       body: JSON.stringify({
-        fields: {
-          email: { stringValue: normEmail },
-          consumed: { booleanValue: true },
-          locked: { booleanValue: status === 'locked' },
-          expiresAt: { integerValue: String(tombstone.expiresAt) }
-        }
+        fields: jsonToFirestoreFields({
+          emailHash,
+          consumed: true,
+          locked: isLocked,
+          attempts: nextAttempts,
+          maxAttempts: maxAtt,
+          updatedAt: now,
+          expiresAt: tombstone.expiresAt
+        })
       })
-    }).catch(() => {});
-  } catch (_) {}
+    });
+    if (!res) {
+      return failClosed ? { ok: false, status: 503, error: 'Failed to persist OTP tombstone.' } : { ok: true };
+    }
+    if (res.status === 409 || res.status === 412) {
+      return { ok: false, conflict: true, status: res.status };
+    }
+    if (!res.ok && failClosed) {
+      return { ok: false, status: 503, error: 'Failed to persist OTP tombstone to Firestore.' };
+    }
+    return { ok: true };
+  } catch (err) {
+    if (failClosed) {
+      return { ok: false, status: 503, error: err?.message || 'Failed to persist OTP tombstone.' };
+    }
+    return { ok: true };
+  }
 }
 
 async function removeOtpFromFirestore(email) {
   return markOtpConsumedOrLocked(email, 'consumed');
+}
+
+async function patchOtpAttemptWithCas(email, record, nextAttempts) {
+  const normEmail = normalizeEmail(email);
+  const now = Date.now();
+  const updated = {
+    ...record,
+    attempts: nextAttempts,
+    updatedAt: now
+  };
+  memoryOtpStore.set(normEmail, updated);
+  const failClosed = shouldFailClosedOtp();
+
+  try {
+    const blobStore = await getNetlifyOtpBlobStore();
+    if (blobStore) {
+      await blobStore.setJSON(getOtpBlobKey(normEmail), updated);
+    }
+  } catch (blobErr) {
+    if (failClosed) {
+      return { ok: false, status: 503, error: blobErr?.message || 'Failed to persist OTP attempt state.' };
+    }
+  }
+
+  try {
+    const fsAuth = await getFirestoreAuthHeaders();
+    const casQuery = record._updateTime ? `&currentDocument.updateTime=${encodeURIComponent(record._updateTime)}` : '';
+    const res = await fetch(`${FIRESTORE_OTP_URL(normEmail)}?updateMask.fieldPaths=attempts&updateMask.fieldPaths=updatedAt${casQuery}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...fsAuth },
+      body: JSON.stringify({
+        fields: jsonToFirestoreFields({
+          attempts: nextAttempts,
+          updatedAt: now
+        })
+      })
+    });
+    if (!res) {
+      return failClosed ? { ok: false, status: 503, error: 'Failed to update OTP attempt counter.' } : { ok: true };
+    }
+    if (res.status === 409 || res.status === 412) {
+      return { ok: false, conflict: true, status: res.status };
+    }
+    if (!res.ok && failClosed) {
+      return { ok: false, status: 503, error: 'Failed to persist OTP attempt counter.' };
+    }
+    return { ok: true };
+  } catch (err) {
+    if (failClosed) {
+      return { ok: false, status: 503, error: err?.message || 'Failed to update OTP attempt counter.' };
+    }
+    return { ok: true };
+  }
+}
+
+async function claimOtpTicketTombstone(email, parsedTicket) {
+  const sig = parsedTicket?.sig;
+  if (!sig) return { ok: false, status: 400, error: 'Invalid OTP ticket.' };
+  if (consumedNetlifyTicketSigs.has(sig)) {
+    return { ok: false, status: 401, error: 'OTP ticket has already been used.' };
+  }
+
+  const failClosed = shouldFailClosedOtp();
+  const now = Date.now();
+  const normEmail = normalizeEmail(email);
+
+  try {
+    const fsAuth = await getFirestoreAuthHeaders();
+    const res = await fetch(`${FIRESTORE_OTP_TICKET_URL(sig)}?currentDocument.exists=false`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...fsAuth },
+      body: JSON.stringify({
+        fields: jsonToFirestoreFields({
+          sigHash: crypto.createHash('sha256').update(sig).digest('hex'),
+          emailHash: crypto.createHash('sha256').update(normEmail).digest('hex'),
+          purpose: parsedTicket.purpose || '',
+          generation: parsedTicket.generation || '',
+          consumedAt: now,
+          expiresAt: Number(parsedTicket.expiresAt || (now + 10 * 60 * 1000))
+        })
+      })
+    });
+    if (res && (res.status === 409 || res.status === 412)) {
+      return { ok: false, status: 401, error: 'OTP ticket has already been used.' };
+    }
+    if ((!res || !res.ok) && failClosed) {
+      return { ok: false, status: 503, error: 'Failed to persist OTP ticket replay protection.' };
+    }
+  } catch (err) {
+    if (failClosed) {
+      return { ok: false, status: 503, error: err?.message || 'Failed to persist OTP ticket replay protection.' };
+    }
+  }
+
+  consumedNetlifyTicketSigs.add(sig);
+  setTimeout(() => consumedNetlifyTicketSigs.delete(sig), 10 * 60 * 1000).unref?.();
+  return { ok: true };
+}
+
+async function verifyAndConsumeNetlifyOtp({
+  email,
+  submittedOtp,
+  allowedPurposes,
+  otpTicket = null,
+  allowIdempotentReplay = false
+}) {
+  const normEmail = normalizeEmail(email);
+  const cleanOtp = cleanOtpInput(submittedOtp);
+  const purpList = Array.isArray(allowedPurposes) && allowedPurposes.length > 0 ? allowedPurposes : ['login', 'signup'];
+  const failClosed = shouldFailClosedOtp();
+
+  for (let casAttempt = 0; casAttempt < 3; casAttempt++) {
+    let record = await retrieveOtpFromFirestore(normEmail);
+    if (record && record._fetchError) {
+      return { ok: false, status: 503, error: 'Verification service temporarily unavailable. Please try again.' };
+    }
+    if (!record && !failClosed) {
+      record = memoryOtpStore.get(normEmail) || null;
+    }
+
+    if (record && (record.locked || Number(record.attempts || 0) >= Number(record.maxAttempts || 3))) {
+      const lockRes = await markOtpConsumedOrLocked(normEmail, 'locked', record._updateTime || '', record);
+      if (lockRes.conflict) continue;
+      if (!lockRes.ok && failClosed) {
+        return { ok: false, status: 503, error: 'Verification service temporarily unavailable. Please try again.' };
+      }
+      return {
+        ok: false,
+        status: 429,
+        attemptsRemaining: 0,
+        error: 'Too many incorrect attempts. Please request a new verification code.'
+      };
+    }
+
+    if (record && record.consumed) {
+      if (allowIdempotentReplay) {
+        const recent = getRecentVerifiedOtpSession(normEmail, cleanOtp);
+        if (recent) {
+          return { ok: true, idempotentPayload: recent };
+        }
+      }
+      return {
+        ok: false,
+        status: 400,
+        error: 'Verification code has already been used. Please request a new code.'
+      };
+    }
+
+    const parsedTicket = otpTicket ? parseOtpTicketPayloadLocal(otpTicket) : null;
+    if (record && record.generation && parsedTicket?.generation && parsedTicket.generation !== record.generation) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'Superseded or stale verification code. Please use the latest code.'
+      };
+    }
+
+    const now = Date.now();
+    if (record && now <= Number(record.expiresAt || 0)) {
+      if (!purpList.includes(record.purpose)) {
+        return {
+          ok: false,
+          status: 400,
+          error: 'Invalid OTP purpose for this operation.'
+        };
+      }
+
+      let isMatch = false;
+      if (record.otpHash && record.otpSalt) {
+        isMatch = timingSafeEqualStrings(hashOtpCode(cleanOtp, record.otpSalt), String(record.otpHash));
+      } else if (record.otp !== undefined && record.otp !== null) {
+        const cleanRecOtp = cleanOtpInput(record.otp);
+        const bufA = Buffer.from(cleanRecOtp, 'utf8');
+        const bufB = Buffer.from(cleanOtp, 'utf8');
+        isMatch = bufA.length > 0 && bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+      }
+
+      const ticketCheck = (!isMatch && otpTicket)
+        ? checkOtpTicketSignatureOnly(normEmail, cleanOtp, purpList, otpTicket, record.generation || null)
+        : (isMatch && otpTicket
+            ? checkOtpTicketSignatureOnly(normEmail, cleanOtp, purpList, otpTicket, record.generation || null)
+            : null);
+
+      if (!isMatch && (!ticketCheck || !ticketCheck.valid)) {
+        const nextAttempts = Number(record.attempts || 0) + 1;
+        const maxAtt = Number(record.maxAttempts || 3);
+        if (nextAttempts >= maxAtt) {
+          const lockRes = await markOtpConsumedOrLocked(normEmail, 'locked', record._updateTime || '', record);
+          if (lockRes.conflict) continue;
+          if (!lockRes.ok && failClosed) {
+            return { ok: false, status: 503, error: 'Failed to update OTP lockout state. Please try again.' };
+          }
+          return {
+            ok: false,
+            status: 429,
+            attemptsRemaining: 0,
+            error: 'Too many incorrect attempts. Please request a new verification code.'
+          };
+        }
+        const attRes = await patchOtpAttemptWithCas(normEmail, record, nextAttempts);
+        if (attRes.conflict) continue;
+        if (!attRes.ok && failClosed) {
+          return { ok: false, status: 503, error: 'Failed to update OTP attempt state. Please try again.' };
+        }
+        const remaining = Math.max(0, maxAtt - nextAttempts);
+        return {
+          ok: false,
+          status: 400,
+          attemptsRemaining: remaining,
+          error: `Invalid verification code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
+        };
+      }
+
+      if (ticketCheck && ticketCheck.valid && ticketCheck.parsed?.sig && consumedNetlifyTicketSigs.has(ticketCheck.parsed.sig)) {
+        return { ok: false, status: 401, error: 'OTP ticket has already been used.' };
+      }
+
+      const consumeRes = await markOtpConsumedOrLocked(normEmail, 'consumed', record._updateTime || '', record);
+      if (consumeRes.conflict) continue;
+      if (!consumeRes.ok && failClosed) {
+        return { ok: false, status: 503, error: 'Failed to consume verification code. Please try again.' };
+      }
+
+      if (ticketCheck && ticketCheck.valid && ticketCheck.parsed?.sig) {
+        const claimRes = await claimOtpTicketTombstone(normEmail, ticketCheck.parsed);
+        if (!claimRes.ok) return claimRes;
+        // Also mark inside shared auth-service ticket set for direct unit helper parity
+        verifyOtpTicket(normEmail, cleanOtp, purpList, otpTicket, record.generation || null);
+      }
+
+      return { ok: true, record };
+    }
+
+    // No active record in Blobs/Firestore -> verify cryptographic ticket & claim atomic ticket tombstone
+    if (!otpTicket) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Verification code has expired or was not requested. Please click Resend Code.'
+      };
+    }
+
+    const ticketCheck = checkOtpTicketSignatureOnly(normEmail, cleanOtp, purpList, otpTicket, null);
+    if (!ticketCheck.valid || !ticketCheck.parsed?.sig) {
+      return {
+        ok: false,
+        status: 400,
+        error: ticketCheck.wrongPurpose
+          ? 'Invalid OTP purpose for this operation.'
+          : 'Verification code has expired or was not requested. Please click Resend Code.'
+      };
+    }
+
+    const claimRes = await claimOtpTicketTombstone(normEmail, ticketCheck.parsed);
+    if (!claimRes.ok) return claimRes;
+    if (!verifyOtpTicket(normEmail, cleanOtp, purpList, otpTicket, null)) {
+      return { ok: false, status: 401, error: 'OTP ticket has already been used.' };
+    }
+
+    const markRes = await markOtpConsumedOrLocked(normEmail, 'consumed', record?._updateTime || '', record || null);
+    if (!markRes.ok && !markRes.conflict && failClosed) {
+      return { ok: false, status: 503, error: 'Failed to persist OTP consumption.' };
+    }
+    return { ok: true, record: null };
+  }
+
+  return { ok: false, status: 409, error: 'Concurrent OTP verification conflict. Please try again.' };
 }
 
 const FIRESTORE_USER_URL = (email) =>
@@ -1531,7 +2075,7 @@ export async function handler(event, context) {
     const { staffId, staff } = body || {};
     try {
       const result = await deleteStaffFromFirestoreREST(storeCode, staffId, staff);
-      return jsonResponse(result.success ? 200 : 500, result, extraHeaders);
+      return jsonResponse(result.success ? 200 : (result.status >= 400 ? result.status : 500), result, extraHeaders);
     } catch (err) {
       return jsonResponse(500, { success: false, error: err.message || 'Staff deletion sync failed' }, extraHeaders);
     }
@@ -1689,8 +2233,30 @@ export async function handler(event, context) {
   // Route: /subscription/features
   // -----------------------------------------------------------
   if (event.httpMethod === 'GET' && (cleanPath === '/subscription/features' || cleanPath.endsWith('/subscription/features'))) {
+    let resolvedValidUntil = null;
+    try {
+      const q = event.queryStringParameters || {};
+      const storeCode = sanitizeTenantStoreCode(event, body) || '';
+      const rawEmail = q.email || q.shopEmail || headers['x-shop-email'] || headers['X-Shop-Email'] || '';
+      const cleanEmail = rawEmail ? normalizeEmail(rawEmail) : '';
+      const rawTok = extractAuthToken(event, body, { allowBodyToken: false, allowQueryToken: false });
+      let lookupStore = storeCode;
+      let lookupEmail = cleanEmail;
+      if (rawTok) {
+        const authCheck = verifyTenantAuthorization({ token: rawTok, targetStoreCode: storeCode || null, allowGracefulMigration: false });
+        if (authCheck.authorized) {
+          lookupStore = lookupStore || authCheck.storeCode || '';
+          lookupEmail = lookupEmail || normalizeEmail(authCheck.user?.email || '');
+        }
+      }
+      if (lookupStore || (lookupEmail && isValidEmail(lookupEmail))) {
+        const sub = await getShopSubscription(lookupStore, lookupEmail).catch(() => null);
+        if (sub && sub.validUntil) resolvedValidUntil = sub.validUntil;
+      }
+    } catch (_) {}
     return jsonResponse(200, {
       success: true,
+      validUntil: resolvedValidUntil,
       features: {
         maxTerminals: 10,
         unlimitedOrders: true,
@@ -2298,16 +2864,20 @@ export async function handler(event, context) {
     }
 
     const email = normalizeEmail(body.email);
-    const purpose = body.purpose || 'login';
+    const rawPurpose = typeof body.purpose === 'string' ? body.purpose.trim() : 'login';
+    const purpose = ['login', 'signup'].includes(rawPurpose) ? rawPurpose : 'login';
 
     if (!isValidEmail(email)) {
       return jsonResponse(400, { success: false, error: 'Please enter a valid email address.' });
     }
 
     const now = Date.now();
-    const existing = memoryOtpStore.get(email) || await retrieveOtpFromFirestore(email);
-    if (existing && !existing.consumed && now < existing.resendAvailableAt) {
-      const retryAfter = Math.ceil((existing.resendAvailableAt - now) / 1000);
+    const existing = await retrieveOtpFromFirestore(email) || (!shouldFailClosedOtp() ? memoryOtpStore.get(email) : null);
+    if (existing && existing._fetchError) {
+      return jsonResponse(503, { success: false, error: 'Verification service temporarily unavailable. Please try again.' });
+    }
+    if (existing && !existing.consumed && !existing.locked && now < Number(existing.resendAvailableAt || 0)) {
+      const retryAfter = Math.ceil((Number(existing.resendAvailableAt) - now) / 1000);
       return jsonResponse(429, {
         success: false,
         error: `Please wait ${retryAfter} seconds before requesting a new code.`,
@@ -2315,24 +2885,40 @@ export async function handler(event, context) {
       });
     }
 
-    // Generate 6-digit cryptographic numeric OTP
+    // Generate 6-digit cryptographic numeric OTP + unique generation ID
     const otp = crypto.randomInt(100000, 1000000).toString();
+    const otpSalt = crypto.randomBytes(8).toString('hex');
+    const otpHash = hashOtpCode(otp, otpSalt);
+    const generation = `${now}_${crypto.randomBytes(8).toString('hex')}`;
     const record = {
       email,
-      otp,
+      ...(process.env.NODE_ENV === 'test' ? { otp } : {}),
+      otpHash,
+      otpSalt,
       purpose,
+      generation,
       createdAt: now,
       expiresAt: now + (600 * 1000), // 10 minutes
       resendAvailableAt: now + (60 * 1000), // 60 seconds
       attempts: 0,
-      consumed: false
+      maxAttempts: 3,
+      consumed: false,
+      locked: false,
+      updatedAt: now
     };
 
     // Cache locally & persist in Firestore for serverless multi-instance availability
     memoryOtpStore.set(email, record);
-    await persistOtpToFirestore(record);
+    const persisted = await persistOtpToFirestore(record);
+    if (!persisted && shouldFailClosedOtp()) {
+      memoryOtpStore.delete(email);
+      return jsonResponse(503, {
+        success: false,
+        error: 'Failed to persist verification code. Please try again.'
+      });
+    }
 
-    const otpTicket = generateOtpTicket(email, otp, purpose);
+    const otpTicket = generateOtpTicket(email, otp, purpose, generation);
 
     // Send the real email via Nodemailer and AWAIT completion
     try {
@@ -2388,85 +2974,26 @@ export async function handler(event, context) {
     const recentSession = getRecentVerifiedOtpSession(email, submittedOtp);
     if (recentSession) {
       console.log(`[NETLIFY API] 🔄 Concurrent duplicate verify-otp resolved idempotently for ${email}`);
-      return jsonResponse(200, recentSession);
+      return jsonResponse(200, stripCredentialsFromStorePayload(recentSession));
     }
 
-    // Always check authoritative persistence across containers
-    let record = await retrieveOtpFromFirestore(email);
-    if (!record) {
-      record = memoryOtpStore.get(email);
-    }
-
-    if (record && (record.locked || (record.attempts && record.attempts >= 3))) {
-      await markOtpConsumedOrLocked(email, 'locked');
-      return jsonResponse(429, {
+    const otpCheck = await verifyAndConsumeNetlifyOtp({
+      email,
+      submittedOtp,
+      allowedPurposes: ['login', 'signup'],
+      otpTicket: body.otpTicket || null,
+      allowIdempotentReplay: true
+    });
+    if (!otpCheck.ok) {
+      return jsonResponse(otpCheck.status || 400, {
         success: false,
-        error: 'Too many incorrect attempts. Please request a new verification code.'
+        error: otpCheck.error || 'Verification code has expired or was not requested. Please click Resend Code.',
+        ...(otpCheck.attemptsRemaining !== undefined ? { attemptsRemaining: otpCheck.attemptsRemaining } : {})
       });
     }
-
-    if (record && record.consumed) {
-      const recentSession = getRecentVerifiedOtpSession(email, submittedOtp);
-      if (recentSession) {
-        console.log(`[NETLIFY API] 🔄 Concurrent duplicate verify-otp resolved idempotently for ${email}`);
-        return jsonResponse(200, recentSession);
-      }
-      return jsonResponse(400, {
-        success: false,
-        error: 'Verification code has already been used. Please request a new code.'
-      });
+    if (otpCheck.idempotentPayload) {
+      return jsonResponse(200, stripCredentialsFromStorePayload(otpCheck.idempotentPayload));
     }
-
-    const now = Date.now();
-    let otpValid = false;
-
-    if (record && now <= record.expiresAt && record.purpose !== 'admin-pin-reset') {
-      const cleanRecordOtp = cleanOtpInput(record.otp);
-      const bufA = Buffer.from(cleanRecordOtp, 'utf8');
-      const bufB = Buffer.from(submittedOtp, 'utf8');
-      const isMatch = bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
-
-      if (isMatch) {
-        otpValid = true;
-      } else if (body.otpTicket && (verifyOtpTicket(email, submittedOtp, 'login', body.otpTicket) || verifyOtpTicket(email, submittedOtp, 'signup', body.otpTicket))) {
-        otpValid = true;
-      } else {
-        record.attempts = (record.attempts || 0) + 1;
-        if (record.attempts >= 3) {
-          record.locked = true;
-          record.consumed = true;
-          await markOtpConsumedOrLocked(email, 'locked');
-          return jsonResponse(429, {
-            success: false,
-            error: 'Too many incorrect attempts. Please request a new verification code.'
-          });
-        }
-        memoryOtpStore.set(email, record);
-        await persistOtpToFirestore(record);
-        const remaining = Math.max(0, 3 - record.attempts);
-        return jsonResponse(400, {
-          success: false,
-          error: `Invalid verification code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
-        });
-      }
-    }
-
-    // Cryptographic ticket fallback for multi-container serverless execution when record is absent
-    if (!otpValid && body.otpTicket) {
-      if (verifyOtpTicket(email, submittedOtp, 'login', body.otpTicket) || verifyOtpTicket(email, submittedOtp, 'signup', body.otpTicket)) {
-        otpValid = true;
-      }
-    }
-
-    if (!otpValid) {
-      return jsonResponse(400, {
-        success: false,
-        error: 'Verification code has expired or was not requested. Please click Resend Code.'
-      });
-    }
-
-    // Code is valid! Consume and mark tombstone to prevent replay
-    await markOtpConsumedOrLocked(email, 'consumed');
 
     // Generate authenticated token & store tenant code safely
     let existingUser = await retrieveAuthUserFromFirestore(email);
@@ -2588,7 +3115,7 @@ export async function handler(event, context) {
         role: resolvedRole,
         isOwner: isResolvedOwner
       },
-      shop: existingShop ? {
+      shop: stripCredentialsFromStorePayload(existingShop ? {
         storeCode: cleanStoreCode,
         name: resolvedShopName,
         profile: existingShop.profile,
@@ -2602,7 +3129,7 @@ export async function handler(event, context) {
       } : {
         name: resolvedShopName,
         storeCode: cleanStoreCode
-      },
+      }),
       message: 'Email verified successfully!'
     };
 
@@ -2631,9 +3158,12 @@ export async function handler(event, context) {
     }
 
     const now = Date.now();
-    const existing = memoryOtpStore.get(email) || await retrieveOtpFromFirestore(email);
-    if (existing && !existing.consumed && now < existing.resendAvailableAt) {
-      const retryAfter = Math.ceil((existing.resendAvailableAt - now) / 1000);
+    const existing = await retrieveOtpFromFirestore(email) || (!shouldFailClosedOtp() ? memoryOtpStore.get(email) : null);
+    if (existing && existing._fetchError) {
+      return jsonResponse(503, { success: false, error: 'Verification service temporarily unavailable. Please try again.' });
+    }
+    if (existing && !existing.consumed && !existing.locked && now < Number(existing.resendAvailableAt || 0)) {
+      const retryAfter = Math.ceil((Number(existing.resendAvailableAt) - now) / 1000);
       return jsonResponse(429, {
         success: false,
         error: `Please wait ${retryAfter} seconds before requesting a new code.`,
@@ -2642,20 +3172,36 @@ export async function handler(event, context) {
     }
 
     const otp = crypto.randomInt(100000, 1000000).toString();
-    const otpTicket = generateOtpTicket(email, otp, 'admin-pin-reset');
+    const otpSalt = crypto.randomBytes(8).toString('hex');
+    const otpHash = hashOtpCode(otp, otpSalt);
+    const generation = `${now}_${crypto.randomBytes(8).toString('hex')}`;
+    const otpTicket = generateOtpTicket(email, otp, 'admin-pin-reset', generation);
     const record = {
       email,
-      otp,
+      ...(process.env.NODE_ENV === 'test' ? { otp } : {}),
+      otpHash,
+      otpSalt,
       purpose: 'admin-pin-reset',
+      generation,
       createdAt: now,
       expiresAt: now + (600 * 1000),
       resendAvailableAt: now + (60 * 1000),
       attempts: 0,
-      consumed: false
+      maxAttempts: 3,
+      consumed: false,
+      locked: false,
+      updatedAt: now
     };
 
     memoryOtpStore.set(email, record);
-    await persistOtpToFirestore(record);
+    const persisted = await persistOtpToFirestore(record);
+    if (!persisted && shouldFailClosedOtp()) {
+      memoryOtpStore.delete(email);
+      return jsonResponse(503, {
+        success: false,
+        error: 'Failed to persist PIN reset verification code. Please try again.'
+      });
+    }
 
     try {
       await dispatchEmail(email, otp, 'admin-pin-reset');
@@ -2710,71 +3256,11 @@ export async function handler(event, context) {
     if (!/^\d{4}$/.test(newPin)) {
       return jsonResponse(400, { success: false, error: 'PIN must be exactly 4 numeric digits.' });
     }
-    if (/^(\d)\1{3}$/.test(newPin) || ['1234', '4321', '1111', '0000'].includes(newPin)) {
+    if (isTrivialPinServer(newPin)) {
       return jsonResponse(400, {
         success: false,
         error: 'Please choose a non-trivial PIN (cannot be repetitive like 0000, 1111 or sequential like 1234, 4321).'
       });
-    }
-
-    let record = await retrieveOtpFromFirestore(email);
-    if (!record) {
-      record = memoryOtpStore.get(email);
-    }
-
-    if (record && (record.locked || (record.attempts && record.attempts >= 3))) {
-      await markOtpConsumedOrLocked(email, 'locked');
-      return jsonResponse(429, {
-        success: false,
-        error: 'Too many invalid attempts. Code invalidated. Please request a new code.'
-      });
-    }
-
-    if (record && record.consumed) {
-      return jsonResponse(400, { success: false, error: 'Invalid or expired reset code.' });
-    }
-
-    let otpMatches = false;
-
-    const now = Date.now();
-    if (record && !record.consumed && now <= record.expiresAt && record.purpose === 'admin-pin-reset') {
-      const expectedOtp = cleanOtpInput(record.otp);
-      const otpBufA = Buffer.from(submittedOtp, 'utf8');
-      const otpBufB = Buffer.from(expectedOtp, 'utf8');
-      otpMatches = otpBufA.length === otpBufB.length && crypto.timingSafeEqual(otpBufA, otpBufB);
-
-      if (!otpMatches && body.otpTicket) {
-        otpMatches = verifyOtpTicket(email, submittedOtp, 'admin-pin-reset', body.otpTicket);
-      }
-
-      if (!otpMatches) {
-        record.attempts = (record.attempts || 0) + 1;
-        if (record.attempts >= 3) {
-          record.locked = true;
-          record.consumed = true;
-          await markOtpConsumedOrLocked(email, 'locked');
-          return jsonResponse(429, {
-            success: false,
-            error: 'Too many invalid attempts. Code invalidated. Please request a new code.'
-          });
-        }
-        memoryOtpStore.set(email, record);
-        await persistOtpToFirestore(record);
-        const remaining = Math.max(0, 3 - record.attempts);
-        return jsonResponse(400, {
-          success: false,
-          error: `Invalid or expired reset code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`
-        });
-      }
-    }
-
-    // Cryptographic ticket fallback for multi-container serverless execution when record is absent
-    if (!otpMatches && body.otpTicket) {
-      otpMatches = verifyOtpTicket(email, submittedOtp, 'admin-pin-reset', body.otpTicket);
-    }
-
-    if (!otpMatches) {
-      return jsonResponse(400, { success: false, error: 'Invalid or expired reset code.' });
     }
 
     let existingShop = null;
@@ -2820,7 +3306,20 @@ export async function handler(event, context) {
       }
     }
 
-    await markOtpConsumedOrLocked(email, 'consumed');
+    const otpCheck = await verifyAndConsumeNetlifyOtp({
+      email,
+      submittedOtp,
+      allowedPurposes: ['admin-pin-reset'],
+      otpTicket: body.otpTicket || null,
+      allowIdempotentReplay: false
+    });
+    if (!otpCheck.ok) {
+      return jsonResponse(otpCheck.status || 400, {
+        success: false,
+        error: otpCheck.error || 'Invalid or expired reset code.',
+        ...(otpCheck.attemptsRemaining !== undefined ? { attemptsRemaining: otpCheck.attemptsRemaining } : {})
+      });
+    }
 
     const pinSalt = crypto.randomBytes(16).toString('hex');
     const saltedPinHash = crypto.createHash('sha256').update(`${newPin}:${pinSalt}:billnaw_pin_v2`).digest('hex');
@@ -2893,6 +3392,7 @@ export async function handler(event, context) {
           shopProfile.adminPinHash = pinHash;
           shopProfile.adminPinSalt = pinSalt;
           shopProfile.adminSaltedPinHash = saltedPinHash;
+          shopProfile.hasCustomAdminPin = true;
         }
 
         await syncStoreToFirestoreREST(requestedStoreCode, {
@@ -2908,9 +3408,8 @@ export async function handler(event, context) {
     return jsonResponse(200, {
       success: true,
       message: `${resolvedStaffName} (${finalRole}) PIN reset successfully!`,
-      adminPinHash: pinHash,
-      pinSalt,
-      pinHash: saltedPinHash,
+      hasPin: true,
+      ...(finalRole === 'Admin' || finalRole === 'Owner' ? { hasCustomAdminPin: true } : {}),
       staffId: resolvedStaffId,
       staffName: resolvedStaffName,
       role: finalRole,
@@ -2940,9 +3439,12 @@ export async function handler(event, context) {
     }
 
     const now = Date.now();
-    const existing = memoryOtpStore.get(email) || await retrieveOtpFromFirestore(email);
-    if (existing && !existing.consumed && now < existing.resendAvailableAt) {
-      const retryAfter = Math.ceil((existing.resendAvailableAt - now) / 1000);
+    const existing = await retrieveOtpFromFirestore(email) || (!shouldFailClosedOtp() ? memoryOtpStore.get(email) : null);
+    if (existing && existing._fetchError) {
+      return jsonResponse(503, { success: false, error: 'Verification service temporarily unavailable. Please try again.' });
+    }
+    if (existing && !existing.consumed && !existing.locked && now < Number(existing.resendAvailableAt || 0)) {
+      const retryAfter = Math.ceil((Number(existing.resendAvailableAt) - now) / 1000);
       return jsonResponse(429, {
         success: false,
         error: `Please wait ${retryAfter} seconds before requesting a new code.`,
@@ -2951,20 +3453,36 @@ export async function handler(event, context) {
     }
 
     const otp = crypto.randomInt(100000, 1000000).toString();
-    const otpTicket = generateOtpTicket(email, otp, 'password-reset');
+    const otpSalt = crypto.randomBytes(8).toString('hex');
+    const otpHash = hashOtpCode(otp, otpSalt);
+    const generation = `${now}_${crypto.randomBytes(8).toString('hex')}`;
+    const otpTicket = generateOtpTicket(email, otp, 'password-reset', generation);
     const record = {
       email,
-      otp,
+      ...(process.env.NODE_ENV === 'test' ? { otp } : {}),
+      otpHash,
+      otpSalt,
       purpose: 'password-reset',
+      generation,
       createdAt: now,
       expiresAt: now + (600 * 1000),
       resendAvailableAt: now + (60 * 1000),
       attempts: 0,
-      consumed: false
+      maxAttempts: 3,
+      consumed: false,
+      locked: false,
+      updatedAt: now
     };
 
     memoryOtpStore.set(email, record);
-    await persistOtpToFirestore(record);
+    const persisted = await persistOtpToFirestore(record);
+    if (!persisted && shouldFailClosedOtp()) {
+      memoryOtpStore.delete(email);
+      return jsonResponse(503, {
+        success: false,
+        error: 'Failed to persist password reset verification code. Please try again.'
+      });
+    }
 
     try {
       await dispatchEmail(email, otp, 'password-reset');
@@ -3015,54 +3533,20 @@ export async function handler(event, context) {
       return jsonResponse(400, { success: false, error: 'Password must be at least 6 characters.' });
     }
 
-    let record = await retrieveOtpFromFirestore(email);
-    if (!record) {
-      record = memoryOtpStore.get(email);
+    const otpCheck = await verifyAndConsumeNetlifyOtp({
+      email,
+      submittedOtp,
+      allowedPurposes: ['password-reset'],
+      otpTicket: body.otpTicket || null,
+      allowIdempotentReplay: false
+    });
+    if (!otpCheck.ok) {
+      return jsonResponse(otpCheck.status || 400, {
+        success: false,
+        error: otpCheck.error || 'Invalid or expired reset code.',
+        ...(otpCheck.attemptsRemaining !== undefined ? { attemptsRemaining: otpCheck.attemptsRemaining } : {})
+      });
     }
-
-    if (record && (record.locked || (record.attempts && record.attempts >= 3))) {
-      await markOtpConsumedOrLocked(email, 'locked');
-      return jsonResponse(429, { success: false, error: 'Maximum verification attempts exceeded. Please request a new reset code.' });
-    }
-    if (record && record.consumed) {
-      return jsonResponse(400, { success: false, error: 'Invalid or expired reset code.' });
-    }
-
-    let match = false;
-
-    if (record && !record.consumed && Date.now() <= record.expiresAt && record.purpose === 'password-reset') {
-      const a = Buffer.from(cleanOtpInput(record.otp), 'utf8');
-      const b = Buffer.from(submittedOtp, 'utf8');
-      match = a.length === b.length && crypto.timingSafeEqual(a, b);
-
-      if (!match && body.otpTicket) {
-        match = verifyOtpTicket(email, submittedOtp, 'password-reset', body.otpTicket);
-      }
-
-      if (!match) {
-        record.attempts = (record.attempts || 0) + 1;
-        if (record.attempts >= 3) {
-          record.locked = true;
-          record.consumed = true;
-          await markOtpConsumedOrLocked(email, 'locked');
-          return jsonResponse(429, { success: false, error: 'Maximum verification attempts exceeded. Please request a new reset code.' });
-        }
-        await persistOtpToFirestore(record);
-        const remaining = Math.max(0, 3 - record.attempts);
-        return jsonResponse(400, { success: false, error: `Incorrect reset code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.` });
-      }
-    }
-
-    // Cryptographic ticket fallback for multi-container serverless execution when record is absent
-    if (!match && body.otpTicket) {
-      match = verifyOtpTicket(email, submittedOtp, 'password-reset', body.otpTicket);
-    }
-
-    if (!match) {
-      return jsonResponse(400, { success: false, error: 'Invalid or expired reset code.' });
-    }
-
-    await markOtpConsumedOrLocked(email, 'consumed');
 
     const salt = crypto.randomBytes(16).toString('hex');
     const passwordHash = await hashPasswordAsync(newPassword, salt);
@@ -3155,19 +3639,38 @@ export async function handler(event, context) {
       }
     }
 
+    const callerStaffToken = String(getHeader('x-staff-token') || '').trim();
     const issued = issueStaffSessionTokenForStore({
       authResult: auth,
       storeState,
       pin,
       staffId,
       elevateMenu: Boolean(elevateMenu),
-      elevateVoid: Boolean(elevateVoid)
+      elevateVoid: Boolean(elevateVoid),
+      callerStaffToken
     });
     const extraHeaders = {};
   if (auth.refreshedToken) extraHeaders['x-refreshed-token'] = auth.refreshedToken;
   if (auth.refreshedStaffToken) extraHeaders['x-refreshed-staff-token'] = auth.refreshedStaffToken;
     if (!issued.ok) {
-      return jsonResponse(issued.status || 401, { success: false, error: issued.error }, extraHeaders);
+      if (issued.staffTokenInvalid) {
+        extraHeaders['x-staff-token-invalid'] = '1';
+      }
+      return jsonResponse(issued.status || 401, {
+        success: false,
+        ...(issued.staffTokenInvalid ? { staffTokenInvalid: true } : {}),
+        ...(issued.adminPinSetupRequired ? { adminPinSetupRequired: true } : {}),
+        error: issued.error
+      }, extraHeaders);
+    }
+    if (issued.requiresFirstLoginPinChange === true) {
+      return jsonResponse(200, {
+        success: true,
+        requiresFirstLoginPinChange: true,
+        staffToken: null,
+        staff: issued.staff,
+        expiresIn: null
+      }, extraHeaders);
     }
     return jsonResponse(200, {
       success: true,
@@ -3175,7 +3678,8 @@ export async function handler(event, context) {
       staff: issued.staff,
       expiresIn: issued.expiresIn,
       elevatedMenu: Boolean(issued.elevatedMenu),
-      elevatedVoid: Boolean(issued.elevatedVoid)
+      elevatedVoid: Boolean(issued.elevatedVoid),
+      ...(issued.approvedBy ? { approvedBy: issued.approvedBy } : {})
     }, extraHeaders);
   }
 
@@ -3249,9 +3753,6 @@ export async function handler(event, context) {
     return jsonResponse(200, {
       success: true,
       staffToken: result.staffToken,
-      pinSalt: result.pinSalt,
-      pinHash: result.pinHash,
-      adminPinHash: result.adminPinHash,
       staff: result.staff,
       expiresIn: result.expiresIn
     }, extraHeaders);
@@ -3398,7 +3899,7 @@ export async function handler(event, context) {
       storeCode,
       isOwner: true,
       user: { ...verifiedUser, role: resolvedRole, isOwner: true },
-      shop: shopPayload
+      shop: stripCredentialsFromStorePayload(shopPayload)
     });
   }
 
@@ -3436,6 +3937,31 @@ export async function handler(event, context) {
     if (confirmPassword !== undefined && confirmPassword !== password) {
       return jsonResponse(400, { success: false, error: 'Passwords do not match' });
     }
+    if (adminPin !== undefined && adminPin !== null && String(adminPin).trim() !== '') {
+      const cleanSignupPin = String(adminPin).trim();
+      if (!/^\d{4}$/.test(cleanSignupPin)) {
+        return jsonResponse(400, { success: false, error: 'Admin PIN must be a valid 4-digit number.' });
+      }
+      if (isTrivialPinServer(cleanSignupPin)) {
+        return jsonResponse(400, { success: false, error: 'Trivial or sequential PINs (like 1234 or 0000) are not allowed. Please choose a unique 4-digit PIN.' });
+      }
+    }
+
+    // Fast-path idempotency window for concurrent / double-submit OTP signups (before user existence check)
+    if (submittedOtp !== '') {
+      const recentSession = getRecentVerifiedOtpSession(email, submittedOtp);
+      if (recentSession) {
+        console.log(`[NETLIFY API] 🔄 Concurrent duplicate signup resolved idempotently for ${email}`);
+        const cleanRecent = stripCredentialsFromStorePayload(recentSession);
+        if (cleanRecent?.shopData && typeof cleanRecent.shopData === 'object') {
+          cleanRecent.shopData = stripCredentialsFromStorePayload(cleanRecent.shopData);
+        }
+        if (cleanRecent?.store && typeof cleanRecent.store === 'object') {
+          cleanRecent.store = stripCredentialsFromStorePayload(cleanRecent.store);
+        }
+        return jsonResponse(200, cleanRecent);
+      }
+    }
 
     // Check duplicate in Firestore as well as memory
     const existingCloudUser = await retrieveAuthUserFromFirestore(email);
@@ -3443,71 +3969,35 @@ export async function handler(event, context) {
       return jsonResponse(400, { success: false, error: 'An account with this email already exists' });
     }
 
-    // Verify OTP against memory / Blobs / Firestore if provided
+    // Verify OTP atomically via Netlify CAS / Blobs / Firestore helper if provided
     let otpValid = false;
     if (submittedOtp !== '') {
-      if (!/^\d{6}$/.test(submittedOtp)) {
-        return jsonResponse(400, { success: false, error: 'Invalid or expired email verification code' });
+      const otpCheck = await verifyAndConsumeNetlifyOtp({
+        email,
+        submittedOtp,
+        allowedPurposes: ['signup'],
+        otpTicket: body.otpTicket || null,
+        allowIdempotentReplay: true
+      });
+      if (!otpCheck.ok) {
+        return jsonResponse(otpCheck.status || 400, {
+          success: false,
+          error: otpCheck.error || 'Invalid or expired email verification code',
+          ...(otpCheck.attemptsRemaining !== undefined ? { attemptsRemaining: otpCheck.attemptsRemaining } : {})
+        });
       }
-
-      // Fast-path idempotency window for concurrent / double-submit signups
-      const recentSession = getRecentVerifiedOtpSession(email, submittedOtp);
-      if (recentSession) {
+      if (otpCheck.idempotentPayload) {
         console.log(`[NETLIFY API] 🔄 Concurrent duplicate signup resolved idempotently for ${email}`);
-        return jsonResponse(200, recentSession);
-      }
-
-      let otpRecord = await retrieveOtpFromFirestore(email);
-      if (!otpRecord) {
-        otpRecord = memoryOtpStore.get(email);
-      }
-
-      if (otpRecord && (otpRecord.locked || (otpRecord.attempts && otpRecord.attempts >= 3))) {
-        await markOtpConsumedOrLocked(email, 'locked');
-        return jsonResponse(429, { success: false, error: 'Too many invalid attempts. Code invalidated.' });
-      }
-      if (otpRecord && otpRecord.consumed) {
-        const recentSession = getRecentVerifiedOtpSession(email, submittedOtp);
-        if (recentSession) {
-          console.log(`[NETLIFY API] 🔄 Concurrent duplicate signup resolved idempotently for ${email}`);
-          return jsonResponse(200, recentSession);
+        const cleanReplay = stripCredentialsFromStorePayload(otpCheck.idempotentPayload);
+        if (cleanReplay?.shopData && typeof cleanReplay.shopData === 'object') {
+          cleanReplay.shopData = stripCredentialsFromStorePayload(cleanReplay.shopData);
         }
-        return jsonResponse(400, { success: false, error: 'Invalid or expired email verification code' });
-      }
-
-      if (otpRecord && Date.now() <= otpRecord.expiresAt) {
-        const otpBufA = Buffer.from(submittedOtp, 'utf8');
-        const otpBufB = Buffer.from(cleanOtpInput(otpRecord.otp), 'utf8');
-        if (otpBufA.length === otpBufB.length && crypto.timingSafeEqual(otpBufA, otpBufB)) {
-          otpValid = true;
-        } else if (body.otpTicket && verifyOtpTicket(email, submittedOtp, 'signup', body.otpTicket)) {
-          otpValid = true;
-        } else {
-          otpRecord.attempts = (otpRecord.attempts || 0) + 1;
-          if (otpRecord.attempts >= 3) {
-            otpRecord.locked = true;
-            otpRecord.consumed = true;
-            await markOtpConsumedOrLocked(email, 'locked');
-            return jsonResponse(429, { success: false, error: 'Too many invalid attempts. Code invalidated.' });
-          }
-          memoryOtpStore.set(email, otpRecord);
-          await persistOtpToFirestore(otpRecord);
-          return jsonResponse(400, { success: false, error: 'Invalid or expired email verification code' });
+        if (cleanReplay?.store && typeof cleanReplay.store === 'object') {
+          cleanReplay.store = stripCredentialsFromStorePayload(cleanReplay.store);
         }
+        return jsonResponse(200, cleanReplay);
       }
-
-      // Cryptographic ticket fallback when record is absent
-      if (!otpValid && body.otpTicket) {
-        if (verifyOtpTicket(email, submittedOtp, 'signup', body.otpTicket)) {
-          otpValid = true;
-        }
-      }
-
-      if (!otpValid) {
-        return jsonResponse(400, { success: false, error: 'Invalid or expired email verification code' });
-      }
-
-      await markOtpConsumedOrLocked(email, 'consumed');
+      otpValid = true;
     }
 
     const regResult = registerUser({
@@ -3574,12 +4064,15 @@ export async function handler(event, context) {
       role: 'Owner'
     });
 
-    // Seed shop into Firestore using configured adminPin (never hardcoded '1234' when adminPin was provided)
+    // Seed shop into Firestore using configured non-trivial adminPin (never seed default '1234')
     try {
-      const effectivePin = (adminPin && /^\d{4}$/.test(String(adminPin).trim())) ? String(adminPin).trim() : '1234';
-      const pinSalt = crypto.randomBytes(16).toString('hex');
-      const saltedPinHash = crypto.createHash('sha256').update(`${effectivePin}:${pinSalt}:billnaw_pin_v2`).digest('hex');
-      const pinHash = hashStringServer(effectivePin);
+      const providedPin = (adminPin && /^\d{4}$/.test(String(adminPin).trim()) && !isTrivialPinServer(String(adminPin).trim()))
+        ? String(adminPin).trim()
+        : '';
+      const hasCustomAdminPin = Boolean(providedPin);
+      const pinSalt = hasCustomAdminPin ? crypto.randomBytes(16).toString('hex') : '';
+      const saltedPinHash = hasCustomAdminPin ? crypto.createHash('sha256').update(`${providedPin}:${pinSalt}:billnaw_pin_v2`).digest('hex') : '';
+      const pinHash = hasCustomAdminPin ? hashStringServer(providedPin) : '';
       const defaultTables = {};
       for (let i = 1; i <= 10; i++) {
         defaultTables[String(i)] = { id: String(i), name: `Table ${i}`, status: 'available' };
@@ -3591,9 +4084,14 @@ export async function handler(event, context) {
           name: shopName,
           tableCount: 10,
           phone: regUser.phone || '9876543210',
-          adminPinHash: pinHash,
-          adminPinSalt: pinSalt,
-          adminSaltedPinHash: saltedPinHash,
+          ...(hasCustomAdminPin ? {
+            adminPinHash: pinHash,
+            adminPinSalt: pinSalt,
+            adminSaltedPinHash: saltedPinHash,
+            hasCustomAdminPin: true
+          } : {
+            hasCustomAdminPin: false
+          }),
           gstMode: 'inclusive',
           defaultGstRate: 5
         },
@@ -3604,10 +4102,13 @@ export async function handler(event, context) {
             role: 'Admin',
             status: 'Active',
             phone: regUser.phone || '9876543210',
-            pinSalt,
-            pinHash: saltedPinHash,
-            pin_salt: pinSalt,
-            pin_hash: saltedPinHash
+            hasPin: hasCustomAdminPin,
+            ...(hasCustomAdminPin ? {
+              pinSalt,
+              pinHash: saltedPinHash,
+              pin_salt: pinSalt,
+              pin_hash: saltedPinHash
+            } : {})
           }
         ],
         tables: defaultTables,
@@ -3628,7 +4129,7 @@ export async function handler(event, context) {
       storeCode,
       isOwner: true,
       user: { ...regUser, role: 'Owner', isOwner: true },
-      shop: regResult.data.shop || { name: shopName, storeCode }
+      shop: stripCredentialsFromStorePayload(regResult.data.shop || { name: shopName, storeCode })
     };
 
     if (submittedOtp) {
@@ -3639,11 +4140,34 @@ export async function handler(event, context) {
   }
 
   // -----------------------------------------------------------
+  // Route: /auth/session (Session Verification / Refresh)
+  // -----------------------------------------------------------
+  if (cleanPath === '/auth/session') {
+    if (event.httpMethod !== 'GET' && event.httpMethod !== 'POST') {
+      return jsonResponse(405, { success: false, error: 'Method Not Allowed' });
+    }
+    try {
+      const token = extractAuthToken(event, body);
+      const result = await verifySession(token);
+      if (!result || result.status !== 200 || !result.data?.success) {
+        return jsonResponse(result?.status || 401, stripCredentialsFromStorePayload(result?.data || { success: false, error: 'Invalid or expired session' }));
+      }
+      return jsonResponse(200, stripCredentialsFromStorePayload(result.data));
+    } catch (_) {
+      return jsonResponse(500, { success: false, error: 'Failed to verify session' });
+    }
+  }
+
+  // -----------------------------------------------------------
   // Route: /auth/firebase-token (Mints 1-hour RS256 Firebase Custom Token for live onSnapshot)
   // -----------------------------------------------------------
   if (cleanPath === '/auth/firebase-token') {
     if (event.httpMethod !== 'GET' && event.httpMethod !== 'POST') {
       return jsonResponse(405, { success: false, error: 'Method not allowed' });
+    }
+    const qp = event.queryStringParameters || {};
+    if (qp.token || qp.authToken || qp.staffToken) {
+      return jsonResponse(401, { success: false, error: 'Query-string bearer tokens are not permitted on this endpoint.' });
     }
     const rawToken = extractAuthToken(event, {}, { allowQueryToken: false, allowBodyToken: false });
     const requestedStoreCode = sanitizeTenantStoreCode(event, body) || undefined;
@@ -3659,11 +4183,43 @@ export async function handler(event, context) {
     if (!authUser.role) {
       return jsonResponse(403, { success: false, error: 'Authenticated role claim is required to issue a Firebase token.' });
     }
+
+    const staffToken = String(headers['x-staff-token'] || headers['X-Staff-Token'] || '').trim();
+    let effectiveRole = authUser.role;
+    let staffId = '';
+    let authScope = '';
+
+    if (staffToken) {
+      const staffCheck = verifyStaffSessionToken(staffToken, targetStore);
+      if (!staffCheck.valid) {
+        return jsonResponse(401, {
+          success: false,
+          staffTokenInvalid: true,
+          error: staffCheck.error || 'Invalid or expired staff session token.'
+        }, { 'x-staff-token-invalid': '1' });
+      }
+      effectiveRole = minRoleByRank(staffCheck.role, authUser.role);
+      staffId = String(staffCheck.payload?.staffId || '').trim();
+      authScope = staffCheck.payload?.elevatedVoid
+        ? 'elevated_void'
+        : (staffCheck.payload?.elevatedMenu ? 'elevated_menu' : 'staff');
+    } else {
+      const normalizedAccountRole = normalizeBackendRole(authUser.role);
+      if (['Owner', 'Admin', 'SuperAdmin'].includes(normalizedAccountRole)) {
+        effectiveRole = 'staff_gate';
+        authScope = 'gate';
+      } else {
+        effectiveRole = authUser.role;
+      }
+    }
+
     const rsToken = createFirebaseCustomToken({
       uid: authUser.uid,
       email: authUser.email || '',
       storeCode: targetStore,
-      role: authUser.role
+      role: effectiveRole,
+      ...(staffId ? { staffId } : {}),
+      ...(authScope ? { authScope } : {})
     });
     const sliding = computeSlidingTokenRefreshes(event, auth, targetStore);
     const extraHeaders = {};
@@ -3673,7 +4229,10 @@ export async function handler(event, context) {
       success: true,
       firebaseAuthReady: Boolean(rsToken),
       customToken: rsToken || null,
-      storeCode: targetStore
+      storeCode: targetStore,
+      role: String(effectiveRole).toLowerCase(),
+      ...(staffId ? { staffId } : {}),
+      ...(authScope ? { authScope } : {})
     }, extraHeaders);
   }
 
@@ -3850,6 +4409,200 @@ export async function handler(event, context) {
   }
 
   // -----------------------------------------------------------
+  // Parity Admin SDK Routes: /devices/sync, /sessions/sync, /staff-sessions/presence, /invoices/void
+  // -----------------------------------------------------------
+  if (event.httpMethod === 'POST' && cleanPath === '/devices/sync') {
+    const requestedStore = sanitizeTenantStoreCode(event, body) || undefined;
+    if (!requestedStore) {
+      return jsonResponse(400, { success: false, error: 'Valid storeCode is required.' });
+    }
+    const gate = guardNetlifyRoute(event, body, {
+      targetStoreCode: requestedStore,
+      requiredPermission: null
+    });
+    if (!gate.ok) return gate.response;
+
+    const action = String(body?.action || 'register').trim().toLowerCase();
+    const ALLOWED_ACTIONS = ['register', 'heartbeat', 'printer_capability', 'pair_request', 'approve_pair', 'revoke', 'resume'];
+    if (!ALLOWED_ACTIONS.includes(action)) {
+      return jsonResponse(400, { success: false, error: 'Invalid device sync action.' });
+    }
+
+    const adminOnlyActions = new Set(['approve_pair', 'revoke', 'resume']);
+    if (adminOnlyActions.has(action)) {
+      const rbac = verifyEndpointAccess({ authResult: gate.auth, eventOrReq: event, requiredPermission: 'manage_devices' });
+      if (!rbac.allowed) {
+        return rbacDeniedResponse(rbac);
+      }
+    }
+
+    const rawDevice = (body?.device && typeof body.device === 'object' && !Array.isArray(body.device)) ? body.device : {};
+    const { token: _t, authToken: _at, storeCode: _sc, action: _act, device: _dev, ...topFields } = body || {};
+    const mergedDevice = { ...topFields, ...rawDevice };
+    mergedDevice.deviceId = String(mergedDevice.deviceId || mergedDevice.id || '').trim();
+    if (!mergedDevice.deviceId) {
+      return jsonResponse(400, { success: false, error: 'Valid deviceId is required.' });
+    }
+
+    const canManageDevices = Boolean(
+      gate.auth.isSuperAdmin ||
+      gate.auth.isAdminSecret ||
+      hasRolePermission(gate.auth.role, 'manage_devices')
+    );
+    if (action === 'approve_pair' || action === 'resume') {
+      mergedDevice.status = 'AUTHORIZED';
+    } else if (action === 'revoke') {
+      mergedDevice.status = 'REVOKED';
+    } else if (action === 'pair_request') {
+      mergedDevice.status = 'PENDING';
+      mergedDevice.isMaster = false;
+    } else if (!canManageDevices) {
+      if (action === 'register') {
+        mergedDevice.status = 'PENDING';
+        mergedDevice.isMaster = false;
+      } else {
+        delete mergedDevice.status;
+        delete mergedDevice.isMaster;
+        delete mergedDevice.approvedAt;
+        delete mergedDevice.revokedAt;
+      }
+    }
+
+    const result = await upsertTenantDeviceDoc(requestedStore, mergedDevice);
+    return jsonResponse(result.success ? 200 : (result.status >= 400 ? result.status : 502), result, gate.extraHeaders);
+  }
+
+  if (event.httpMethod === 'POST' && cleanPath === '/sessions/sync') {
+    const requestedStore = sanitizeTenantStoreCode(event, body) || undefined;
+    if (!requestedStore) {
+      return jsonResponse(400, { success: false, error: 'Valid storeCode is required.' });
+    }
+    const gate = guardNetlifyRoute(event, body, {
+      targetStoreCode: requestedStore,
+      requiredPermission: null
+    });
+    if (!gate.ok) return gate.response;
+
+    const action = String(body?.action || 'upsert').trim().toLowerCase();
+    const ALLOWED_ACTIONS = ['upsert', 'heartbeat', 'end', 'remote_lock'];
+    if (!ALLOWED_ACTIONS.includes(action)) {
+      return jsonResponse(400, { success: false, error: 'Invalid session sync action.' });
+    }
+
+    if (action === 'remote_lock') {
+      const rbac = verifyEndpointAccess({ authResult: gate.auth, eventOrReq: event, requiredPermission: 'manage_staff' });
+      if (!rbac.allowed) {
+        return rbacDeniedResponse(rbac);
+      }
+    }
+
+    const rawSession = (body?.session && typeof body.session === 'object' && !Array.isArray(body.session)) ? body.session : {};
+    const { token: _t, authToken: _at, storeCode: _sc, action: _act, session: _sess, ...topFields } = body || {};
+    const mergedSession = { ...topFields, ...rawSession };
+    mergedSession.sessionId = String(mergedSession.sessionId || mergedSession.id || '').trim();
+    if (!mergedSession.sessionId) {
+      return jsonResponse(400, { success: false, error: 'Valid sessionId is required.' });
+    }
+
+    const canManageStaff = Boolean(gate.auth.isSuperAdmin || gate.auth.isAdminSecret || hasRolePermission(gate.auth.role, 'manage_staff'));
+    if (action === 'remote_lock') {
+      mergedSession.status = 'REMOTE_LOCKED';
+      mergedSession.isLocked = true;
+    } else if (action === 'end') {
+      mergedSession.status = 'ENDED';
+      mergedSession.isLocked = true;
+    } else if (!canManageStaff && gate.auth.staff?.staffId) {
+      if (mergedSession.staffId && String(mergedSession.staffId) !== String(gate.auth.staff.staffId)) {
+        return jsonResponse(403, { success: false, reason: 'PERMISSION_DENIED', error: 'Cannot modify another staff member session.' });
+      }
+      mergedSession.staffId = String(gate.auth.staff.staffId);
+    }
+
+    const result = await upsertTenantSessionDoc(requestedStore, mergedSession);
+    return jsonResponse(result.success ? 200 : (result.status >= 400 ? result.status : 502), result, gate.extraHeaders);
+  }
+
+  if (event.httpMethod === 'POST' && cleanPath === '/staff-sessions/presence') {
+    const requestedStore = sanitizeTenantStoreCode(event, body) || undefined;
+    if (!requestedStore) {
+      return jsonResponse(400, { success: false, error: 'Valid storeCode is required.' });
+    }
+    const gate = guardNetlifyRoute(event, body, {
+      targetStoreCode: requestedStore,
+      requiredPermission: null
+    });
+    if (!gate.ok) return gate.response;
+
+    const action = String(body?.action || 'online').trim().toLowerCase();
+    const ALLOWED_ACTIONS = ['online', 'away', 'offline', 'heartbeat'];
+    if (!ALLOWED_ACTIONS.includes(action)) {
+      return jsonResponse(400, { success: false, error: 'Invalid staff presence action.' });
+    }
+
+    const canManageStaff = Boolean(gate.auth.isSuperAdmin || gate.auth.isAdminSecret || hasRolePermission(gate.auth.role, 'manage_staff'));
+    const requestedStaffId = String(body?.staffId ?? body?.id ?? '').trim();
+
+    if (String(body?.status || '').trim().toUpperCase() === 'REVOKED' && !canManageStaff) {
+      return jsonResponse(403, { success: false, reason: 'PERMISSION_DENIED', error: 'Only Admin/Owner can mark staff presence REVOKED.' });
+    }
+
+    let effectiveStaffId = requestedStaffId;
+    if (gate.auth.staff && gate.auth.staff.staffId && !canManageStaff) {
+      if (requestedStaffId && requestedStaffId !== String(gate.auth.staff.staffId)) {
+        return jsonResponse(403, { success: false, reason: 'PERMISSION_DENIED', error: 'Staff members can only update their own presence.' });
+      }
+      effectiveStaffId = String(gate.auth.staff.staffId);
+    }
+    if (!effectiveStaffId) {
+      return jsonResponse(400, { success: false, error: 'Valid staffId is required.' });
+    }
+
+    const { token: _t, authToken: _at, storeCode: _sc, action: _act, ...presenceFields } = body || {};
+    const payload = {
+      ...presenceFields,
+      staffId: effectiveStaffId,
+      status: presenceFields.status || (action === 'offline' ? 'OFFLINE' : (action === 'away' ? 'AWAY' : 'ONLINE'))
+    };
+
+    const result = await upsertStaffSessionPresenceDoc(requestedStore, payload);
+    return jsonResponse(result.success ? 200 : (result.status >= 400 ? result.status : 502), result, gate.extraHeaders);
+  }
+
+  if (event.httpMethod === 'POST' && cleanPath === '/invoices/void') {
+    const requestedStore = sanitizeTenantStoreCode(event, body) || undefined;
+    if (!requestedStore) {
+      return jsonResponse(400, { success: false, error: 'Valid storeCode is required.' });
+    }
+    const gate = guardNetlifyRoute(event, body, {
+      targetStoreCode: requestedStore,
+      requiredPermission: 'void_invoice'
+    });
+    if (!gate.ok) return gate.response;
+
+    const orderObj = (body?.order && typeof body.order === 'object' && !Array.isArray(body.order)) ? body.order : {};
+    const staffClaims = gate.auth.staff || null;
+    const verifiedVoidedById = String(staffClaims?.staffId || body?.voidedByStaffId || orderObj.void_audit?.voided_by_staff_id || gate.auth.user?.uid || 'admin');
+    const verifiedVoidedByName = String(staffClaims?.staffName || body?.voidedBy || orderObj.void_audit?.voided_by_name || gate.auth.user?.email || gate.auth.role);
+    const verifiedApprovedById = String(staffClaims?.approvedById || staffClaims?.staffId || body?.approvedById || body?.void_audit?.approvedById || orderObj.void_audit?.approvedById || gate.auth.user?.uid || 'admin');
+    const verifiedApprovedByName = String(staffClaims?.approvedByName || staffClaims?.staffName || body?.approvedByName || body?.void_audit?.approvedByName || orderObj.void_audit?.approvedByName || verifiedVoidedByName);
+    const verifiedApprovedByRole = String(staffClaims?.approvedByRole || gate.auth.role || 'Admin');
+
+    const voidPayload = {
+      invoiceId: body?.invoiceId || body?.id || body?.billNo || orderObj.id || orderObj.billNo,
+      voidReason: body?.voidReason || body?.void_reason || body?.void_audit?.void_reason || orderObj.void_reason || orderObj.void_audit?.void_reason,
+      voidedAt: body?.voidedAt || body?.voided_at || orderObj.voided_at || new Date().toISOString(),
+      voidedByStaffId: verifiedVoidedById,
+      voidedBy: verifiedVoidedByName,
+      approvedById: verifiedApprovedById,
+      approvedByName: verifiedApprovedByName,
+      approvedByRole: verifiedApprovedByRole
+    };
+
+    const result = await voidInvoiceWithAuditInFirestore(requestedStore, voidPayload);
+    return jsonResponse(result.success ? 200 : (result.status >= 400 ? result.status : 502), result, gate.extraHeaders);
+  }
+
+  // -----------------------------------------------------------
   // Route: /store/reset-data
   // -----------------------------------------------------------
   if (event.httpMethod === 'POST' && cleanPath === '/store/reset-data') {
@@ -3889,7 +4642,13 @@ export async function handler(event, context) {
       return jsonResponse(400, { success: false, error: 'Valid storeCode is required' });
     }
 
-    const { startDate, endDate, format = 'csv', transactions } = body || {};
+    const { startDate, endDate, format, transactions } = body || {};
+    const fmt = (format === undefined || format === null || String(format).trim() === '')
+      ? 'csv'
+      : String(format).trim().toLowerCase();
+    if (!['csv', 'pdf'].includes(fmt)) {
+      return jsonResponse(400, { success: false, error: 'Invalid statement format. Supported formats are csv and pdf.' });
+    }
     pruneExpiredReportTokens();
     const startMs = startDate ? Date.parse(startDate) : (Date.now() - 30 * 86400000);
     const parseEndMs = (val) => {
@@ -3951,18 +4710,27 @@ export async function handler(event, context) {
       ].join(','));
     }
 
-    const safeExt = format === 'pdf' ? 'pdf' : 'csv';
+    const safeExt = fmt;
     const safeStoreSlug = code.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
     const filename = `statement_${safeStoreSlug}_${new Date(startMs).toISOString().slice(0, 10)}_to_${new Date(endMs).toISOString().slice(0, 10)}.${safeExt}`;
     const token = crypto.randomBytes(32).toString('hex');
-    const csvContent = rows.join('\n');
+    const csvContent = safeExt === 'csv' ? rows.join('\n') : undefined;
+    const pdfBuffer = safeExt === 'pdf'
+      ? buildMinimalStatementPdfBuffer({
+          storeCode: code,
+          start: new Date(startMs).toISOString(),
+          end: new Date(endMs).toISOString(),
+          transactions: filtered
+        })
+      : null;
     const expiresAtMs = Date.now() + 15 * 60 * 1000;
 
     reportTokens.set(token, {
       storeCode: code,
       filename,
       format: safeExt,
-      content: csvContent,
+      content: csvContent || '',
+      pdfBase64: pdfBuffer ? pdfBuffer.toString('base64') : undefined,
       expiresAt: expiresAtMs
     });
     persistReportTokensNetlify();
@@ -3970,10 +4738,11 @@ export async function handler(event, context) {
     return jsonResponse(200, {
       success: true,
       token,
+      format: safeExt,
       downloadUrl: `/api/reports/download/${token}?filename=${encodeURIComponent(filename)}`,
       filename,
       totalRecords: filtered.length,
-      csvContent,
+      ...(csvContent !== undefined ? { csvContent } : {}),
       expiresAt: new Date(expiresAtMs).toISOString()
     }, gate.extraHeaders);
   }
@@ -4023,13 +4792,29 @@ export async function handler(event, context) {
     const safeStem = baseName.replace(/\.(csv|pdf)$/i, '').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 100) || `statement_${dlToken.slice(0, 8)}`;
     const safeFilename = `${safeStem}${ext}`;
 
+    if (info.format === 'pdf') {
+      const base64Body = info.pdfBase64 || buildMinimalStatementPdfBuffer({ storeCode: info.storeCode, start: '', end: '', transactions: [] }).toString('base64');
+      return {
+        statusCode: 200,
+        isBase64Encoded: true,
+        headers: {
+          ...CORS_HEADERS,
+          ...gate.extraHeaders,
+          'Content-Disposition': `attachment; filename="${safeFilename}"`,
+          'Content-Type': 'application/pdf',
+          'Cache-Control': 'no-store'
+        },
+        body: base64Body
+      };
+    }
+
     return {
       statusCode: 200,
       headers: {
         ...CORS_HEADERS,
         ...gate.extraHeaders,
         'Content-Disposition': `attachment; filename="${safeFilename}"`,
-        'Content-Type': info.format === 'pdf' ? 'application/pdf' : 'text/csv',
+        'Content-Type': 'text/csv; charset=utf-8',
         'Cache-Control': 'no-store'
       },
       body: info.content || ''
