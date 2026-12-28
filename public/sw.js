@@ -9,8 +9,8 @@
  * 4. All API mutations (/api/*) and Firebase/Firestore requests bypass CacheStorage completely.
  */
 
-const CACHE_VERSION = 'billnaw-pos-shell-v4.5.11';
-const ASSET_VER = '3023';
+const CACHE_VERSION = 'billnaw-pos-shell-v4.5.12';
+const ASSET_VER = '3024';
 
 // Core boot shell cached eagerly in small batches matching index.html ?v= query strings
 // so even the very first warm reload hits CacheStorage in 0ms without 304 round-trips

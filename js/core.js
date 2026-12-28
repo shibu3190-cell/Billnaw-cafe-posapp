@@ -351,7 +351,7 @@ document.addEventListener('click', function(e) {
                 if (refreshedStaffToken && refreshedStaffToken.length > 20 && !usedElevatedStaffLane) {
                     try {
                         const currentStaffTok = localStorage.getItem('billnaw_staff_token');
-                        if (currentStaffTok && (!sentStaffToken || currentStaffTok === sentStaffToken)) {
+                        if (currentStaffTok && sentStaffToken && currentStaffTok === sentStaffToken) {
                             localStorage.setItem('billnaw_staff_token', refreshedStaffToken);
                             try {
                                 if (typeof sessionStorage !== 'undefined') {
@@ -10819,7 +10819,19 @@ async function runPendingCleanUpgradeResync() {
                 storeCode = parsed?.storeCode || parsed?.shop?.storeCode || '';
             }
         }
+        if (!storeCode && typeof atob === 'function' && activeToken.split('.').length === 3) {
+            const payloadB64 = activeToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+            const padded = payloadB64 + '='.repeat((4 - (payloadB64.length % 4)) % 4);
+            const jwtPayload = JSON.parse(atob(padded));
+            if (jwtPayload && jwtPayload.storeCode) {
+                storeCode = String(jwtPayload.storeCode).trim();
+            }
+        }
     } catch (e) {}
+    if (!storeCode) {
+        if (typeof window.hideCloudSyncOverlay === 'function') window.hideCloudSyncOverlay(true);
+        return { resynced: false, reason: 'missing_store_code' };
+    }
 
     if (typeof window.showCloudSyncOverlay === 'function') {
         window.showCloudSyncOverlay(`Upgrading to v${pendingVer} — Verifying shop session...`);

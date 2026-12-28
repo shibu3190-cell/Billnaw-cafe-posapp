@@ -465,6 +465,7 @@ function guardRoute(req, res, options = {}) {
 }
 
 app.get('/api/health', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   if (isShuttingDown) {
     return res.status(503).json({ status: 'shutting_down', version: APP_VERSION });
   }

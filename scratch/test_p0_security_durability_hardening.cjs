@@ -1770,6 +1770,26 @@ async function main() {
       assert.strictEqual(rShop401.reason, 'auth_rejected');
       assert.strictEqual(shopWiped, 2);
 
+      // 3e. Missing storeCode with opaque token fails closed WITHOUT issuing GET ?storeCode= (prevents 400 log spam)
+      lsResync.setItem('billnaw_pending_clean_resync', '4.5.12');
+      lsResync.setItem('billnaw_auth_mode', 'authenticated');
+      lsResync.setItem('billnaw_auth_token', 'opaque_token_no_store_code');
+      lsResync.removeItem('billnaw_store_code');
+      fetchQueue = [];
+      const rMissingSc = await resyncSb.runPendingCleanUpgradeResync();
+      assert.strictEqual(rMissingSc.reason, 'missing_store_code');
+
+      // 3f. Missing storeCode in localStorage recovers storeCode from active JWT payload cleanly
+      resyncSb.atob = (b64) => Buffer.from(b64, 'base64').toString('utf8');
+      const jwtPayloadB64 = Buffer.from(JSON.stringify({ storeCode: 'SHOP-JWT-RECOV' })).toString('base64url');
+      lsResync.setItem('billnaw_pending_clean_resync', '4.5.12');
+      lsResync.setItem('billnaw_auth_token', `hdr.${jwtPayloadB64}.sig`);
+      let lastResyncUrl = '';
+      resyncSb.fetch = async (u) => { lastResyncUrl = u; return { status: 200, ok: true, headers: { get: () => null }, json: async () => ({ staff: [] }) }; };
+      const rJwtRecov = await resyncSb.runPendingCleanUpgradeResync();
+      assert.strictEqual(rJwtRecov.resynced, true);
+      assert.ok(lastResyncUrl.includes('storeCode=SHOP-JWT-RECOV'), 'Must recover storeCode from JWT payload when localStorage lacks it');
+
       // 4. logoutStaff() explicitly signs out Firebase staff auth, sets billnaw_terminal_locked, locks to PIN pad & preserves shop login
       const staffJs = fs.readFileSync(path.join(ROOT, 'js/staff.js'), 'utf8');
       const lsStart = staffJs.indexOf('async function logoutStaff()');
