@@ -1,6 +1,6 @@
 # BILLNAW CAFE POS — SYSTEM CONTEXT & PRODUCTION ARCHITECTURE REPORT
 
-> Updated: 2026-11-08 | Status: Production Hardened (Milestones M1–M5 Complete) | Target: Multi-Tenant SaaS POS (PWA / Android / Desktop)
+> Updated: 2026-11-08 *(Historical baseline snapshot — for current live production state **`v4.5.14` / `ASSET_VER = '3026'`**, `main` @ `dde885e`, Cloud Run `billnaw-pos-api-00017-4c7` with `ENFORCE_ORIGIN_PROXY_SECRET=true` & R2 Firestore/Storage rules live as of `2026-12-30`, see [architecture.md](architecture.md), [memory.md](memory.md), and [docs/PRIORITY3_CLOUDRUN_PAGES_RUNBOOK.md](docs/PRIORITY3_CLOUDRUN_PAGES_RUNBOOK.md))* | Status: Production Hardened (Milestones M1–M6 Live) | Target: Multi-Tenant SaaS POS (PWA / Android / Desktop)
 
 ---
 

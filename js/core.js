@@ -9831,6 +9831,28 @@ let _bgSyncStartedAt = 0;
 let _bgHealthCheckBackoffUntil = 0;
 let _bgHealthCheckBackoffCount = 0;
 
+function _areStationRealtimeListenersHealthy() {
+    const st = (typeof currentStaff !== 'undefined' && currentStaff) ? currentStaff : (typeof window !== 'undefined' ? window.currentStaff : null);
+    const r = st && st.role ? String(st.role) : '';
+    const norm = (typeof normalizeRole === 'function' ? normalizeRole(r) : r);
+    if (norm === 'Kitchen Chef' || norm === 'Chef') {
+        return typeof firestoreKotsUnsubscribe === 'function' && typeof firestoreLiveMetaUnsubscribe === 'function';
+    }
+    const isBilling = (typeof isMasterTerminal === 'function' && isMasterTerminal()) ||
+        (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_is_master') === 'true') ||
+        norm === 'Admin' || norm === 'Manager' || norm === 'Owner' || norm === 'Cashier';
+    if (isBilling) {
+        return typeof firestoreTablesUnsubscribe === 'function' &&
+            typeof firestoreInventoryStockUnsubscribe === 'function' &&
+            typeof firestoreKotsUnsubscribe === 'function' &&
+            typeof firestoreLiveMetaUnsubscribe === 'function' &&
+            typeof firestoreInvoicesUnsubscribe === 'function';
+    }
+    return typeof firestoreTablesUnsubscribe === 'function' &&
+        typeof firestoreInventoryStockUnsubscribe === 'function' &&
+        typeof firestoreLiveMetaUnsubscribe === 'function';
+}
+
 async function runBackgroundHealthCheck(silent = true, options = {}) {
     if ((!options || !options.forceFull) && _bgHealthCheckBackoffUntil && Date.now() < _bgHealthCheckBackoffUntil) {
         return;
@@ -9858,24 +9880,10 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
         // Skip redundant root getDoc / REST pull when Firestore realtime listeners for this station are healthy
         // (unless server is actively in Firestore 429 quotaFallback mode, where REST serves fresher Blobs state!)
         const isQuotaFallbackActive = Boolean(typeof window !== 'undefined' && window._cloudQuotaFallbackActive === true);
-        const _curStaffRoleNorm = (() => {
-            const st = (typeof currentStaff !== 'undefined' && currentStaff) ? currentStaff : (typeof window !== 'undefined' ? window.currentStaff : null);
-            const r = st && st.role ? String(st.role) : '';
-            return (typeof normalizeRole === 'function' ? normalizeRole(r) : r);
-        })();
-        const _isKdsBg = (_curStaffRoleNorm === 'Kitchen Chef' || _curStaffRoleNorm === 'Chef');
-        const _isBillingBg = (typeof isMasterTerminal === 'function' && isMasterTerminal()) ||
-            (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_is_master') === 'true') ||
-            _curStaffRoleNorm === 'Admin' || _curStaffRoleNorm === 'Manager' || _curStaffRoleNorm === 'Owner' || _curStaffRoleNorm === 'Cashier';
-        const _stationListenersHealthy = _isKdsBg
-            ? (typeof firestoreKotsUnsubscribe === 'function' && typeof firestoreLiveMetaUnsubscribe === 'function')
-            : (_isBillingBg
-                ? (typeof firestoreTablesUnsubscribe === 'function' && typeof firestoreInventoryStockUnsubscribe === 'function' && typeof firestoreKotsUnsubscribe === 'function' && typeof firestoreLiveMetaUnsubscribe === 'function' && typeof firestoreInvoicesUnsubscribe === 'function')
-                : (typeof firestoreTablesUnsubscribe === 'function' && typeof firestoreInventoryStockUnsubscribe === 'function' && typeof firestoreLiveMetaUnsubscribe === 'function'));
         const hasHealthyRealtimeListeners = Boolean(
             !isQuotaFallbackActive &&
             (!options || !options.forceFull) &&
-            (typeof firestoreUnsubscribe === 'function' || _stationListenersHealthy) &&
+            (typeof firestoreUnsubscribe === 'function' || _areStationRealtimeListenersHealthy()) &&
             (typeof _hasPendingOfflineQueueForBgSync !== 'function' || !_hasPendingOfflineQueueForBgSync()) &&
             window.firestoreDB && window.auth && window.auth.currentUser
         );

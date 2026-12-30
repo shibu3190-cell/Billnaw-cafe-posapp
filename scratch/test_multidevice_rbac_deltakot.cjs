@@ -175,7 +175,8 @@ test("M6-01: firestore.rules and database/firestore.rules include staffSessions 
 });
 
 test("M6-02: Non-admin write lock on settings and staff in firestore.rules", () => {
-    assert.ok(rules.includes('match /settings/{settingId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantAdmin(cafeId); }'));
+    assert.ok(rules.includes("match /settings/live_meta { allow read: if isTenantStaff(cafeId); allow write: if false; }"));
+    assert.ok(rules.includes("match /settings/{settingId} { allow read: if isTenantStaff(cafeId); allow write: if settingId != 'live_meta' && isTenantAdmin(cafeId); }"));
     assert.ok(rules.includes('match /staff/{staffId} {') && rules.includes('allow write: if isTenantAdmin(cafeId);'));
     assert.ok(rules.includes('match /staff/{staffId} {') && rules.includes('allow write: if isTenantAdmin(shopId);'));
 });

@@ -1,6 +1,6 @@
 # BILLNAW CAFE POS — DATABASE SCHEMA SPECIFICATION
 
-> Target Engine: Google Cloud Firestore (`asia-southeast1`, Named DB `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda`) | Isolation: Multi-Tenant Scoped by Store Code (`storeCode` / `cafe_id`) | Version: 2.4.0 (`v4.5.5` / `ASSET_VER = '3017'`)
+> Target Engine: Google Cloud Firestore (`asia-southeast1`, Named DB `ai-studio-billnawcafepos-3ac17879-08c8-4e15-9a3d-a965f7d92fda`) | Isolation: Multi-Tenant Scoped by Store Code (`storeCode` / `cafe_id`) | Version: 2.5.0 (`v4.5.14` / `ASSET_VER = '3026'`, R2 Rules Live)
 
 > **Live Production vs. Target Spec Note:** Section 1 below reflects the active production Firestore hierarchy (`shops/{code}`, `cafes/{code}`, `clients/{code}` + `clients/_auth/users/{email}`), while Section 2 preserves the normalized TypeScript reference interfaces for each entity domain.
 
@@ -21,13 +21,21 @@ Production tenant data supports `shops/{storeCode}` (primary), `cafes/{cafe_id}`
   ├── inventory_stock/levels  # POS stock item levels (atomic per-item merge updates)
   ├── menu_meta/version       # Light version token to trigger menu pull only on menu edits
   ├── staff/{staffId}         # Staff records with salted SHA-256 PIN hashes & RBAC roles
-  ├── devices/{deviceId}      # Approved terminals, active/revoked status, lastHeartbeat
-  ├── staffSessions/{sessId}  # 24-hour shift locks & active terminal binding
-  ├── quota/menu_scans        # Daily Gemini OCR scan usage counters & reset timestamps
+  ├── devices/{deviceId}      # Approved terminals, active/revoked status, lastHeartbeat (Admin SDK write-only under R2 rules)
+  ├── sessions/{sessionId}    # Active terminal/staff session records (owner-checked action='end'; Admin SDK write-only)
+  ├── staffSessions/{sessId}  # 24-hour shift locks & active presence (Admin SDK write-only under R2 rules)
+  ├── private/auth_secrets    # Isolated PIN hashes & salts (client read/write forbidden under R2 rules)
+  ├── private/ai_config       # Isolated custom BYOK Gemini API key (client read/write forbidden under R2 rules)
+  ├── quota/menu_scans        # Monthly Gemini OCR scan usage counters & reset timestamps (client write forbidden)
   ├── print_queue/{jobId}     # Remote KOT-only print relay queue (jobType == 'KOT'; billing keys forbidden at rules + consumer)
   └── culinary/state          # Durable Culinary Inventory (materials, subRecipes, recipes, POs, wastage,
                               # transfers, culinaryVersion, orderEditVersions; CAS updateTime persisted;
                               # opt-in zero-load mode -> 0 calls/writes for existing 0-recipe shops;
+
+# Auth-internal (strict zero client access under firestore.rules)
+/clients/_auth/users/{email}        # Fast owner email -> storeCode reverse index
+/clients/_auth/otp/{emailHash}      # Atomic CAS OTP records (3-attempt locked tombstone, generation & purpose binding)
+/clients/_auth/otp_tickets/{hash}   # Single-use ticket consumption tombstones (currentDocument.exists=false)
                               # version-stamped ETag/304 lazy sync for Admin/Manager only, 0 Waiter reads)
 
 /clients/_auth/users/{email}  # Reverse index mapping ownerEmail -> storeCode for fast Fix #4 legacy recovery

@@ -4374,6 +4374,7 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
       } catch (_) {}
       try {
         const r = await fetchWithTimeout(`${rootUrl}/kots?pageSize=50`);
+        if (r && r.status === 404) return { ok: true, documents: [] };
         if (r && r.ok && typeof r.json === 'function') {
           const data = await r.json().catch(() => null);
           return { ok: true, documents: Array.isArray(data?.documents) ? data.documents : [] };
@@ -4386,7 +4387,11 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
 
     const [tablesSubRes, kotsSubRes, invoicesSubRes] = await Promise.all([
       fetchWithTimeout(`${rootUrl}/tables?pageSize=100`)
-        .then(async (r) => (r && r.ok && typeof r.json === 'function') ? { ok: true, data: await r.json().catch(() => null) } : { ok: false, data: null })
+        .then(async (r) => {
+          if (r && r.status === 404) return { ok: true, data: { documents: [] } };
+          if (r && r.ok && typeof r.json === 'function') return { ok: true, data: await r.json().catch(() => null) };
+          return { ok: false, data: null };
+        })
         .catch(() => ({ ok: false, data: null })),
       needKotsHydration ? fetchKotsSubcollection() : Promise.resolve({ ok: true, documents: [] }),
       needInvoicesHydration
