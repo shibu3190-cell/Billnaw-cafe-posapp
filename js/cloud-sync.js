@@ -719,25 +719,47 @@ function _clearStaffPresenceInitRetry() {
     }
 }
 
+function _isTerminalPresenceAuthRejection(result) {
+    return Boolean(result && !result.ok && (result.status === 401 || result.status === 403));
+}
+
+function _staffTokenMatchesPresenceTarget(token, targetStaffId) {
+    if (typeof window !== 'undefined' && typeof window._billnawStaffTokenMatchesTarget === 'function') {
+        return window._billnawStaffTokenMatchesTarget(token, targetStaffId);
+    }
+    return true;
+}
+
 async function _sendStaffPresenceBackend(action, payload = {}, { keepalive = false } = {}) {
-    if (typeof fetch !== 'function') return false;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
-    const activeToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token'))
-        || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
-        || '';
-    const storeCode = String(
+    if (typeof fetch !== 'function') return { ok: false, status: 0, skipped: true };
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return { ok: false, status: 0, skipped: true };
+    const _resolvePresenceStore = () => String(
         (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : null)
         || (typeof window !== 'undefined' && window.shopProfile && window.shopProfile.storeCode)
         || (typeof localStorage !== 'undefined' && (localStorage.getItem('billnaw_store_code') || localStorage.getItem('billnaw_shop_code')))
         || ''
     ).trim().toUpperCase();
-    if (!activeToken || !storeCode) return false;
+    let activeToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token'))
+        || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
+        || '';
+    const storeCode = _resolvePresenceStore();
+    if (!activeToken || !storeCode) return { ok: false, status: 0, skipped: true };
     if (!keepalive && typeof window !== 'undefined' && window._staffTokenInFlightPromise) {
         try { await Promise.resolve(window._staffTokenInFlightPromise).catch(() => null); } catch (_) {}
+        activeToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_auth_token'))
+            || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_auth_token'))
+            || '';
+        const storeCodeAfterAwait = _resolvePresenceStore();
+        if (!activeToken || !storeCodeAfterAwait || storeCodeAfterAwait !== storeCode) {
+            return { ok: false, status: 0, skipped: true };
+        }
     }
     const staffToken = (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_staff_token'))
         || (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('billnaw_staff_token'))
         || '';
+    if (!_staffTokenMatchesPresenceTarget(staffToken, payload.staffId ?? payload.id)) {
+        return { ok: false, status: 403, skipped: true, reason: 'STAFF_TOKEN_MISMATCH' };
+    }
     const headers = {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${activeToken}`,
@@ -757,9 +779,9 @@ async function _sendStaffPresenceBackend(action, payload = {}, { keepalive = fal
                 ...payload
             })
         });
-        return Boolean(res && res.ok);
+        return { ok: Boolean(res && res.ok), status: Number(res ? res.status : 0) };
     } catch (_) {
-        return false;
+        return { ok: false, status: 0 };
     }
 }
 
@@ -803,52 +825,63 @@ async function registerStaffSessionCloud(staff) {
     );
 
     const _writeOnlinePresence = async () => {
-        if (!_isStillCurrentSession()) return false;
+        if (!_isStillCurrentSession()) return { ok: false, status: 0, skipped: true };
         const payloadNow = { ...sessionPayload, lastHeartbeat: new Date().toISOString() };
         if (_hasAuthenticatedBackendPresenceContext()) {
             return await _sendStaffPresenceBackend('online', payloadNow);
         }
-        if (!window.firestoreDB || !window.firestoreDoc || !window.firestoreSetDoc) return false;
+        if (!window.firestoreDB || !window.firestoreDoc || !window.firestoreSetDoc) return { ok: false, status: 0 };
         // Wait for Firebase Auth hydration when window.auth is present so rules never reject with permission-denied
-        if (window.auth && !window.auth.currentUser) return false;
+        if (window.auth && !window.auth.currentUser) return { ok: false, status: 0 };
         const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
         const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', expectedStaffId);
-        if (!docRef) return false;
+        if (!docRef) return { ok: false, status: 0 };
         await window.firestoreSetDoc(docRef, payloadNow, { merge: true });
-        return true;
+        return { ok: true, status: 200 };
     };
 
     // Route presence through Admin SDK backend endpoint (/api/staff-sessions/presence) when authenticated
-    let wroteNow = false;
+    let initRes = { ok: false, status: 0 };
     try {
-        wroteNow = await _writeOnlinePresence();
+        initRes = await _writeOnlinePresence();
     } catch(e) {
         console.warn("[Presence] Cloud registration offline fallback:", e.message);
     }
 
     if (!_isStillCurrentSession()) return;
 
+    // Never retry permanent auth/RBAC rejections (401/403) or leave listeners active against a rejected session
+    if (_isTerminalPresenceAuthRejection(initRes)) {
+        if (myEpoch === _presenceSessionEpoch) stopStaffPresenceHeartbeat({ skipOfflinePing: true });
+        return;
+    }
+
     // On page reload within a 24h shift, unlockTerminal can run before Firebase SDK/Auth finishes initializing.
     // Use a serialized setTimeout chain (~8s bounded wait) so staffSessions recovers from beforeunload's 'offline' status.
-    if (!wroteNow) {
+    if (!initRes || !initRes.ok) {
         let attempts = 0;
         const maxAttempts = 32; // ~8s bounded wait
         const scheduleRetry = () => {
             if (!_isStillCurrentSession() || attempts >= maxAttempts) {
-                _clearStaffPresenceInitRetry();
+                if (myEpoch === _presenceSessionEpoch) _clearStaffPresenceInitRetry();
                 return;
             }
             _staffPresenceInitRetryTimer = setTimeout(async () => {
                 _staffPresenceInitRetryTimer = null;
                 attempts++;
                 if (!_isStillCurrentSession()) return;
-                let ok = false;
+                let retryRes = { ok: false, status: 0 };
                 try {
-                    ok = await _writeOnlinePresence();
+                    retryRes = await _writeOnlinePresence();
                 } catch (_) {
-                    ok = false;
+                    retryRes = { ok: false, status: 0 };
                 }
-                if (!ok && _isStillCurrentSession() && attempts < maxAttempts) {
+                if (!_isStillCurrentSession()) return;
+                if (_isTerminalPresenceAuthRejection(retryRes)) {
+                    stopStaffPresenceHeartbeat({ skipOfflinePing: true });
+                    return;
+                }
+                if ((!retryRes || !retryRes.ok) && attempts < maxAttempts) {
                     scheduleRetry();
                 }
             }, 250);
@@ -891,7 +924,10 @@ function _startStaffPresenceHeartbeat(shopId, staffId, sessionEpoch) {
 
         try {
             if (_hasAuthenticatedBackendPresenceContext()) {
-                await _sendStaffPresenceBackend('heartbeat', hbPayload);
+                const hbRes = await _sendStaffPresenceBackend('heartbeat', hbPayload);
+                if (_isTerminalPresenceAuthRejection(hbRes) && sessionEpoch === _presenceSessionEpoch) {
+                    stopStaffPresenceHeartbeat({ skipOfflinePing: true });
+                }
             } else if (window.firestoreDB && window.firestoreDoc && window.firestoreSetDoc) {
                 const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(shopId) : 'shops';
                 const docRef = window.firestoreDoc(window.firestoreDB, rootCol, shopId, 'staffSessions', staffId);
@@ -905,12 +941,17 @@ function _startStaffPresenceHeartbeat(shopId, staffId, sessionEpoch) {
     }, 300000);
 }
 
-function stopStaffPresenceHeartbeat() {
+function stopStaffPresenceHeartbeat(options = {}) {
     _presenceSessionEpoch++;
     _clearStaffPresenceInitRetry();
     if (_staffPresenceHeartbeatTimer) {
         clearInterval(_staffPresenceHeartbeatTimer);
         _staffPresenceHeartbeatTimer = null;
+    }
+
+    if (options && options.skipOfflinePing === true) {
+        _currentSessionStaffId = null;
+        return;
     }
 
     if (_currentSessionStaffId) {

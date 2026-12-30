@@ -4498,7 +4498,7 @@ export async function handler(event, context) {
 
     const rawSession = (body?.session && typeof body.session === 'object' && !Array.isArray(body.session)) ? body.session : {};
     const { token: _t, authToken: _at, storeCode: _sc, action: _act, session: _sess, ...topFields } = body || {};
-    const mergedSession = { ...topFields, ...rawSession };
+    let mergedSession = { ...topFields, ...rawSession };
     mergedSession.sessionId = String(mergedSession.sessionId || mergedSession.id || '').trim();
     if (!mergedSession.sessionId) {
       return jsonResponse(400, { success: false, error: 'Valid sessionId is required.' });
@@ -4509,8 +4509,21 @@ export async function handler(event, context) {
       mergedSession.status = 'REMOTE_LOCKED';
       mergedSession.isLocked = true;
     } else if (action === 'end') {
-      mergedSession.status = 'ENDED';
-      mergedSession.isLocked = true;
+      if (!canManageStaff && gate.auth.staff?.staffId) {
+        if (mergedSession.staffId && String(mergedSession.staffId) !== String(gate.auth.staff.staffId)) {
+          return jsonResponse(403, { success: false, reason: 'PERMISSION_DENIED', error: 'Cannot end another staff member session.' });
+        }
+        mergedSession = {
+          sessionId: mergedSession.sessionId,
+          staffId: String(gate.auth.staff.staffId),
+          status: 'ENDED',
+          isLocked: true,
+          lastActiveAt: mergedSession.lastActiveAt || new Date().toISOString()
+        };
+      } else {
+        mergedSession.status = 'ENDED';
+        mergedSession.isLocked = true;
+      }
     } else if (!canManageStaff && gate.auth.staff?.staffId) {
       if (mergedSession.staffId && String(mergedSession.staffId) !== String(gate.auth.staff.staffId)) {
         return jsonResponse(403, { success: false, reason: 'PERMISSION_DENIED', error: 'Cannot modify another staff member session.' });
@@ -4518,7 +4531,11 @@ export async function handler(event, context) {
       mergedSession.staffId = String(gate.auth.staff.staffId);
     }
 
-    const result = await upsertTenantSessionDoc(requestedStore, mergedSession);
+    const result = await upsertTenantSessionDoc(requestedStore, mergedSession, {
+      action,
+      canManageStaff,
+      callerStaffId: gate.auth.staff?.staffId || null
+    });
     return jsonResponse(result.success ? 200 : (result.status >= 400 ? result.status : 502), result, gate.extraHeaders);
   }
 

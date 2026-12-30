@@ -4088,7 +4088,7 @@ export async function upsertTenantDeviceDoc(storeCode, devicePayload = {}) {
  * Admin SDK / Firestore REST helper: upserts /{collection}/{storeCode}/sessions/{sessionId}
  * with merge updateMask semantics.
  */
-export async function upsertTenantSessionDoc(storeCode, sessionPayload = {}) {
+export async function upsertTenantSessionDoc(storeCode, sessionPayload = {}, options = {}) {
   const cleanCode = (typeof storeCode === 'string') ? storeCode.trim() : '';
   if (!cleanCode || !/^[A-Za-z0-9_-]{3,64}$/.test(cleanCode)) {
     return { success: false, status: 400, error: 'Tenant isolation error: valid storeCode required.' };
@@ -4102,6 +4102,35 @@ export async function upsertTenantSessionDoc(storeCode, sessionPayload = {}) {
     return { success: false, status: 400, error: 'Valid sessionId is required.' };
   }
 
+  const collection = getStoreCollectionName(cleanCode);
+  const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
+  const sessionDocBaseUrl = `${base}/${collection}/${encodeURIComponent(cleanCode)}/sessions/${encodeURIComponent(sessionId)}`;
+
+  // Authoritative ownership check for non-admin session termination (blocks spoofed body.staffId targeting another staff's sessionId)
+  if (options && options.action === 'end' && !options.canManageStaff && options.callerStaffId) {
+    try {
+      const existingRes = await fetchWithTimeout(sessionDocBaseUrl, { method: 'GET' });
+      if (existingRes && existingRes.status === 200) {
+        const existingDoc = await existingRes.json().catch(() => null);
+        if (!existingDoc || typeof existingDoc !== 'object') {
+          return { success: false, status: 503, error: 'Unable to verify session ownership right now.' };
+        }
+        const rawOwner = existingDoc?.fields?.staffId?.stringValue
+          ?? existingDoc?.fields?.staffId?.integerValue
+          ?? existingDoc?.fields?.staffId?.doubleValue
+          ?? '';
+        const isMasterDoc = existingDoc?.fields?.isMaster?.booleanValue === true;
+        if (isMasterDoc || !rawOwner || String(rawOwner) !== String(options.callerStaffId)) {
+          return { success: false, status: 403, reason: 'PERMISSION_DENIED', error: 'Cannot end another staff member session.' };
+        }
+      } else if (!existingRes || existingRes.status !== 404) {
+        return { success: false, status: 503, error: 'Unable to verify session ownership right now.' };
+      }
+    } catch (err) {
+      return { success: false, status: 503, error: err?.message || 'Unable to verify session ownership right now.' };
+    }
+  }
+
   const nowIso = new Date().toISOString();
   const docFields = {
     ..._sanitizeFirestoreSubdocFields(sessionPayload, ['id']),
@@ -4110,10 +4139,8 @@ export async function upsertTenantSessionDoc(storeCode, sessionPayload = {}) {
     lastActiveAt: sessionPayload?.lastActiveAt || nowIso,
     updatedAt: nowIso
   };
-  const collection = getStoreCollectionName(cleanCode);
-  const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
   const maskParams = Object.keys(docFields).map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join('&');
-  const docUrl = `${base}/${collection}/${encodeURIComponent(cleanCode)}/sessions/${encodeURIComponent(sessionId)}?${maskParams}`;
+  const docUrl = `${sessionDocBaseUrl}?${maskParams}`;
 
   try {
     const res = await fetchWithTimeout(docUrl, {

@@ -114,10 +114,20 @@ document.addEventListener('click', function(e) {
             sessionStorage.removeItem('billnaw_admin_pin_auth_until');
             sessionStorage.removeItem('billnaw_void_override_token');
             sessionStorage.removeItem('billnaw_void_override_until');
+            const stopSessHb = (typeof stopSessionHeartbeat === 'function')
+                ? stopSessionHeartbeat
+                : (typeof window !== 'undefined' && typeof window.stopSessionHeartbeat === 'function' ? window.stopSessionHeartbeat : null);
+            if (stopSessHb) stopSessHb();
+            const stopPresHb = (typeof stopStaffPresenceHeartbeat === 'function')
+                ? stopStaffPresenceHeartbeat
+                : (typeof window !== 'undefined' && typeof window.stopStaffPresenceHeartbeat === 'function' ? window.stopStaffPresenceHeartbeat : null);
+            if (stopPresHb) stopPresHb({ skipOfflinePing: true });
             if (includeShopToken) {
                 localStorage.removeItem('billnaw_auth_token');
                 localStorage.removeItem('billnaw_auth_mode');
+                localStorage.removeItem('billnaw_shop_session');
                 sessionStorage.removeItem('billnaw_auth_token');
+                sessionStorage.removeItem('billnaw_shop_session');
             }
         } catch (e) {}
     }
@@ -175,11 +185,10 @@ document.addEventListener('click', function(e) {
                 headers = new Headers();
             }
 
-            // Attach Bearer Authorization header if token exists and not already set
-            if (token && !headers.has('Authorization')) {
+            // Attach Bearer Authorization / x-auth-token headers only when caller did not supply auth (prevents mixing stale + fresh tokens)
+            const callerProvidedAuth = headers.has('Authorization') || headers.has('x-auth-token');
+            if (token && !callerProvidedAuth) {
                 headers.set('Authorization', `Bearer ${token}`);
-            }
-            if (token && !headers.has('x-auth-token')) {
                 headers.set('x-auth-token', token);
             }
 
@@ -316,18 +325,20 @@ document.addEventListener('click', function(e) {
             } catch (e) {}
 
             const sentStaffToken = headers.get('x-staff-token') || null;
+            const rawSentAuth = headers.get('Authorization') || headers.get('x-auth-token') || '';
+            const sentAuthToken = rawSentAuth.replace(/^Bearer\s+/i, '').trim() || null;
             const modifiedInit = { ...init, headers };
 
             try {
                 let response = await originalFetch(input, modifiedInit);
 
                 // Automatically capture rolling refreshed shop & staff tokens from server
-                // Guard against cross-account / post-logout race by verifying current stored token matches the outgoing token!
+                // Guard against cross-account / post-logout race by verifying current stored token matches the outgoing header token!
                 const refreshedToken = response.headers ? response.headers.get('x-refreshed-token') : null;
                 if (refreshedToken && refreshedToken.length > 20) {
                     try {
-                        const currentTok = localStorage.getItem('billnaw_auth_token');
-                        if (currentTok && token && currentTok === token) {
+                        const currentTok = localStorage.getItem('billnaw_auth_token') || sessionStorage.getItem('billnaw_auth_token');
+                        if (currentTok && sentAuthToken && currentTok === sentAuthToken) {
                             localStorage.setItem('billnaw_auth_token', refreshedToken);
                             try {
                                 if (typeof sessionStorage !== 'undefined') {
@@ -338,7 +349,7 @@ document.addEventListener('click', function(e) {
                             if (rawSess) {
                                 try {
                                     const parsedSess = JSON.parse(rawSess);
-                                    if (parsedSess && typeof parsedSess === 'object' && (!parsedSess.token || parsedSess.token === token)) {
+                                    if (parsedSess && typeof parsedSess === 'object' && (!parsedSess.token || parsedSess.token === sentAuthToken)) {
                                         parsedSess.token = refreshedToken;
                                         localStorage.setItem('billnaw_shop_session', JSON.stringify(parsedSess));
                                     }
@@ -368,18 +379,47 @@ document.addEventListener('click', function(e) {
                 if (response.status === 401) {
                     const isStaffTokenRejected = response.headers && response.headers.get('x-staff-token-invalid') === '1';
                     const urlStr = typeof input === 'string' ? input : (input?.url || '');
+                    let respPathname = '';
+                    try {
+                        respPathname = new URL(String(urlStr || ''), 'http://localhost').pathname.toLowerCase();
+                    } catch (_) {
+                        respPathname = String(urlStr || '').split('?')[0].split('#')[0].toLowerCase();
+                    }
                     const isDemoMode = isDemoAuthActive();
-                    const isCoreSyncRoute = urlStr.includes('/sync/store-data') || urlStr.includes('/api/sync/');
+                    const isCoreSyncRoute = respPathname.includes('/sync/store-data') || respPathname.includes('/api/sync/');
+                    const isSessionAuthRoute = isCoreSyncRoute ||
+                        /\/(?:devices|sessions)\/sync\/?$/.test(respPathname) ||
+                        /\/staff-sessions\/presence\/?$/.test(respPathname);
                     const reqMethod = (init && init.method) || (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET');
                     const isMutationMethod = String(reqMethod || 'GET').trim().toUpperCase() !== 'GET';
 
-                    if (!isDemoMode && (isCoreSyncRoute || isMutationMethod)) {
+                    if (!isDemoMode && (isSessionAuthRoute || isMutationMethod)) {
                         if (isStaffTokenRejected) {
-                            wipeClientAuthTokens(false);
-                            triggerDebouncedStaffLock();
-                        } else if (token && isCoreSyncRoute) {
-                            wipeClientAuthTokens(true);
-                            triggerDebouncedShopAuthModal();
+                            if (usedElevatedStaffLane) {
+                                if (typeof clearSignedStaffTokens === 'function') {
+                                    clearSignedStaffTokens('elevated');
+                                } else {
+                                    try {
+                                        sessionStorage.removeItem('billnaw_elevated_staff_token');
+                                        sessionStorage.removeItem('billnaw_admin_pin_auth_until');
+                                        sessionStorage.removeItem('billnaw_void_override_token');
+                                        sessionStorage.removeItem('billnaw_void_override_until');
+                                    } catch (_) {}
+                                }
+                            } else {
+                                const currentStaffTok = localStorage.getItem('billnaw_staff_token') || sessionStorage.getItem('billnaw_staff_token') || '';
+                                const shouldLockStaff = sentStaffToken ? currentStaffTok === sentStaffToken : !currentStaffTok;
+                                if (shouldLockStaff) {
+                                    wipeClientAuthTokens(false);
+                                    triggerDebouncedStaffLock();
+                                }
+                            }
+                        } else if (sentAuthToken && isSessionAuthRoute) {
+                            const currentAuthTok = localStorage.getItem('billnaw_auth_token') || sessionStorage.getItem('billnaw_auth_token') || '';
+                            if (currentAuthTok && currentAuthTok === sentAuthToken) {
+                                wipeClientAuthTokens(true);
+                                triggerDebouncedShopAuthModal();
+                            }
                         }
                     }
                 }
@@ -5530,14 +5570,58 @@ async function dispatchBackendDeviceSync(action = 'register', devicePayload = {}
 }
 if (typeof window !== 'undefined') window.dispatchBackendDeviceSync = dispatchBackendDeviceSync;
 
+function _billnawStaffTokenMatchesTarget(token, targetStaffId) {
+    if (!token || targetStaffId === undefined || targetStaffId === null || String(targetStaffId).trim() === '') {
+        return true;
+    }
+    const parts = String(token).split('.');
+    if (parts.length !== 3) return true;
+    try {
+        const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+        const decoded = JSON.parse(atob(padded));
+        if (!decoded || typeof decoded !== 'object') return true;
+        const roleNorm = String(decoded.role || '').trim().toLowerCase();
+        if (roleNorm === 'admin' || roleNorm === 'owner' || roleNorm === 'superadmin') return true;
+        if (decoded.staffId === undefined || decoded.staffId === null || String(decoded.staffId).trim() === '') {
+            return true;
+        }
+        return String(decoded.staffId).trim() === String(targetStaffId).trim();
+    } catch (_) {
+        return true;
+    }
+}
+if (typeof window !== 'undefined') window._billnawStaffTokenMatchesTarget = _billnawStaffTokenMatchesTarget;
+
 async function dispatchBackendSessionSync(action = 'upsert', sessionPayload = {}) {
     try {
         const payloadObj = (sessionPayload && typeof sessionPayload === 'object' && !Array.isArray(sessionPayload)) ? sessionPayload : {};
-        const { storeCode, isDemo, headers } = _resolveBackendSyncContext(payloadObj.storeCode || null);
-        if (!storeCode || (isDemo && !headers['x-auth-token']) || typeof fetch !== 'function') {
+        let syncCtx = _resolveBackendSyncContext(payloadObj.storeCode || null);
+        if (!syncCtx.storeCode || (syncCtx.isDemo && !syncCtx.headers['x-auth-token']) || typeof fetch !== 'function') {
             return { success: false, skipped: true };
         }
         const cleanAction = String(action || 'upsert').trim() || 'upsert';
+        const lowerAction = cleanAction.toLowerCase();
+        if (lowerAction !== 'remote_lock') {
+            if (typeof window !== 'undefined' && window._staffTokenInFlightPromise) {
+                try { await Promise.resolve(window._staffTokenInFlightPromise).catch(() => null); } catch (_) {}
+                const refreshedCtx = _resolveBackendSyncContext(payloadObj.storeCode || null);
+                if (!refreshedCtx.storeCode || refreshedCtx.storeCode !== syncCtx.storeCode || (refreshedCtx.isDemo && !refreshedCtx.headers['x-auth-token']) || (!refreshedCtx.isDemo && !refreshedCtx.activeToken)) {
+                    return { success: false, skipped: true };
+                }
+                syncCtx = refreshedCtx;
+            }
+            let activeStaffTok = '';
+            try {
+                activeStaffTok = (typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_staff_token') : '') ||
+                    (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('billnaw_staff_token') : '') || '';
+            } catch (_) {}
+            const targetStaffId = payloadObj.staffId ?? payloadObj.session?.staffId;
+            if (!_billnawStaffTokenMatchesTarget(activeStaffTok, targetStaffId)) {
+                return { success: false, skipped: true, status: 403, reason: 'STAFF_TOKEN_MISMATCH' };
+            }
+        }
+        const { storeCode, headers } = syncCtx;
         const body = {
             ...payloadObj,
             storeCode,
