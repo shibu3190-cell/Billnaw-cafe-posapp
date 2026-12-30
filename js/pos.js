@@ -774,9 +774,9 @@ function bookTable() {
 }
 window.bookTable = bookTable;
 
-// ⚡ HIGH-THROUGHPUT TABLE PERSIST DEBOUNCER (350ms Waiter Batching Queue)
+// ⚡ HIGH-THROUGHPUT TABLE PERSIST DEBOUNCER (1000ms Tap Batching; KOT/Checkout flush immediately)
 let _tablePersistDebounceTimer = null;
-const TABLE_PERSIST_DEBOUNCE_MS = 350;
+const TABLE_PERSIST_DEBOUNCE_MS = 1000;
 
 function debouncedPersistTables(delay = TABLE_PERSIST_DEBOUNCE_MS) {
     if (typeof idb !== 'undefined' && idb.set && typeof tablesInfo !== 'undefined') {
@@ -866,7 +866,7 @@ function addToCart(itemId, event) {
     if (typeof _syncTableAddonStateAfterMutation === 'function') {
         _syncTableAddonStateAfterMutation(activeTable, tInfo, menuItem.name, true);
     }
-    debouncedPersistTables(350); 
+    debouncedPersistTables(); 
     syncTableUI(); 
     updateCartUI(); 
     if (typeof syncMenuUIQuantities === 'function') syncMenuUIQuantities(menuItem.id);
@@ -969,7 +969,7 @@ function modifyQty(itemId, delta, event) {
                 _syncTableAddonStateAfterMutation(activeTable, tInfo, item.name, delta > 0);
             }
         }
-        debouncedPersistTables(350); 
+        debouncedPersistTables(); 
         syncTableUI(); 
         updateCartUI(); 
         if (typeof syncMenuUIQuantities === 'function') syncMenuUIQuantities(item.id);

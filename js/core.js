@@ -2927,10 +2927,19 @@ function recordHighestBillNumber(ordersOrNum) {
             Number((typeof localStorage !== 'undefined' ? localStorage.getItem('billnaw_last_bill_no') : 0) || 0) || 0,
             Number((typeof shopProfile !== 'undefined' && shopProfile && shopProfile.lastBillNo) || 0) || 0
         );
+        const MAX_REASONABLE_BILL_NO = 999999999;
         const extractNum = (val) => {
-            if (typeof val === 'number' && Number.isFinite(val)) return Math.floor(val);
-            const parsed = parseInt(String(val || '').replace(/\D/g, ''), 10);
-            return Number.isFinite(parsed) ? parsed : 0;
+            if (typeof val === 'number') {
+                const floored = Math.floor(val);
+                return (Number.isSafeInteger(floored) && floored > 0 && floored <= MAX_REASONABLE_BILL_NO) ? floored : 0;
+            }
+            const str = String(val || '').trim();
+            if (!str) return 0;
+            const trailingMatch = str.match(/(\d+)$/);
+            const rawDigits = trailingMatch ? trailingMatch[1] : str.replace(/\D/g, '');
+            if (!rawDigits || rawDigits.length > 9) return 0;
+            const parsed = parseInt(rawDigits, 10);
+            return (Number.isSafeInteger(parsed) && parsed > 0 && parsed <= MAX_REASONABLE_BILL_NO) ? parsed : 0;
         };
         if (Array.isArray(ordersOrNum)) {
             for (let i = 0; i < ordersOrNum.length; i++) {
@@ -4869,7 +4878,14 @@ function subscribeInvoicesCloudListener(targetStoreCode = null) {
         let queryTarget = invoicesColRef;
         if (window.firestoreQuery && window.firestoreWhere) {
             try {
-                queryTarget = window.firestoreQuery(invoicesColRef, window.firestoreWhere('created_at', '>=', tenDaysAgoISO));
+                const constraints = [window.firestoreWhere('created_at', '>=', tenDaysAgoISO)];
+                if (typeof window.firestoreOrderBy === 'function') {
+                    constraints.push(window.firestoreOrderBy('created_at', 'desc'));
+                }
+                if (typeof window.firestoreLimit === 'function') {
+                    constraints.push(window.firestoreLimit(50));
+                }
+                queryTarget = window.firestoreQuery(invoicesColRef, ...constraints);
             } catch (qErr) {
                 queryTarget = invoicesColRef;
             }
@@ -4884,6 +4900,9 @@ function subscribeInvoicesCloudListener(targetStoreCode = null) {
                 }
             });
             if (invoices.length > 0) {
+                if (typeof recordHighestBillNumber === 'function') {
+                    try { recordHighestBillNumber(invoices); } catch (_) {}
+                }
                 const orderMap = new Map((orderHistory || []).map(o => [String(o.id || o.billNo || o.bill_no || ''), o]));
                 let hasNewInvoices = false;
                 invoices.forEach(inv => {
@@ -5796,6 +5815,7 @@ window.syncStaffRecordToCloud = syncStaffRecordToCloud;
 let lastSubscribedStoreCode = null;
 let lastSubscribedWasBillingRole = null;
 let lastSubscribedWasRootDoc = null;
+let lastSubscribedWasLocked = null;
 
 function attachFirestoreListener(targetStoreCode = null) {
     if (targetStoreCode && typeof targetStoreCode === 'string') {
@@ -5832,21 +5852,25 @@ function attachFirestoreListener(targetStoreCode = null) {
     const isAdminOrManager = (activeRoleNorm === 'Admin' || activeRoleNorm === 'Manager' || activeRoleNorm === 'Owner');
     const isKdsStation = (activeRoleNorm === 'Kitchen Chef' || activeRoleNorm === 'Chef' || (!activeRoleNorm && stationProfile === 'KDS'));
     const isFloorServerStation = (activeRoleNorm === 'Floor Server' || activeRoleNorm === 'Server' || activeRoleNorm === 'Waiter' || (!activeRoleNorm && stationProfile === 'WAITER_MOBILE'));
-    const isBillingRole = isMaster || isAdminOrManager || (activeRoleNorm === 'Cashier');
-    const needsRootStoreDoc = isBillingRole || isKdsStation;
+    const isBillingRole = !isTerminalCurrentlyLocked && (isMaster || isAdminOrManager || (activeRoleNorm === 'Cashier'));
+    // FinOps Phase 1: Locked terminals (including locked Master) never attach heavy operational listeners.
+    const needsRootStoreDoc = !isTerminalCurrentlyLocked && (isBillingRole || isKdsStation);
 
     // Guard against rapid duplicate listener thrashing on the exact same store & role configuration
     const canStoreData = (typeof canAccessStoreData !== 'function') || canAccessStoreData();
-    const roleStateUnchanged = (lastSubscribedStoreCode === activeStoreCode && 
-                                lastSubscribedWasBillingRole === isBillingRole && 
-                                lastSubscribedWasRootDoc === needsRootStoreDoc &&
-                                firestoreDevicesUnsubscribe &&
-                                (isKdsStation || !window.firestoreCollection || Boolean(firestoreTablesUnsubscribe)) &&
-                                (isKdsStation || !window.firestoreDoc || Boolean(firestoreMenuMetaUnsubscribe)) &&
-                                (isKdsStation || !window.firestoreDoc || Boolean(firestoreInventoryStockUnsubscribe)) &&
-                                (!canStoreData || !window.firestoreCollection || Boolean(firestoreSessionsUnsubscribe)) &&
-                                (!canStoreData || !window.firestoreCollection || Boolean(firestoreStaffUnsubscribe)) &&
-                                (!needsRootStoreDoc || firestoreUnsubscribe));
+    const roleStateUnchanged = (
+        lastSubscribedStoreCode === activeStoreCode &&
+        lastSubscribedWasBillingRole === isBillingRole &&
+        lastSubscribedWasRootDoc === needsRootStoreDoc &&
+        lastSubscribedWasLocked === isTerminalCurrentlyLocked &&
+        firestoreDevicesUnsubscribe &&
+        (isTerminalCurrentlyLocked || isKdsStation || !window.firestoreCollection || Boolean(firestoreTablesUnsubscribe)) &&
+        (isTerminalCurrentlyLocked || isKdsStation || !window.firestoreDoc || Boolean(firestoreMenuMetaUnsubscribe)) &&
+        (isTerminalCurrentlyLocked || isKdsStation || !window.firestoreDoc || Boolean(firestoreInventoryStockUnsubscribe)) &&
+        (!canStoreData || !window.firestoreCollection || Boolean(firestoreSessionsUnsubscribe)) &&
+        (isTerminalCurrentlyLocked || !canStoreData || !window.firestoreCollection || Boolean(firestoreStaffUnsubscribe)) &&
+        (!needsRootStoreDoc || firestoreUnsubscribe)
+    );
 
     if (roleStateUnchanged) {
         return;
@@ -5871,6 +5895,7 @@ function attachFirestoreListener(targetStoreCode = null) {
     lastSubscribedStoreCode = activeStoreCode;
     lastSubscribedWasBillingRole = isBillingRole;
     lastSubscribedWasRootDoc = needsRootStoreDoc;
+    lastSubscribedWasLocked = isTerminalCurrentlyLocked;
 
     if (firestoreUnsubscribe) {
         try { firestoreUnsubscribe(); } catch(e) {}
@@ -5903,9 +5928,21 @@ function attachFirestoreListener(targetStoreCode = null) {
             return;
         }
 
-        // Universal subcollection listeners for ALL terminals (lightweight delta sync)
+        // Universal control-plane listeners (devices + sessions) stay active even when locked for remote revocation/approval
         subscribeDevicesCloudListener(targetStoreCode);
         subscribeSessionsCloudListener(targetStoreCode);
+
+        if (isTerminalCurrentlyLocked) {
+            if (firestoreStaffUnsubscribe) { try { firestoreStaffUnsubscribe(); } catch (_) {} firestoreStaffUnsubscribe = null; }
+            if (firestoreTablesUnsubscribe) { try { firestoreTablesUnsubscribe(); } catch (_) {} firestoreTablesUnsubscribe = null; }
+            if (firestoreMenuMetaUnsubscribe) { try { firestoreMenuMetaUnsubscribe(); } catch (_) {} firestoreMenuMetaUnsubscribe = null; }
+            if (firestoreInventoryStockUnsubscribe) { try { firestoreInventoryStockUnsubscribe(); } catch (_) {} firestoreInventoryStockUnsubscribe = null; }
+            if (firestoreInvoicesUnsubscribe) { try { firestoreInvoicesUnsubscribe(); } catch (_) {} firestoreInvoicesUnsubscribe = null; }
+            setCloudSyncStatus('offline', 'PIN Locked');
+            return;
+        }
+
+        // Operational subcollection listeners (attached strictly after staff PIN unlock)
         subscribeStaffCloudListener(targetStoreCode);
         subscribeTablesCloudListener(targetStoreCode);
         subscribeMenuMetaCloudListener(targetStoreCode);
@@ -5976,6 +6013,7 @@ function detachFirestoreListener() {
     lastSubscribedStoreCode = null;
     lastSubscribedWasBillingRole = null;
     lastSubscribedWasRootDoc = null;
+    lastSubscribedWasLocked = null;
     if (firestoreUnsubscribe) {
         try { firestoreUnsubscribe(); } catch(e) {}
         firestoreUnsubscribe = null;
@@ -7810,7 +7848,7 @@ async function persistAllToFirestore() {
                     await window.firestoreSetDoc(storeDocRef, fullPayload, { merge: true });
                     lastCloudSyncTime = Date.now();
                     setCloudSyncStatus('synced', 'Real-Time Synced');
-                } else if (fullPayload.tables && typeof fullPayload.tables === 'object') {
+                } else if (_shouldDirectWriteFirestoreSdk() && fullPayload.tables && typeof fullPayload.tables === 'object') {
                     await window.firestoreSetDoc(storeDocRef, { tables: fullPayload.tables, updatedAt: fullPayload.updatedAt }, { merge: true });
                 }
             }

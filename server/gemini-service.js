@@ -7,9 +7,50 @@ import { CONFIG } from './config.js';
 
 const clientsCache = new Map();
 const keyVerificationCache = new Map();
+const verificationInFlight = new Map();
+const imageNoQuotaCache = new Map();
+let defaultKeyVerificationSlot = null;
+let defaultImageNoQuotaSlot = null;
 const MAX_CLIENTS_CACHE_ENTRIES = 50;
 const MAX_VERIFICATION_CACHE_ENTRIES = 100;
+const LIVE_PROBE_CACHE_TTL_MS = 60000;
+const IMAGE_NO_QUOTA_TTL_MS = 60 * 60 * 1000;
 const MAX_BASE64_CHARS = 12 * 1024 * 1024;
+
+function _isServerDefaultKeyHash(keyHash) {
+  const defKey = (CONFIG.gemini.apiKey || '').trim();
+  return Boolean(defKey && keyHash === hashCacheKey(defKey));
+}
+
+function _getVerificationEntry(keyHash) {
+  if (_isServerDefaultKeyHash(keyHash) && defaultKeyVerificationSlot) {
+    return defaultKeyVerificationSlot;
+  }
+  return keyVerificationCache.get(keyHash) || null;
+}
+
+function _setVerificationEntry(keyHash, entry) {
+  if (_isServerDefaultKeyHash(keyHash)) {
+    defaultKeyVerificationSlot = entry;
+    return;
+  }
+  setBoundedCacheEntry(keyVerificationCache, keyHash, entry, MAX_VERIFICATION_CACHE_ENTRIES);
+}
+
+function _getImageNoQuotaAt(keyHash) {
+  if (_isServerDefaultKeyHash(keyHash) && defaultImageNoQuotaSlot) {
+    return defaultImageNoQuotaSlot;
+  }
+  return imageNoQuotaCache.get(keyHash) || 0;
+}
+
+function _setImageNoQuotaAt(keyHash, ts) {
+  if (_isServerDefaultKeyHash(keyHash)) {
+    defaultImageNoQuotaSlot = ts;
+    return;
+  }
+  setBoundedCacheEntry(imageNoQuotaCache, keyHash, ts, MAX_VERIFICATION_CACHE_ENTRIES);
+}
 
 function hashCacheKey(apiKey) {
   return crypto.createHash('sha256').update(String(apiKey || '')).digest('hex');
@@ -30,6 +71,10 @@ function setBoundedCacheEntry(cacheMap, cacheKey, value, maxSize) {
 export function clearGeminiCaches() {
   clientsCache.clear();
   keyVerificationCache.clear();
+  verificationInFlight.clear();
+  imageNoQuotaCache.clear();
+  defaultKeyVerificationSlot = null;
+  defaultImageNoQuotaSlot = null;
   resetFoodImageRateLimits();
   return true;
 }
@@ -37,11 +82,20 @@ export function clearGeminiCaches() {
 export function invalidateGeminiKeyCache(apiKey = null) {
   const key = (apiKey || '').trim();
   if (key) {
-    clientsCache.delete(key);
-    keyVerificationCache.delete(hashCacheKey(key));
+    const hk = hashCacheKey(key);
+    clientsCache.delete(hk);
+    keyVerificationCache.delete(hk);
+    imageNoQuotaCache.delete(hk);
+    if (_isServerDefaultKeyHash(hk)) {
+      defaultKeyVerificationSlot = null;
+      defaultImageNoQuotaSlot = null;
+    }
   } else {
     clientsCache.clear();
     keyVerificationCache.clear();
+    imageNoQuotaCache.clear();
+    defaultKeyVerificationSlot = null;
+    defaultImageNoQuotaSlot = null;
   }
   return true;
 }
@@ -60,16 +114,17 @@ export function getGeminiClient(customKey = null) {
     throw new Error('NO_API_KEY: A valid Gemini API key was not found. Please provide a key in backend Secrets (GEMINI_API_KEY) or in Settings.');
   }
 
-  if (!clientsCache.has(key)) {
+  const clientCacheKey = hashCacheKey(key);
+  if (!clientsCache.has(clientCacheKey)) {
     // Only AI Studio Build prepayment keys (AQ.*) expect the aistudio-build User-Agent header.
     // Standard Google AI Studio dedicated keys (AIza*) must use the default SDK headers.
     const clientOpts = key.startsWith('AQ.')
       ? { apiKey: key, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } }
       : { apiKey: key };
-    setBoundedCacheEntry(clientsCache, key, new GoogleGenAI(clientOpts), MAX_CLIENTS_CACHE_ENTRIES);
+    setBoundedCacheEntry(clientsCache, clientCacheKey, new GoogleGenAI(clientOpts), MAX_CLIENTS_CACHE_ENTRIES);
   }
 
-  return clientsCache.get(key);
+  return clientsCache.get(clientCacheKey);
 }
 
 /**
@@ -77,19 +132,21 @@ export function getGeminiClient(customKey = null) {
  * Supports optional liveProbe (tiny 1-token generateContent) to detect 402 billing depletion
  * and model availability that GET /v1beta/models does not report.
  */
-export async function verifyGeminiKeyDetailed(apiKey = null, { liveProbe = false } = {}) {
+export async function verifyGeminiKeyDetailed(apiKey = null, { liveProbe = false, forceLiveProbe = false } = {}) {
   const key = resolveGeminiApiKey(apiKey);
   if (!key || key.length < 15) {
     return { operational: false, statusCode: 401, code: 'NO_API_KEY', reason: 'No valid Gemini API key configured.' };
   }
   const cacheKey = hashCacheKey(key);
 
-  if (!liveProbe) {
-    const cached = keyVerificationCache.get(cacheKey);
+  if (!forceLiveProbe) {
+    const cached = _getVerificationEntry(cacheKey);
     if (cached) {
       const age = Date.now() - cached.timestamp;
-      const maxAge = cached.operational ? 300000 : 30000;
-      if (age < maxAge) {
+      const maxAge = liveProbe
+        ? LIVE_PROBE_CACHE_TTL_MS
+        : (cached.operational ? 300000 : 30000);
+      if (age < maxAge && (!liveProbe || cached.liveProbed || !cached.operational)) {
         return {
           operational: cached.operational,
           statusCode: cached.statusCode || (cached.operational ? 200 : 401),
@@ -98,9 +155,19 @@ export async function verifyGeminiKeyDetailed(apiKey = null, { liveProbe = false
           modelTested: cached.modelTested || null
         };
       }
-      keyVerificationCache.delete(cacheKey);
+      if (!liveProbe && age >= maxAge) {
+        if (_isServerDefaultKeyHash(cacheKey)) defaultKeyVerificationSlot = null;
+        else keyVerificationCache.delete(cacheKey);
+      }
     }
   }
+
+  const inFlightKey = `${cacheKey}:${liveProbe ? 'live' : 'fast'}`;
+  if (!forceLiveProbe && verificationInFlight.has(inFlightKey)) {
+    return verificationInFlight.get(inFlightKey);
+  }
+
+  const probeWork = (async () => {
 
   // Step 1: Fast models list check (catches invalid keys & fetches enabled models)
   let availableModels = [];
@@ -118,7 +185,7 @@ export async function verifyGeminiKeyDetailed(apiKey = null, { liveProbe = false
       }
       if (!liveProbe) {
         const entry = { operational: true, statusCode: 200, code: 'OK', reason: 'Operational', timestamp: Date.now() };
-        setBoundedCacheEntry(keyVerificationCache, cacheKey, entry, MAX_VERIFICATION_CACHE_ENTRIES);
+        _setVerificationEntry(cacheKey, entry);
         return entry;
       }
     } else {
@@ -130,12 +197,12 @@ export async function verifyGeminiKeyDetailed(apiKey = null, { liveProbe = false
 
       if (res.status === 402 || /prepayment credits are depleted|billing/i.test(errMsg)) {
         const entry = { operational: false, statusCode: 402, code: 'BILLING_DEPLETED', reason: 'Gemini prepayment/billing credits are depleted (HTTP 402).', timestamp: Date.now() };
-        setBoundedCacheEntry(keyVerificationCache, cacheKey, entry, MAX_VERIFICATION_CACHE_ENTRIES);
+        _setVerificationEntry(cacheKey, entry);
         return entry;
       }
       if (isDefiniteInvalidKey) {
         const entry = { operational: false, statusCode: res.status, code: 'INVALID_API_KEY', reason: sanitizeErrorForClient(errMsg, key), timestamp: Date.now() };
-        setBoundedCacheEntry(keyVerificationCache, cacheKey, entry, MAX_VERIFICATION_CACHE_ENTRIES);
+        _setVerificationEntry(cacheKey, entry);
         return entry;
       }
     }
@@ -143,7 +210,7 @@ export async function verifyGeminiKeyDetailed(apiKey = null, { liveProbe = false
     if (!liveProbe) {
       const looksValid = Boolean(key && key.length >= 20);
       const entry = { operational: looksValid, statusCode: looksValid ? 200 : 401, code: looksValid ? 'OK' : 'INVALID_API_KEY', reason: looksValid ? 'Reachable (fallback)' : 'Invalid key length', timestamp: Date.now() };
-      setBoundedCacheEntry(keyVerificationCache, cacheKey, entry, MAX_VERIFICATION_CACHE_ENTRIES);
+      _setVerificationEntry(cacheKey, entry);
       return entry;
     }
   }
@@ -156,7 +223,7 @@ export async function verifyGeminiKeyDetailed(apiKey = null, { liveProbe = false
     : probeOrder;
 
   let lastProbeErr = null;
-  for (const modelName of Array.from(new Set(preferredProbes)).slice(0, 4)) {
+  for (const modelName of Array.from(new Set(preferredProbes)).slice(0, 2)) {
     try {
       const resp = await generateWithThinkingFallback({
         ai,
@@ -167,8 +234,8 @@ export async function verifyGeminiKeyDetailed(apiKey = null, { liveProbe = false
         timeoutMsg: `Probe timed out on ${modelName}`
       });
       if (resp) {
-        const entry = { operational: true, statusCode: 200, code: 'OK', reason: `Verified operational (${modelName})`, modelTested: modelName, timestamp: Date.now() };
-        setBoundedCacheEntry(keyVerificationCache, cacheKey, entry, MAX_VERIFICATION_CACHE_ENTRIES);
+        const entry = { operational: true, liveProbed: true, statusCode: 200, code: 'OK', reason: `Verified operational (${modelName})`, modelTested: modelName, timestamp: Date.now() };
+        _setVerificationEntry(cacheKey, entry);
         return entry;
       }
     } catch (probeErr) {
@@ -176,17 +243,17 @@ export async function verifyGeminiKeyDetailed(apiKey = null, { liveProbe = false
       const msg = String(probeErr?.message || probeErr);
       if (probeErr?.status === 402 || /prepayment credits are depleted|code":402/i.test(msg)) {
         const entry = { operational: false, statusCode: 402, code: 'BILLING_DEPLETED', reason: 'Gemini prepayment/billing credits are depleted (HTTP 402). Top up in Google AI Studio or use another Gemini key.', timestamp: Date.now() };
-        setBoundedCacheEntry(keyVerificationCache, cacheKey, entry, MAX_VERIFICATION_CACHE_ENTRIES);
+        _setVerificationEntry(cacheKey, entry);
         return entry;
       }
       if (probeErr?.status === 401 || /API_KEY_INVALID|API key not valid|UNAUTHENTICATED|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(msg)) {
         const entry = { operational: false, statusCode: 401, code: 'INVALID_API_KEY', reason: 'Invalid or unauthorized Gemini API key.', timestamp: Date.now() };
-        setBoundedCacheEntry(keyVerificationCache, cacheKey, entry, MAX_VERIFICATION_CACHE_ENTRIES);
+        _setVerificationEntry(cacheKey, entry);
         return entry;
       }
       if (probeErr?.status === 429 || /RESOURCE_EXHAUSTED|quota exceeded|rate.?limit/i.test(msg)) {
         const entry = { operational: false, statusCode: 429, code: 'GEMINI_RATE_LIMIT', reason: 'Gemini API rate limit or free-tier quota exceeded (HTTP 429). Wait a minute or enable billing in Google AI Studio.', timestamp: Date.now() };
-        setBoundedCacheEntry(keyVerificationCache, cacheKey, entry, MAX_VERIFICATION_CACHE_ENTRIES);
+        _setVerificationEntry(cacheKey, entry);
         return entry;
       }
     }
@@ -194,8 +261,20 @@ export async function verifyGeminiKeyDetailed(apiKey = null, { liveProbe = false
 
   const fallbackReason = lastProbeErr ? sanitizeErrorForClient(String(lastProbeErr.message || lastProbeErr), key) : 'Unable to reach Gemini generateContent API.';
   const failEntry = { operational: false, statusCode: lastProbeErr?.status || 502, code: 'PROBE_FAILED', reason: fallbackReason, timestamp: Date.now() };
-  setBoundedCacheEntry(keyVerificationCache, cacheKey, failEntry, MAX_VERIFICATION_CACHE_ENTRIES);
+  _setVerificationEntry(cacheKey, failEntry);
   return failEntry;
+  })();
+
+  if (!forceLiveProbe) {
+    verificationInFlight.set(inFlightKey, probeWork);
+  }
+  try {
+    return await probeWork;
+  } finally {
+    if (verificationInFlight.get(inFlightKey) === probeWork) {
+      verificationInFlight.delete(inFlightKey);
+    }
+  }
 }
 
 /**
@@ -612,6 +691,7 @@ Schema:
   let bestParsedResult = null;
   let emptyParsedFallback = null;
   let emptyModelResponses = 0;
+  let consecutiveRateLimits = 0;
   let successfulModel = null;
   let lastError = null;
   const startTime = Date.now();
@@ -643,6 +723,7 @@ Schema:
       });
 
       const candidateText = response?.text ? response.text.trim() : '';
+      consecutiveRateLimits = 0;
       if (!candidateText) {
         lastError = new Error(`Model '${modelName}' returned an empty response.`);
         continue;
@@ -721,13 +802,18 @@ Schema:
         break;
       }
 
-      // 3. Rate limit (429) or model error/timeout -> wrap cleanly (never mutate caught error) & cascade
+      // 3. Rate limit (429) or model error/timeout -> break fast after 2 consecutive 429s to avoid hammering project quota
       if (status === 429 || /RESOURCE_EXHAUSTED|quota exceeded|rate.?limit/i.test(errMsg)) {
         const rateErr = new Error(errMsg || 'Gemini API rate limit exceeded.');
         rateErr.status = 429;
         rateErr.code = 'GEMINI_RATE_LIMIT';
         lastError = rateErr;
+        consecutiveRateLimits++;
+        if (consecutiveRateLimits >= 2) {
+          break;
+        }
       } else {
+        consecutiveRateLimits = 0;
         const wrappedErr = new Error(errMsg || `Model '${modelName}' extraction failed.`);
         if (status) wrappedErr.status = status;
         if (modelErr?.code) wrappedErr.code = modelErr.code;
@@ -1575,6 +1661,12 @@ export async function generateImagenFoodImage({
     throw new Error('dishName is required (minimum 2 characters).');
   }
 
+  const imgKeyHash = hashCacheKey(resolvedKey);
+  const cachedNoQuotaAt = _getImageNoQuotaAt(imgKeyHash);
+  if (cachedNoQuotaAt && (Date.now() - cachedNoQuotaAt) < IMAGE_NO_QUOTA_TTL_MS) {
+    throw new Error('FREE_TIER_NO_IMAGE_QUOTA: Google AI Studio Free Tier has 0 quota for AI image generation. Linking a billing account in Google AI Studio is required for AI-rendered images.');
+  }
+
   const prompt = buildCommercialFoodPrompt({ dishName: cleanDishName, cuisine, servingStyle, dietary });
   const ALLOWED_ASPECT_RATIOS = ['1:1', '3:4', '4:3', '9:16', '16:9'];
   const validAspectRatio = ALLOWED_ASPECT_RATIOS.includes(aspectRatio) ? aspectRatio : '1:1';
@@ -1623,7 +1715,7 @@ export async function generateImagenFoodImage({
       } else {
         const errorJson = await restRes.json().catch(() => ({}));
         const errMsg = String(errorJson?.error?.message || '');
-        if (restRes.status === 429 && (errMsg.includes('limit: 0') || errMsg.includes('free_tier'))) {
+        if (restRes.status === 429 && /\blimit:\s*0\b/i.test(errMsg) && /free.?tier/i.test(errMsg)) {
           isFreeTierNoQuota = true;
           break;
         }
@@ -1634,6 +1726,7 @@ export async function generateImagenFoodImage({
   }
 
   if (isFreeTierNoQuota) {
+    _setImageNoQuotaAt(imgKeyHash, Date.now());
     throw new Error('FREE_TIER_NO_IMAGE_QUOTA: Google AI Studio Free Tier has 0 quota for AI image generation. Linking a billing account in Google AI Studio is required for AI-rendered images.');
   }
 

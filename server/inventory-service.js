@@ -343,7 +343,8 @@ const MAX_CULINARY_HISTORY_ENTRIES = 200;
 const MAX_CULINARY_PO_COUNT = 100;
 const MAX_CULINARY_TRANSFER_COUNT = 100;
 const INVENTORY_FIRESTORE_TIMEOUT_MS = 8000;
-const INVENTORY_HYDRATION_TTL_MS = 15000;
+const INVENTORY_HYDRATION_TTL_MS = 120000;
+const INVENTORY_NOT_FOUND_TTL_MS = 300000;
 const ALLOWED_PO_STATUSES = ['Draft', 'Draft / Sent to Supplier', 'Dispatched', 'Received', 'Cancelled'];
 const tenantInventoryStores = new Map();
 const hydratedTenants = new Set();
@@ -367,6 +368,7 @@ function _captureTenantStateSnapshot(state) {
     firestoreDocId: state.firestoreDocId,
     firestoreUpdateTime: state.firestoreUpdateTime,
     hydratedAt: state.hydratedAt,
+    notFoundAt: state.notFoundAt || 0,
     culinaryVersion: state.culinaryVersion,
     _dirty: state._dirty,
     rawMaterialsStore: new Map(Array.from(state.rawMaterialsStore.entries(), ([k, v]) => [k, _cloneInvValue(v)])),
@@ -389,6 +391,7 @@ function _restoreTenantStateSnapshot(state, snap) {
   state.firestoreDocId = snap.firestoreDocId;
   state.firestoreUpdateTime = snap.firestoreUpdateTime;
   state.hydratedAt = snap.hydratedAt;
+  state.notFoundAt = snap.notFoundAt || 0;
   state.culinaryVersion = snap.culinaryVersion;
   state._dirty = snap._dirty;
   state.rawMaterialsStore = snap.rawMaterialsStore;
@@ -597,10 +600,13 @@ export async function ensureTenantInventoryHydrated(storeCode = 'DEFAULT') {
   const isServerlessRuntime = Boolean(process.env.NETLIFY || process.env.K_SERVICE);
   if (hydratedTenants.has(key)) {
     const existingState = getTenantState(key);
+    const effectiveTtlMs = (existingState.notFoundAt > 0 && !existingState.firestoreCollection)
+      ? INVENTORY_NOT_FOUND_TTL_MS
+      : INVENTORY_HYDRATION_TTL_MS;
     const staleServerless = isServerlessRuntime &&
       !existingState._dirty &&
       existingState.hydratedAt > 0 &&
-      (Date.now() - existingState.hydratedAt) > INVENTORY_HYDRATION_TTL_MS;
+      (Date.now() - existingState.hydratedAt) > effectiveTtlMs;
     if (!staleServerless) return true;
     hydratedTenants.delete(key);
   }
@@ -670,6 +676,7 @@ export async function ensureTenantInventoryHydrated(storeCode = 'DEFAULT') {
               state.firestoreCollection = coll;
               state.firestoreDocId = docId;
               state.firestoreUpdateTime = doc?.updateTime || null;
+              state.notFoundAt = 0;
               state.hydratedAt = Date.now();
               hydratedTenants.add(key);
               return true;
@@ -677,6 +684,7 @@ export async function ensureTenantInventoryHydrated(storeCode = 'DEFAULT') {
             state.firestoreCollection = coll;
             state.firestoreDocId = docId;
             state.firestoreUpdateTime = doc?.updateTime || null;
+            state.notFoundAt = 0;
             state.hydratedAt = Date.now();
             hydratedTenants.add(key);
             return false;
@@ -704,7 +712,8 @@ export async function ensureTenantInventoryHydrated(storeCode = 'DEFAULT') {
       if (!state.firestoreDocId && rawValidDocId) {
         state.firestoreDocId = rawValidDocId;
       }
-      state.hydratedAt = Date.now();
+      state.notFoundAt = Date.now();
+      state.hydratedAt = state.notFoundAt;
       hydratedTenants.add(key);
       return false;
     } finally {
@@ -759,7 +768,7 @@ export async function persistTenantInventory(storeCode = 'DEFAULT') {
     if (ctrl) tid = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, INVENTORY_FIRESTORE_TIMEOUT_MS);
     const casQuery = state.firestoreUpdateTime
       ? `?currentDocument.updateTime=${encodeURIComponent(state.firestoreUpdateTime)}`
-      : '';
+      : (state.notFoundAt > 0 ? '?currentDocument.exists=false' : '');
     state._lastPersistFailure = null;
     const res = await fetch(`${base}/${targetColl}/${encodeURIComponent(docId)}/culinary/state${casQuery}`, {
       method: 'PATCH',
@@ -779,10 +788,15 @@ export async function persistTenantInventory(storeCode = 'DEFAULT') {
       if (res && typeof res.text === 'function') {
         try { errBody = await res.text(); } catch (_) {}
       }
+      const hadCasGuard = Boolean(state.firestoreUpdateTime || state.notFoundAt > 0);
       const casConflict = Boolean(
-        state.firestoreUpdateTime &&
-        (status === 409 || status === 412 || (status === 400 && /FAILED_PRECONDITION|precondition|updateTime/i.test(errBody)))
+        hadCasGuard &&
+        (status === 409 || status === 412 || (status === 400 && /FAILED_PRECONDITION|ALREADY_EXISTS|precondition|updateTime|exists/i.test(errBody)))
       );
+      if (casConflict && state.notFoundAt > 0) {
+        state.notFoundAt = 0;
+        hydratedTenants.delete(key);
+      }
       state._lastPersistFailure = { status, casConflict };
       return false;
     }
@@ -794,6 +808,7 @@ export async function persistTenantInventory(storeCode = 'DEFAULT') {
     }
     state._lastPersistFailure = null;
     state._dirty = false;
+    state.notFoundAt = 0;
     state.hydratedAt = Date.now();
     hydratedTenants.add(key);
     return true;
@@ -1880,6 +1895,9 @@ export function deductOrderInventory(order, storeCode = 'DEFAULT') {
     deductions
   };
   state.deductionHistory.unshift(record);
+  if (state.deductionHistory.length > MAX_CULINARY_HISTORY_ENTRIES) {
+    state.deductionHistory.length = MAX_CULINARY_HISTORY_ENTRIES;
+  }
 
   return { status: 200, data: { success: true, skipped: false, has_recipes: hasRecipes, record } };
 }
@@ -2177,6 +2195,9 @@ export function adjustOrderInventoryDelta(deltaPayload, storeCode = 'DEFAULT') {
     adjustments
   };
   state.deductionHistory.unshift(record);
+  if (state.deductionHistory.length > MAX_CULINARY_HISTORY_ENTRIES) {
+    state.deductionHistory.length = MAX_CULINARY_HISTORY_ENTRIES;
+  }
 
   return {
     status: 200,

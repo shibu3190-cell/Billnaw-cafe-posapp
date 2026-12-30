@@ -396,10 +396,20 @@ export async function saveStoreStateToPersistentCache(code, state) {
     if (existing._authSecrets || state?._authSecrets) {
       const exSec = (existing._authSecrets && typeof existing._authSecrets === 'object') ? existing._authSecrets : {};
       const stSec = (state?._authSecrets && typeof state._authSecrets === 'object') ? state._authSecrets : {};
+      const isAuthoritativeSecrets = Boolean(state && state._authSecretsAuthoritative === true);
+      const mergedStaffSec = isAuthoritativeSecrets
+        ? { ...(stSec.staff || {}) }
+        : { ...(exSec.staff || {}), ...(stSec.staff || {}) };
+      const delIds = Array.isArray(mergedState.deletedStaffIds) ? mergedState.deletedStaffIds : [];
+      for (const did of delIds) {
+        const cleanDid = String(did || '').trim();
+        if (cleanDid) delete mergedStaffSec[cleanDid];
+      }
       mergedState._authSecrets = {
         profile: { ...(exSec.profile || {}), ...(stSec.profile || {}) },
-        staff: { ...(exSec.staff || {}), ...(stSec.staff || {}) }
+        staff: mergedStaffSec
       };
+      delete mergedState._authSecretsAuthoritative;
     }
     const cleanState = sanitizeStaffForTenant(cleanCode, {
       ...mergedState,
@@ -1468,30 +1478,84 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   );
   const needsStaffMerge = Array.isArray(payload.staff) && payload.staff.length > 0 && !payload.replaceStaff;
   const needsDeletedStaffMerge = deletedStaffIdSet.size > 0 && !Array.isArray(payload.deletedStaffIds);
-  const needsProfileMerge = Boolean(payload.profile && typeof payload.profile === 'object') ||
-                            Boolean(payload.logo || payload.upiId || payload.showQr !== undefined) ||
-                            Boolean(resolvedOwnerEmail);
+  const hasProfileOrMediaPayload = Boolean(payload.profile && typeof payload.profile === 'object') ||
+                                   Boolean(payload.logo || payload.upiId || payload.showQr !== undefined);
+  const needsProfileMerge = hasProfileOrMediaPayload;
+  const needsKotMerge = Array.isArray(payload.kots);
 
-  // Single optional GET rootUrl fetch + persistent cache + optional stock doc read in PARALLEL
+  // Single optional masked GET rootUrl fetch + persistent cache + optional stock doc read in PARALLEL
   const hasStockDeltas = Boolean(
     payload.stockDeltas &&
     typeof payload.stockDeltas === 'object' &&
     !Array.isArray(payload.stockDeltas) &&
     Object.keys(payload.stockDeltas).length > 0
   );
+  const hasStockUpdatesPayload = Boolean(
+    payload.stockUpdates &&
+    typeof payload.stockUpdates === 'object' &&
+    !Array.isArray(payload.stockUpdates) &&
+    Object.keys(payload.stockUpdates).length > 0
+  );
   const hasTrackedMenuInPayload = Array.isArray(payload.menu) && payload.menu.some(m => m && m.trackStock === true);
   const hasExplicitStockModIds = Boolean(canEditStock && Array.isArray(payload.menu) && normalizedStockModSet && normalizedStockModSet.size > 0);
-  const needsMenuVersionCheck = Array.isArray(payload.menu) || Array.isArray(payload.categories) || payload.menuVersion !== undefined;
+  const needsMenuVersionCheck = Array.isArray(payload.menu) || Array.isArray(payload.categories) || payload.menuVersion !== undefined || Array.isArray(payload.deletedMenuIds) || Array.isArray(payload.deletedMenuNames);
   const needsKhataMerge = Array.isArray(payload.khata);
   const needsHistoryMerge = Array.isArray(payload.history);
-  const needsRootRead = needsStaffMerge || hasTablesPayload || needsDeletedStaffMerge || needsProfileMerge || needsMenuVersionCheck || needsKhataMerge || needsHistoryMerge || hasStockDeltas;
+  const isPureOwnerEmailInit = Boolean(
+    resolvedOwnerEmail &&
+    !hasProfileOrMediaPayload &&
+    !hasTablesPayload &&
+    !needsKotMerge &&
+    !needsMenuVersionCheck &&
+    !needsHistoryMerge &&
+    !needsKhataMerge &&
+    !hasStockDeltas &&
+    !hasStockUpdatesPayload &&
+    !Array.isArray(payload.staff) &&
+    deletedStaffIdSet.size === 0
+  );
+  const wantsOwnerEmailPatch = Boolean(resolvedOwnerEmail && (hasProfileOrMediaPayload || isPureOwnerEmailInit));
+  const needsRootRead = needsStaffMerge || Array.isArray(payload.staff) || hasTablesPayload || needsDeletedStaffMerge || needsProfileMerge || wantsOwnerEmailPatch || needsMenuVersionCheck || needsKhataMerge || needsHistoryMerge || hasStockDeltas || needsKotMerge;
   let existingRootFields = null;
   let rootReadSucceeded = false;
+
+  // FinOps Phase 1: Mask root GET strictly to the fields needed by this payload so operational
+  // table/KOT/bill mutations never read the entire ~121 KiB God Document (cuts read units ~90%).
+  const rootMaskSet = new Set();
+  if (needsStaffMerge || Array.isArray(payload.staff) || deletedStaffIdSet.size > 0) {
+    rootMaskSet.add('staff');
+    rootMaskSet.add('deletedStaffIds');
+  }
+  if (hasProfileOrMediaPayload) {
+    rootMaskSet.add('profile');
+    rootMaskSet.add('ownerEmail');
+  } else if (isPureOwnerEmailInit) {
+    rootMaskSet.add('ownerEmail');
+    rootMaskSet.add('profile.ownerEmail');
+  }
+  if (needsMenuVersionCheck) {
+    rootMaskSet.add('menu');
+    rootMaskSet.add('categories');
+    rootMaskSet.add('menuVersion');
+    rootMaskSet.add('deletedMenuIds');
+    rootMaskSet.add('deletedMenuNames');
+  } else if (hasStockDeltas) {
+    rootMaskSet.add('menu');
+  }
+  if (needsKhataMerge) rootMaskSet.add('khata');
+  if (needsHistoryMerge) rootMaskSet.add('history');
+  if (hasTablesPayload) rootMaskSet.add('tables');
+  if (needsKotMerge) rootMaskSet.add('kots');
+  const rootMaskPaths = Array.from(rootMaskSet);
+  const isFullRootRead = rootMaskPaths.length === 0;
+  const maskedRootGetUrl = rootMaskPaths.length > 0
+    ? `${rootUrl}?${rootMaskPaths.map(f => `mask.fieldPaths=${encodeURIComponent(f)}`).join('&')}`
+    : rootUrl;
 
   const rootReadPromise = needsRootRead
     ? (async () => {
         try {
-          const rootCheck = await fetchWithTimeout(rootUrl);
+          const rootCheck = await fetchWithTimeout(maskedRootGetUrl);
           if (rootCheck && rootCheck.ok && typeof rootCheck.json === 'function') {
             const rootData = await rootCheck.json();
             return {
@@ -1512,32 +1576,63 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
         .catch(() => null)
     : Promise.resolve(null);
 
-  const needsAuthSecretsRead = Boolean(needsProfileMerge || Array.isArray(payload.staff) || deletedStaffIdSet.size > 0);
+  const needsAuthSecretsRead = Boolean(hasProfileOrMediaPayload || Array.isArray(payload.staff) || deletedStaffIdSet.size > 0);
   const authSecretsUrl = `${rootUrl}/private/auth_secrets`;
   const authSecretsReadPromise = needsAuthSecretsRead
     ? fetchWithTimeout(authSecretsUrl)
-        .then(async (r) => (r && r.ok && typeof r.json === 'function') ? await r.json() : null)
-        .catch(() => null)
-    : Promise.resolve(null);
+        .then(async (r) => {
+          if (!r) return { doc: null, ok: false };
+          if (r.status === 404) return { doc: null, ok: true };
+          if (r.ok && typeof r.json === 'function') {
+            return { doc: await r.json().catch(() => null), ok: true };
+          }
+          return { doc: null, ok: false };
+        })
+        .catch(() => ({ doc: null, ok: false }))
+    : Promise.resolve({ doc: null, ok: false });
 
-  const [rootReadRes, cachedStore, existingStockDoc, existingAuthSecretsDoc] = await Promise.all([
+  const [rootReadRes, cachedStore, existingStockDoc, existingAuthSecretsRes] = await Promise.all([
     rootReadPromise,
     getStoreStateFromPersistentCache(code),
     stockReadPromise,
     authSecretsReadPromise
   ]);
+  const existingAuthSecretsDoc = existingAuthSecretsRes?.doc || null;
+  const authSecretsReadOk = Boolean(existingAuthSecretsRes?.ok);
   existingRootFields = rootReadRes.fields;
   rootReadSucceeded = rootReadRes.ok;
 
   // Owner email immutability guard (mirrors firestore.rules preservesOwnerEmailOnUpdate):
-  // Once a store has an ownerEmail, never let a sync payload overwrite it to a different email (blocks OTP login poisoning).
+  // Once a store has an ownerEmail (root OR legacy profile.ownerEmail), never let a sync payload overwrite it
+  // to a different email, and fail closed when rootRead failed without a verified cached ownerEmail.
+  const existingRootProfileObj = existingRootFields?.profile ? firestoreValueToJson(existingRootFields.profile) : null;
   const existingOwnerEmail = String(
     (existingRootFields?.ownerEmail ? firestoreValueToJson(existingRootFields.ownerEmail) : '') ||
+    (existingRootProfileObj?.ownerEmail || '') ||
     (cachedStore?.ownerEmail || '') ||
     (cachedStore?.profile?.ownerEmail || '')
   ).trim().toLowerCase();
-  const safeOwnerEmail = existingOwnerEmail || resolvedOwnerEmail;
-  if (resolvedOwnerEmail && safeOwnerEmail) {
+  const hasProfileOwnerEmailField = Boolean(
+    payload.profile &&
+    typeof payload.profile === 'object' &&
+    Object.prototype.hasOwnProperty.call(payload.profile, 'ownerEmail')
+  );
+  if (hasProfileOwnerEmailField && !existingOwnerEmail && !rootReadSucceeded) {
+    return {
+      success: false,
+      status: 503,
+      retryable: true,
+      storeCode: code,
+      error: 'Unable to verify store ownership before updating profile. Please retry.'
+    };
+  }
+  const safeOwnerEmail = existingOwnerEmail || (rootReadSucceeded ? resolvedOwnerEmail : '');
+  const shouldPatchOwnerEmail = Boolean(
+    wantsOwnerEmailPatch &&
+    safeOwnerEmail &&
+    (hasProfileOrMediaPayload || (!existingOwnerEmail && rootReadSucceeded))
+  );
+  if (shouldPatchOwnerEmail) {
     fieldsToPatch.ownerEmail = safeOwnerEmail;
   }
 
@@ -1686,6 +1781,29 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   }
   for (const delId of deletedStaffIdSet) {
     delete mergedStaffSecrets[delId];
+  }
+  const existingRootDeletedStaff = existingRootFields?.deletedStaffIds ? firestoreValueToJson(existingRootFields.deletedStaffIds) : [];
+  if (Array.isArray(existingRootDeletedStaff)) {
+    for (const delId of existingRootDeletedStaff) {
+      const cleanDel = String(delId || '').trim();
+      if (cleanDel) delete mergedStaffSecrets[cleanDel];
+    }
+  }
+  if (Array.isArray(cachedStore?.deletedStaffIds)) {
+    for (const delId of cachedStore.deletedStaffIds) {
+      const cleanDel = String(delId || '').trim();
+      if (cleanDel) delete mergedStaffSecrets[cleanDel];
+    }
+  }
+  if (payload.replaceStaff === true && Array.isArray(finalStaffArray)) {
+    const activeFinalStaffIds = new Set(
+      finalStaffArray
+        .map(s => String(s?.id ?? s?.staffId ?? '').trim())
+        .filter(Boolean)
+    );
+    for (const secKey of Object.keys(mergedStaffSecrets)) {
+      if (!activeFinalStaffIds.has(secKey)) delete mergedStaffSecrets[secKey];
+    }
   }
   const hasAuthSecretsData = Object.keys(mergedProfileSecrets).length > 0 || Object.keys(mergedStaffSecrets).length > 0;
   const resolvedAuthSecrets = hasAuthSecretsData
@@ -2424,25 +2542,28 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     .join('&');
   const patchUrl = `${rootUrl}?${updateMaskParams}`;
 
+  const hasRootFieldsToPatch = Object.keys(fieldsToPatch).some(k => k !== 'updatedAt' && k !== 'storeCode');
   let rootPatchError = null;
   let rootPatchStatus = null;
-  try {
-    const rootRes = await fetchWithTimeout(patchUrl, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fields: jsonToFirestoreFields(fieldsToPatch) })
-    });
+  if (hasRootFieldsToPatch) {
+    try {
+      const rootRes = await fetchWithTimeout(patchUrl, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: jsonToFirestoreFields(fieldsToPatch) })
+      });
 
-    if (!rootRes || !rootRes.ok) {
-      const errText = (rootRes && typeof rootRes.text === 'function') ? await rootRes.text().catch(() => '') : '';
-      rootPatchStatus = rootRes?.status || 502;
-      rootPatchError = errText || `Root doc patch failed (${rootPatchStatus})`;
-      console.warn(`[SYNC REST] Root doc patch failed (${rootPatchStatus}):`, errText);
+      if (!rootRes || !rootRes.ok) {
+        const errText = (rootRes && typeof rootRes.text === 'function') ? await rootRes.text().catch(() => '') : '';
+        rootPatchStatus = rootRes?.status || 502;
+        rootPatchError = errText || `Root doc patch failed (${rootPatchStatus})`;
+        console.warn(`[SYNC REST] Root doc patch failed (${rootPatchStatus}):`, errText);
+      }
+    } catch (err) {
+      rootPatchStatus = 502;
+      rootPatchError = err?.message || 'Root doc fetch error';
+      console.warn('[SYNC REST] Root doc fetch error:', rootPatchError);
     }
-  } catch (err) {
-    rootPatchStatus = 502;
-    rootPatchError = err?.message || 'Root doc fetch error';
-    console.warn('[SYNC REST] Root doc fetch error:', rootPatchError);
   }
 
   // Merge history for persistent cache so server retains full historical ledger without 1MB single-document limit
@@ -2653,6 +2774,158 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   }
   const hasAnyStockLevels = Object.keys(carriedStockLevels).length > 0;
 
+  // Build reusable CAS stock patch runner so stock-only payloads (!hasRootFieldsToPatch) can execute it
+  // synchronously and fail closed (HTTP 503 on Cloud Run 429 / durable quota fallback) instead of silently succeeding.
+  const hasPendingStockSubdocWrite = (acceptedStockKeys > 0 || deletedStockMaskPaths.length > 0);
+  const _runStockDocPatchWithCas = async () => {
+    if (!hasPendingStockSubdocWrite) return { ok: true, status: 200 };
+    const initialCleanLevels = { ...cleanStockLevels };
+    const initialCleanTs = { ...cleanItemTimestamps };
+    const initialDeletedIds = new Set(deletedStockMaskIdSet);
+    const _buildStockPatchChunks = (writeLevels, writeTs, deleteIds, orderIds) => {
+      const baseUrl = `${base}/${collection}/${encodeURIComponent(code)}/inventory_stock/levels`;
+      const ops = [];
+      for (const [id, qty] of Object.entries(writeLevels)) ops.push({ kind: 'set', id, qty, ts: writeTs[id] });
+      for (const id of deleteIds) {
+        if (!_hasOwn(writeLevels, id)) ops.push({ kind: 'del', id });
+      }
+      const chunks = [];
+      let cur = { levels: Object.create(null), itemTimestamps: Object.create(null), maskPaths: [], count: 0 };
+      const flushChunk = () => {
+        if (cur.count > 0) {
+          chunks.push(cur);
+          cur = { levels: Object.create(null), itemTimestamps: Object.create(null), maskPaths: [], count: 0 };
+        }
+      };
+      for (const op of ops) {
+        const seg = _formatFirestoreFieldSegment(op.id);
+        const addPaths = [`levels.${seg}`, `itemTimestamps.${seg}`];
+        const projectedMaskLen = Array.from(new Set([...cur.maskPaths, ...addPaths, ...(orderIds.length > 0 ? ['appliedOrderIds'] : []), 'storeCode', 'updatedAt']))
+          .map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join('&').length;
+        if (cur.count > 0 && (baseUrl.length + projectedMaskLen + 128) > MAX_STOCK_PATCH_URL_LEN) {
+          flushChunk();
+        }
+        cur.maskPaths.push(...addPaths);
+        if (op.kind === 'set') {
+          cur.levels[op.id] = op.qty;
+          cur.itemTimestamps[op.id] = op.ts;
+        }
+        cur.count++;
+      }
+      flushChunk();
+      return { baseUrl, chunks };
+    };
+    let currentDocForCas = existingStockDoc;
+    let activeDeletedIds = new Set(initialDeletedIds);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const { baseUrl, chunks } = _buildStockPatchChunks(cleanStockLevels, cleanItemTimestamps, activeDeletedIds, appliedStockOrderIds);
+      if (chunks.length === 0) return { ok: true, status: 200 };
+      let retryNeeded = false;
+      let lastStatus = 0;
+      let lastErrText = '';
+      for (let ci = 0; ci < chunks.length; ci++) {
+        const ch = chunks[ci];
+        const isLastChunk = ci === chunks.length - 1;
+        const maskList = [...ch.maskPaths, ...(isLastChunk && appliedStockOrderIds.length > 0 ? ['appliedOrderIds'] : []), 'storeCode', 'updatedAt'];
+        const maskParts = Array.from(new Set(maskList)).map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`);
+        if (currentDocForCas && typeof currentDocForCas.updateTime === 'string' && currentDocForCas.updateTime.trim()) {
+          maskParts.push(`currentDocument.updateTime=${encodeURIComponent(currentDocForCas.updateTime.trim())}`);
+        }
+        const stockDocUrl = `${baseUrl}?${maskParts.join('&')}`;
+        const stockPatchPayload = {
+          levels: { ...ch.levels },
+          itemTimestamps: { ...ch.itemTimestamps },
+          storeCode: code,
+          updatedAt: timestamp
+        };
+        if (isLastChunk && appliedStockOrderIds.length > 0) {
+          stockPatchPayload.appliedOrderIds = appliedStockOrderIds;
+        }
+        const patchRes = await fetchWithTimeout(stockDocUrl, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fields: jsonToFirestoreFields(stockPatchPayload)
+          })
+        });
+        if (!patchRes || patchRes.ok) {
+          if (patchRes && typeof patchRes.json === 'function') {
+            try {
+              const updatedDoc = await patchRes.json();
+              if (updatedDoc && typeof updatedDoc.updateTime === 'string' && updatedDoc.updateTime.trim()) {
+                currentDocForCas = updatedDoc;
+              }
+            } catch (_) {}
+          }
+          continue;
+        }
+        lastStatus = Number(patchRes.status || 502);
+        lastErrText = (typeof patchRes.text === 'function') ? await patchRes.text().catch(() => '') : '';
+        if ((lastStatus === 409 || lastStatus === 412) && attempt < 2) {
+          retryNeeded = true;
+          break;
+        }
+        console.warn(`[SYNC REST] inventory_stock patch notice (${lastStatus})`);
+        return { ok: false, status: lastStatus, error: lastErrText || `inventory_stock patch failed (${lastStatus})` };
+      }
+      if (!retryNeeded) {
+        if (appliedStockOrderIds.length > 0 && cachedStore) {
+          cachedStore._appliedStockOrderIds = appliedStockOrderIds;
+        }
+        return { ok: true, status: 200 };
+      }
+      try {
+        const freshRes = await fetchWithTimeout(`${rootUrl}/inventory_stock/levels`);
+        if (freshRes && freshRes.ok && typeof freshRes.json === 'function') {
+          currentDocForCas = await freshRes.json();
+          for (const kDel of Object.keys(cleanStockLevels)) delete cleanStockLevels[kDel];
+          for (const kTs of Object.keys(cleanItemTimestamps)) delete cleanItemTimestamps[kTs];
+          stockMaskIdSet.clear();
+          stockMaskPaths.length = 0;
+          acceptedStockKeys = 0;
+          for (const [kExp, vExp] of Object.entries(initialCleanLevels)) {
+            if (explicitStockOverrideIds.has(kExp)) {
+              cleanStockLevels[kExp] = vExp;
+              cleanItemTimestamps[kExp] = initialCleanTs[kExp];
+              const seg = _formatFirestoreFieldSegment(kExp);
+              stockMaskIdSet.add(kExp);
+              stockMaskPaths.push(`levels.${seg}`, `itemTimestamps.${seg}`);
+              acceptedStockKeys++;
+            }
+          }
+          const freshLevels = currentDocForCas?.fields?.levels ? firestoreValueToJson(currentDocForCas.fields.levels) : null;
+          const freshTs = currentDocForCas?.fields?.itemTimestamps ? firestoreValueToJson(currentDocForCas.fields.itemTimestamps) : null;
+          activeDeletedIds = new Set();
+          for (const dId of initialDeletedIds) {
+            if (!explicitStockOverrideIds.has(dId) && (_hasOwn(freshLevels, dId) || _hasOwn(freshTs, dId))) {
+              activeDeletedIds.add(dId);
+            }
+          }
+          _applyStockDeltasAgainstDoc(currentDocForCas, { ignoreAlreadyRecorded: false, includeLocalCache: false });
+          continue;
+        }
+      } catch (_) {}
+      console.warn(`[SYNC REST] inventory_stock patch notice (${lastStatus})`);
+      return { ok: false, status: lastStatus || 502, error: lastErrText || `inventory_stock patch failed (${lastStatus || 502})` };
+    }
+    return { ok: false, status: 409, error: 'inventory_stock CAS retries exhausted' };
+  };
+
+  let stockPatchedInline = false;
+  if (!hasRootFieldsToPatch && hasPendingStockSubdocWrite) {
+    stockPatchedInline = true;
+    try {
+      const stockInlineRes = await _runStockDocPatchWithCas();
+      if (!stockInlineRes.ok) {
+        rootPatchStatus = stockInlineRes.status || 502;
+        rootPatchError = stockInlineRes.error || `inventory_stock patch failed (${rootPatchStatus})`;
+      }
+    } catch (err) {
+      rootPatchStatus = 502;
+      rootPatchError = err?.message || 'inventory_stock fetch error';
+    }
+  }
+
   if (rootPatchError) {
     if (rootPatchStatus === 429) {
       const isCloudRunRuntime = Boolean(process.env.K_SERVICE || process.env.K_REVISION);
@@ -2707,6 +2980,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
           : {}),
         ...(hasAnyStockLevels || deletedStockMaskIdSet.size > 0 || deletedCachedStockLevel ? { _stockLevels: carriedStockLevels } : {}),
         ...(resolvedAuthSecrets ? { _authSecrets: resolvedAuthSecrets } : {}),
+        ...(needsAuthSecretsRead && authSecretsReadOk ? { _authSecretsAuthoritative: true } : {}),
         staff: effectiveStaff,
         history: fullMergedHistory,
         ...(shouldPersist429Tables ? { tables: mergedTablesState } : { tables: undefined }),
@@ -2822,11 +3096,12 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       : {}),
     ...(hasAnyStockLevels || deletedStockMaskIdSet.size > 0 || deletedCachedStockLevel ? { _stockLevels: carriedStockLevels } : {}),
     ...(resolvedAuthSecrets ? { _authSecrets: resolvedAuthSecrets } : {}),
+    ...(needsAuthSecretsRead && authSecretsReadOk ? { _authSecretsAuthoritative: true } : {}),
     staff: Array.isArray(effectiveStaff) ? effectiveStaff.map(_stripStaffMemberCredentials) : effectiveStaff,
     history: fullMergedHistory.length > 0 ? fullMergedHistory : (hydratedRootSnapshot.history || []),
     ...(shouldPersistTablesInCache ? { tables: mergedTablesState } : { tables: undefined }),
     ...(payload.replaceTables ? { _replaceTables: true } : {}),
-    _hasFullSnapshot: Boolean(rootReadSucceeded || cachedStore?._hasFullSnapshot),
+    _hasFullSnapshot: Boolean((rootReadSucceeded && isFullRootRead) || cachedStore?._hasFullSnapshot),
     _quotaFallbackActive: false
   };
 
@@ -2836,7 +3111,20 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     saveStoreStateToPersistentCache(code, updatedState)
   ];
 
-  if (needsAuthSecretsRead && (resolvedAuthSecrets || existingCloudAuthSecrets)) {
+  const _stableSecretsJson = (val) => {
+    if (!val || typeof val !== 'object') return JSON.stringify(val ?? null);
+    if (Array.isArray(val)) return `[${val.map(_stableSecretsJson).join(',')}]`;
+    const keys = Object.keys(val).sort();
+    return `{${keys.map(k => `${JSON.stringify(k)}:${_stableSecretsJson(val[k])}`).join(',')}}`;
+  };
+  const authSecretsChanged = !existingCloudAuthSecrets
+    ? Boolean(resolvedAuthSecrets)
+    : (
+        _stableSecretsJson(existingCloudAuthSecretsProfile) !== _stableSecretsJson(mergedProfileSecrets) ||
+        _stableSecretsJson(existingCloudAuthSecretsStaff) !== _stableSecretsJson(mergedStaffSecrets)
+      );
+
+  if (needsAuthSecretsRead && authSecretsReadOk && authSecretsChanged && (resolvedAuthSecrets || existingCloudAuthSecrets)) {
     const authSecretsPayload = {
       storeCode: code,
       updatedAt: timestamp,
@@ -2970,15 +3258,24 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
         name: it?.name ?? '',
         qty: Number(it?.qty ?? it?.quantity ?? 0),
         price: Number(it?.price ?? 0),
-        qtyKotPrinted: Number(it?.qtyKotPrinted ?? 0)
+        gstRate: Number(it?.gstRate ?? 0),
+        qtyKotPrinted: Number(it?.qtyKotPrinted ?? 0),
+        notes: it?.notes || ''
       })) : [];
       return JSON.stringify({
         name: tbl.name || '',
         status: tbl.status || '',
+        occupied: Boolean(tbl.occupied),
+        tableSeq: tbl.tableSeq ?? null,
         tableSessionId: tbl.tableSessionId ?? null,
         orderId: tbl.orderId ?? null,
         clearedSessionId: tbl.clearedSessionId ?? null,
         lastOrderId: tbl.lastOrderId ?? null,
+        kotPending: Boolean(tbl.kotPending),
+        kotPrintedMap: (tbl.kotPrintedMap && typeof tbl.kotPrintedMap === 'object' && !Array.isArray(tbl.kotPrintedMap))
+          ? Object.keys(tbl.kotPrintedMap).sort().map(k => [k, Number(tbl.kotPrintedMap[k] || 0)])
+          : null,
+        removedItemIds: Array.isArray(tbl.removedItemIds) ? tbl.removedItemIds : null,
         items,
         updatedAt: tbl.updatedAt ?? null,
         clearedAt: tbl.clearedAt ?? null,
@@ -2986,6 +3283,11 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
         readyForBillingTime: tbl.readyForBillingTime ?? null,
         readyForBillingBy: tbl.readyForBillingBy ?? null,
         addonAddedAt: tbl.addonAddedAt ?? null,
+        addonAddedBy: tbl.addonAddedBy || '',
+        lastAddonItemName: tbl.lastAddonItemName || '',
+        customer: tbl.customer || null,
+        customerName: tbl.customerName || '',
+        customerPhone: tbl.customerPhone || '',
         notes: tbl.notes || '',
         discount: tbl.discount || null
       });
@@ -3242,142 +3544,9 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
 
   // 7. Sync Lightweight Menu Stock Levels Subcollection (/{collection}/{storeCode}/inventory_stock/levels)
   // Decouples checkout stock deduction from persistMenu() so menuVersion & 9-device menu re-fetches are never triggered!
-  if (acceptedStockKeys > 0 || deletedStockMaskPaths.length > 0) {
-    const initialCleanLevels = { ...cleanStockLevels };
-    const initialCleanTs = { ...cleanItemTimestamps };
-    const initialDeletedIds = new Set(deletedStockMaskIdSet);
-    const _buildStockPatchChunks = (writeLevels, writeTs, deleteIds, orderIds) => {
-      const baseUrl = `${base}/${collection}/${encodeURIComponent(code)}/inventory_stock/levels`;
-      const ops = [];
-      for (const [id, qty] of Object.entries(writeLevels)) ops.push({ kind: 'set', id, qty, ts: writeTs[id] });
-      for (const id of deleteIds) {
-        if (!_hasOwn(writeLevels, id)) ops.push({ kind: 'del', id });
-      }
-      const chunks = [];
-      let cur = { levels: Object.create(null), itemTimestamps: Object.create(null), maskPaths: [], count: 0 };
-      const flushChunk = () => {
-        if (cur.count > 0) {
-          chunks.push(cur);
-          cur = { levels: Object.create(null), itemTimestamps: Object.create(null), maskPaths: [], count: 0 };
-        }
-      };
-      for (const op of ops) {
-        const seg = _formatFirestoreFieldSegment(op.id);
-        const addPaths = [`levels.${seg}`, `itemTimestamps.${seg}`];
-        const projectedMaskLen = Array.from(new Set([...cur.maskPaths, ...addPaths, ...(orderIds.length > 0 ? ['appliedOrderIds'] : []), 'storeCode', 'updatedAt']))
-          .map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join('&').length;
-        if (cur.count > 0 && (baseUrl.length + projectedMaskLen + 128) > MAX_STOCK_PATCH_URL_LEN) {
-          flushChunk();
-        }
-        cur.maskPaths.push(...addPaths);
-        if (op.kind === 'set') {
-          cur.levels[op.id] = op.qty;
-          cur.itemTimestamps[op.id] = op.ts;
-        }
-        cur.count++;
-      }
-      flushChunk();
-      return { baseUrl, chunks };
-    };
-    const _patchStockDocWithCas = async () => {
-      let currentDocForCas = existingStockDoc;
-      let activeDeletedIds = new Set(initialDeletedIds);
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const { baseUrl, chunks } = _buildStockPatchChunks(cleanStockLevels, cleanItemTimestamps, activeDeletedIds, appliedStockOrderIds);
-        if (chunks.length === 0) return;
-        let retryNeeded = false;
-        let lastStatus = 0;
-        for (let ci = 0; ci < chunks.length; ci++) {
-          const ch = chunks[ci];
-          const isLastChunk = ci === chunks.length - 1;
-          const maskList = [...ch.maskPaths, ...(isLastChunk && appliedStockOrderIds.length > 0 ? ['appliedOrderIds'] : []), 'storeCode', 'updatedAt'];
-          const maskParts = Array.from(new Set(maskList)).map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`);
-          if (currentDocForCas && typeof currentDocForCas.updateTime === 'string' && currentDocForCas.updateTime.trim()) {
-            maskParts.push(`currentDocument.updateTime=${encodeURIComponent(currentDocForCas.updateTime.trim())}`);
-          }
-          const stockDocUrl = `${baseUrl}?${maskParts.join('&')}`;
-          const stockPatchPayload = {
-            levels: { ...ch.levels },
-            itemTimestamps: { ...ch.itemTimestamps },
-            storeCode: code,
-            updatedAt: timestamp
-          };
-          if (isLastChunk && appliedStockOrderIds.length > 0) {
-            stockPatchPayload.appliedOrderIds = appliedStockOrderIds;
-          }
-          const patchRes = await fetchWithTimeout(stockDocUrl, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              fields: jsonToFirestoreFields(stockPatchPayload)
-            })
-          });
-          if (!patchRes || patchRes.ok) {
-            if (patchRes && typeof patchRes.json === 'function') {
-              try {
-                const updatedDoc = await patchRes.json();
-                if (updatedDoc && typeof updatedDoc.updateTime === 'string' && updatedDoc.updateTime.trim()) {
-                  currentDocForCas = updatedDoc;
-                }
-              } catch (_) {}
-            }
-            continue;
-          }
-          lastStatus = Number(patchRes.status || 0);
-          if ((lastStatus === 409 || lastStatus === 412) && attempt < 2) {
-            retryNeeded = true;
-            break;
-          }
-          console.warn(`[SYNC REST] inventory_stock patch notice (${lastStatus})`);
-          return;
-        }
-        if (!retryNeeded) {
-          // Commit appliedOrderIds to in-memory cache strictly AFTER Firestore PATCH succeeds
-          if (appliedStockOrderIds.length > 0 && cachedStore) {
-            cachedStore._appliedStockOrderIds = appliedStockOrderIds;
-          }
-          return;
-        }
-        try {
-          const freshRes = await fetchWithTimeout(`${rootUrl}/inventory_stock/levels`);
-          if (freshRes && freshRes.ok && typeof freshRes.json === 'function') {
-            currentDocForCas = await freshRes.json();
-            for (const kDel of Object.keys(cleanStockLevels)) delete cleanStockLevels[kDel];
-            for (const kTs of Object.keys(cleanItemTimestamps)) delete cleanItemTimestamps[kTs];
-            stockMaskIdSet.clear();
-            stockMaskPaths.length = 0;
-            acceptedStockKeys = 0;
-            // Restore explicit Manager overrides so CAS retry never drops them
-            for (const [kExp, vExp] of Object.entries(initialCleanLevels)) {
-              if (explicitStockOverrideIds.has(kExp)) {
-                cleanStockLevels[kExp] = vExp;
-                cleanItemTimestamps[kExp] = initialCleanTs[kExp];
-                const seg = _formatFirestoreFieldSegment(kExp);
-                stockMaskIdSet.add(kExp);
-                stockMaskPaths.push(`levels.${seg}`, `itemTimestamps.${seg}`);
-                acceptedStockKeys++;
-              }
-            }
-            // Recompute active delete IDs against fresh cloud doc (skip anything explicitly written here)
-            const freshLevels = currentDocForCas?.fields?.levels ? firestoreValueToJson(currentDocForCas.fields.levels) : null;
-            const freshTs = currentDocForCas?.fields?.itemTimestamps ? firestoreValueToJson(currentDocForCas.fields.itemTimestamps) : null;
-            activeDeletedIds = new Set();
-            for (const dId of initialDeletedIds) {
-              if (!explicitStockOverrideIds.has(dId) && (_hasOwn(freshLevels, dId) || _hasOwn(freshTs, dId))) {
-                activeDeletedIds.add(dId);
-              }
-            }
-            // Re-apply stockDeltas against fresh cloud doc while preserving explicit overrides
-            _applyStockDeltasAgainstDoc(currentDocForCas, { ignoreAlreadyRecorded: false, includeLocalCache: false });
-            continue;
-          }
-        } catch (_) {}
-        console.warn(`[SYNC REST] inventory_stock patch notice (${lastStatus})`);
-        return;
-      }
-    };
+  if (hasPendingStockSubdocWrite && !stockPatchedInline) {
     postRootTasks.push(
-      _patchStockDocWithCas().catch((err) => {
+      _runStockDocPatchWithCas().catch((err) => {
         console.warn('[SYNC REST] inventory_stock patch notice:', err?.message || err);
       })
     );
