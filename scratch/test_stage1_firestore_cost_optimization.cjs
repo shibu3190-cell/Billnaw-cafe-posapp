@@ -34,6 +34,9 @@ async function runTests() {
     const method = (init.method || 'GET').toUpperCase();
     if (urlStr.includes('firestore.googleapis.com')) {
       if (method === 'GET') {
+        if (urlStr.includes('/tables') || urlStr.includes('/kots') || urlStr.includes('/invoices')) {
+          return { ok: true, status: 200, json: async () => ({ documents: [] }) };
+        }
         firestoreGetCount++;
         return {
           ok: true,

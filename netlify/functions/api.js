@@ -1792,8 +1792,9 @@ export async function handler(event, context) {
     }
     const fullReportsRbac = verifyEndpointAccess({ authResult: gate.auth, eventOrReq: event, requiredPermission: 'view_reports' });
     const settleRbacRead = verifyEndpointAccess({ authResult: gate.auth, eventOrReq: event, requiredPermission: 'settle_bills' });
+    const hydrateInvoices = queryParams.hydrateInvoices === '1' || queryParams.hydrateInvoices === 'true';
     try {
-      const result = await getStoreFromFirestoreREST(storeCode, { since, forceRefresh });
+      const result = await getStoreFromFirestoreREST(storeCode, { since, forceRefresh, hydrateInvoices });
       const status = result.status || (result.success ? 200 : 500);
       const roleFiltered = result.success
         ? sanitizeStoreDataForRole(result, {
@@ -1911,6 +1912,10 @@ export async function handler(event, context) {
         return rbacDeniedResponse(opsRbac);
       }
       if (tables && typeof tables === 'object' && !Array.isArray(tables)) {
+        const hasNonObjectTable = Object.values(tables).some(t => t !== undefined && t !== null && (typeof t !== 'object' || Array.isArray(t)));
+        if (hasNonObjectTable) {
+          return jsonResponse(400, { success: false, error: 'Invalid table payload: table entries must be objects.' });
+        }
         const settlementKeys = Object.keys(tables).filter(k => {
           const t = tables[k];
           if (!t || typeof t !== 'object') return false;
@@ -4505,9 +4510,12 @@ export async function handler(event, context) {
     }
 
     const canManageStaff = Boolean(gate.auth.isSuperAdmin || gate.auth.isAdminSecret || hasRolePermission(gate.auth.role, 'manage_staff'));
+    const serverNowIso = new Date().toISOString();
     if (action === 'remote_lock') {
       mergedSession.status = 'REMOTE_LOCKED';
       mergedSession.isLocked = true;
+      mergedSession.lastActiveAt = serverNowIso;
+      mergedSession.lockedAt = serverNowIso;
     } else if (action === 'end') {
       if (!canManageStaff && gate.auth.staff?.staffId) {
         if (mergedSession.staffId && String(mergedSession.staffId) !== String(gate.auth.staff.staffId)) {
@@ -4679,16 +4687,54 @@ export async function handler(event, context) {
       return jsonResponse(400, { success: false, error: 'Invalid startDate or endDate' });
     }
 
-    let sourceHistory = Array.isArray(transactions) ? transactions : [];
-    if (sourceHistory.length === 0) {
-      const cachedStoreState = await getStoreStateFromPersistentCache(code).catch(() => null);
-      if (cachedStoreState && Array.isArray(cachedStoreState.history) && cachedStoreState.history.length > 0) {
-        sourceHistory = cachedStoreState.history;
-      } else {
-        const cloudStore = await getStoreFromFirestoreREST(code).catch(() => null);
-        if (cloudStore && cloudStore.success && Array.isArray(cloudStore.history)) {
-          sourceHistory = cloudStore.history;
+    const getStmtKey = (tx) => {
+      if (!tx || typeof tx !== 'object') return '';
+      const rawId = String(tx.id || tx.invoiceNo || tx.billNo || tx.bill_no || '').trim();
+      if (rawId) return rawId;
+      return `${tx.created_at || tx.createdAt || ''}_${tx.amount || tx.total || 0}`;
+    };
+    const isStmtVoid = (tx) => {
+      if (!tx || typeof tx !== 'object') return false;
+      const st = String(tx.status || '').trim().toUpperCase();
+      return st === 'VOID' || st === 'CANCELLED' || tx.isVoided === true || tx.voided === true;
+    };
+    const paginatedCloudInvoices = [];
+    let invCursor = null;
+    for (let page = 0; page < 5; page++) {
+      const invPage = await getInvoicesFromFirestoreREST(code, { pageSize: 100, pageToken: invCursor }).catch(() => null);
+      if (!invPage || !invPage.success || !Array.isArray(invPage.invoices) || invPage.invoices.length === 0) break;
+      paginatedCloudInvoices.push(...invPage.invoices);
+      if (!invPage.nextPageToken) break;
+      invCursor = invPage.nextPageToken;
+    }
+    const [cachedStoreState, cloudStore] = await Promise.all([
+      getStoreStateFromPersistentCache(code).catch(() => null),
+      getStoreFromFirestoreREST(code, { skipInvoiceHydration: true }).catch(() => null)
+    ]);
+    const allStmtBatches = [
+      paginatedCloudInvoices,
+      (cachedStoreState && Array.isArray(cachedStoreState.history)) ? cachedStoreState.history : [],
+      (cloudStore && cloudStore.success && Array.isArray(cloudStore.history)) ? cloudStore.history : [],
+      Array.isArray(transactions) ? transactions : []
+    ];
+    const voidedStmtIds = new Set();
+    for (const batch of allStmtBatches) {
+      for (const tx of batch) {
+        if (isStmtVoid(tx)) {
+          const k = getStmtKey(tx);
+          if (k) voidedStmtIds.add(k);
         }
+      }
+    }
+    const seenKeys = new Set();
+    const sourceHistory = [];
+    for (const batch of allStmtBatches) {
+      for (const tx of batch) {
+        if (!tx || typeof tx !== 'object' || isStmtVoid(tx)) continue;
+        const k = getStmtKey(tx);
+        if (!k || voidedStmtIds.has(k) || seenKeys.has(k)) continue;
+        seenKeys.add(k);
+        sourceHistory.push(tx);
       }
     }
 

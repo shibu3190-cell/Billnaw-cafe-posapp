@@ -350,7 +350,8 @@ async function runTests() {
       });
       assert.strictEqual(res.success, true);
       const rootPatch = patchedBodies.find(p => p.url.includes(`/shops/${storeCode}?`));
-      const patchedT6 = rootPatch?.body?.fields?.tables?.mapValue?.fields?.['6']?.mapValue?.fields;
+      const subPatch = patchedBodies.find(p => p.url.includes(`/shops/${storeCode}/tables/6`));
+      const patchedT6 = subPatch?.body?.fields || rootPatch?.body?.fields?.tables?.mapValue?.fields?.['6']?.mapValue?.fields;
       assert.strictEqual(patchedT6?.status?.stringValue, 'empty', 'Cold-container fallback must read /tables/6 and block settled-session resurrection');
       assert.strictEqual((patchedT6?.items?.arrayValue?.values || []).length, 0, 'Ghost Dish must NOT overwrite Firestore on cold root read failure');
       console.log('  PASS: Cold-container failed root GET merged against /tables/6 subdoc and blocked Ghost Dish resurrection.');

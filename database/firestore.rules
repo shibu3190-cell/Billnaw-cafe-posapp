@@ -320,7 +320,8 @@ service cloud.firestore {
       match /customers/{customerId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
       match /khata_payments/{paymentId} { allow read, create: if isTenantStaff(cafeId); allow update, delete: if false; }
       match /expenses/{expenseId} { allow read: if isTenantStaff(cafeId); allow create, update, delete: if isTenantAdmin(cafeId); }
-      match /settings/{settingId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantAdmin(cafeId); }
+      match /settings/live_meta { allow read: if isTenantStaff(cafeId); allow write: if false; }
+      match /settings/{settingId} { allow read: if isTenantStaff(cafeId); allow write: if settingId != 'live_meta' && isTenantAdmin(cafeId); }
       match /counters/{counterId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
       match /khata/{khataId} { allow read: if isTenantStaff(cafeId); allow write: if isTenantStaff(cafeId); }
       match /history/{historyId} { allow read: if isTenantStaff(cafeId); allow create, update, delete: if isTenantAdmin(cafeId); }
@@ -441,7 +442,8 @@ service cloud.firestore {
       match /customers/{customerId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
       match /khata_payments/{paymentId} { allow read, create: if isTenantStaff(shopId); allow update, delete: if false; }
       match /expenses/{expenseId} { allow read: if isTenantStaff(shopId); allow create, update, delete: if isTenantAdmin(shopId); }
-      match /settings/{settingId} { allow read: if isTenantStaff(shopId); allow write: if isTenantAdmin(shopId); }
+      match /settings/live_meta { allow read: if isTenantStaff(shopId); allow write: if false; }
+      match /settings/{settingId} { allow read: if isTenantStaff(shopId); allow write: if settingId != 'live_meta' && isTenantAdmin(shopId); }
       match /counters/{counterId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
       match /khata/{khataId} { allow read: if isTenantStaff(shopId); allow write: if isTenantStaff(shopId); }
       match /history/{historyId} { allow read: if isTenantStaff(shopId); allow create, update, delete: if isTenantAdmin(shopId); }
@@ -564,7 +566,8 @@ service cloud.firestore {
       match /customers/{customerId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }
       match /khata_payments/{paymentId} { allow read, create: if isTenantStaff(clientId); allow update, delete: if false; }
       match /expenses/{expenseId} { allow read: if isTenantStaff(clientId); allow create, update, delete: if isTenantAdmin(clientId); }
-      match /settings/{settingId} { allow read: if isTenantStaff(clientId); allow write: if isTenantAdmin(clientId); }
+      match /settings/live_meta { allow read: if isTenantStaff(clientId); allow write: if false; }
+      match /settings/{settingId} { allow read: if isTenantStaff(clientId); allow write: if settingId != 'live_meta' && isTenantAdmin(clientId); }
       match /counters/{counterId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }
       match /khata/{khataId} { allow read: if isTenantStaff(clientId); allow write: if isTenantStaff(clientId); }
       match /history/{historyId} { allow read: if isTenantStaff(clientId); allow create, update, delete: if isTenantAdmin(clientId); }

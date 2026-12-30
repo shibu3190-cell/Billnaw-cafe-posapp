@@ -1501,6 +1501,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   const needsMenuVersionCheck = Array.isArray(payload.menu) || Array.isArray(payload.categories) || payload.menuVersion !== undefined || Array.isArray(payload.deletedMenuIds) || Array.isArray(payload.deletedMenuNames);
   const needsKhataMerge = Array.isArray(payload.khata);
   const needsHistoryMerge = Array.isArray(payload.history);
+  const hasDailyReportPayload = Boolean(payload.dailyReport && typeof payload.dailyReport === 'object');
   const isPureOwnerEmailInit = Boolean(
     resolvedOwnerEmail &&
     !hasProfileOrMediaPayload &&
@@ -1509,11 +1510,219 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     !needsMenuVersionCheck &&
     !needsHistoryMerge &&
     !needsKhataMerge &&
+    !Array.isArray(payload.customers) &&
+    !Array.isArray(payload.expenses) &&
+    !payload.subscription &&
+    !hasDailyReportPayload &&
     !hasStockDeltas &&
     !hasStockUpdatesPayload &&
     !Array.isArray(payload.staff) &&
     deletedStaffIdSet.size === 0
   );
+
+  // FinOps Phase 2: Strict Table-Only Fast Path (0 root doc GETs, 0 root doc PATCHes, 0 root realtime fan-out!)
+  // For pure 1-5 table updates (no other domain mutations, not replaceTables), read & merge ONLY the touched
+  // /tables/{tId} subdocs (~0.6 KiB = 1 unit instead of ~121 KiB = 30-121 units!). Instant rollback via BILLNAW_DISABLE_TABLE_FAST_PATH=true.
+  const isPureTableOnlyPayload = Boolean(
+    process.env.BILLNAW_DISABLE_TABLE_FAST_PATH !== 'true' &&
+    hasTablesPayload &&
+    !payload.replaceTables &&
+    !hasProfileOrMediaPayload &&
+    !Array.isArray(payload.staff) &&
+    !needsDeletedStaffMerge &&
+    deletedStaffIdSet.size === 0 &&
+    !needsMenuVersionCheck &&
+    !needsHistoryMerge &&
+    !needsKhataMerge &&
+    !needsKotMerge &&
+    !Array.isArray(payload.customers) &&
+    !Array.isArray(payload.expenses) &&
+    !payload.subscription &&
+    !hasDailyReportPayload &&
+    !hasStockDeltas &&
+    !hasStockUpdatesPayload &&
+    !hasExplicitStockModIds &&
+    !isPureOwnerEmailInit
+  );
+  if (isPureTableOnlyPayload) {
+    const rawTableEntries = Object.entries(payload.tables);
+    const hasPrimitiveTableEntry = rawTableEntries.some(
+      ([, tData]) => tData !== undefined && tData !== null && (typeof tData !== 'object' || Array.isArray(tData))
+    );
+    const fastTableEntries = hasPrimitiveTableEntry
+      ? []
+      : rawTableEntries.filter(
+          ([tId, tData]) => isSafeTableId(tId) && tData && typeof tData === 'object' && !Array.isArray(tData)
+        );
+    if (!hasPrimitiveTableEntry && fastTableEntries.length >= 1 && fastTableEntries.length <= 5) {
+      const cachedFast = await getStoreStateFromPersistentCache(code);
+      if (!cachedFast?._quotaFallbackActive) {
+        const subdocGetResults = await Promise.all(
+          fastTableEntries.map(async ([tId]) => {
+            const subUrl = `${rootUrl}/tables/${encodeURIComponent(tId)}`;
+            try {
+              const r = await fetchWithTimeout(subUrl, { method: 'GET' }, 4500);
+              if (!r) return { tId, ok: false, status: 503, data: null };
+              if (r.status === 404) return { tId, ok: true, status: 404, data: null };
+              if (!r.ok) return { tId, ok: false, status: r.status || 502, data: null };
+              const docJson = typeof r.json === 'function' ? await r.json().catch(() => null) : null;
+              const parsed = (docJson && docJson.fields && typeof docJson.fields === 'object')
+                ? firestoreValueToJson({ mapValue: { fields: docJson.fields } })
+                : null;
+              return { tId, ok: true, status: 200, data: parsed };
+            } catch (_) {
+              return { tId, ok: false, status: 503, data: null };
+            }
+          })
+        );
+
+        const failedGet = subdocGetResults.find(r => !r.ok);
+        const canSettleFast = options.canSettleBills !== false;
+        const maxAllowedFutureMs = Date.now() + 86400000;
+        const fastMergedTables = {};
+        const fastSubdocMap = new Map(subdocGetResults.map(r => [r.tId, r.data]));
+
+        for (const [tId, tData] of fastTableEntries) {
+          const existingTbl = fastSubdocMap.get(tId) || (cachedFast?.tables && cachedFast.tables[tId]) || null;
+          fastMergedTables[tId] = mergeTableEntry(existingTbl, tData, { canSettleBills: canSettleFast, tableId: tId });
+        }
+
+        let fastPatchStatus = 200;
+        let fastPatchError = '';
+        let partialSucceededTables = null;
+        if (failedGet && failedGet.status === 429) {
+          fastPatchStatus = 429;
+          fastPatchError = 'Firestore quota exceeded on table subdoc read';
+        } else if (failedGet) {
+          // Fail closed on ANY transient non-404 /tables/{tId} GET failure so stale/missing cache can never clobber live state or bypass canSettleBills
+          return {
+            success: false,
+            status: 503,
+            retryable: true,
+            storeCode: code,
+            error: 'Table state temporarily unavailable. Please retry.'
+          };
+        } else {
+          const patchResults = await Promise.all(
+            fastTableEntries.map(async ([tId]) => {
+              const mergedTData = fastMergedTables[tId];
+              const tableDocUrl = `${rootUrl}/tables/${encodeURIComponent(tId)}`;
+              const rawTableTs = mergedTData.updatedAt ?? mergedTData.clearedAt ?? mergedTData.savedTime;
+              let rawNumericMs = null;
+              if (typeof rawTableTs === 'number' && Number.isFinite(rawTableTs) && rawTableTs > 0) {
+                rawNumericMs = rawTableTs;
+              } else if (typeof rawTableTs === 'string' && rawTableTs.trim()) {
+                const parsedStr = Date.parse(rawTableTs);
+                if (Number.isFinite(parsedStr) && parsedStr > 0) rawNumericMs = parsedStr;
+              }
+              const safeUpdatedAt = (rawNumericMs !== null && rawNumericMs <= maxAllowedFutureMs)
+                ? rawTableTs
+                : (rawNumericMs !== null ? timestamp : undefined);
+              const itemPayload = { ...mergedTData, id: String(tId), _syncedAt: timestamp };
+              if (safeUpdatedAt !== undefined) itemPayload.updatedAt = safeUpdatedAt;
+              else delete itemPayload.updatedAt;
+              try {
+                const pr = await fetchWithTimeout(tableDocUrl, {
+                  method: 'PATCH',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ fields: jsonToFirestoreFields(itemPayload) })
+                });
+                if (!pr || !pr.ok) {
+                  const errTxt = (pr && typeof pr.text === 'function') ? await pr.text().catch(() => '') : '';
+                  return { tId, ok: false, status: pr?.status || 502, error: errTxt || `Table ${tId} patch failed` };
+                }
+                return { tId, ok: true, status: 200 };
+              } catch (e) {
+                return { tId, ok: false, status: 502, error: e?.message || `Table ${tId} patch error` };
+              }
+            })
+          );
+          const firstFail = patchResults.find(r => !r.ok);
+          if (firstFail) {
+            fastPatchStatus = firstFail.status;
+            fastPatchError = firstFail.error;
+            const okIds = patchResults.filter(r => r.ok).map(r => r.tId);
+            if (okIds.length > 0) {
+              partialSucceededTables = {};
+              for (const okId of okIds) partialSucceededTables[okId] = fastMergedTables[okId];
+            }
+          }
+        }
+
+        if (fastPatchStatus !== 200) {
+          if (fastPatchStatus === 429) {
+            const adapter = getStoreCacheAdapter();
+            const isCloudRunFast = Boolean(process.env.K_SERVICE || process.env.K_REVISION);
+            const hasDurableFast = Boolean(adapter && (process.env.NETLIFY || _customStoreCacheAdapter));
+            if (isCloudRunFast && !hasDurableFast && process.env.BILLNAW_ALLOW_EPHEMERAL_QUOTA_FALLBACK !== 'true') {
+              return {
+                success: false,
+                status: 503,
+                quotaExceeded: true,
+                retryable: true,
+                storeCode: code,
+                error: 'Firestore quota exceeded on ephemeral server. Please retry.'
+              };
+            }
+            const cacheSaveRes = await saveStoreStateToPersistentCache(code, {
+              tables: fastMergedTables,
+              updatedAt: timestamp,
+              _quotaFallbackActive: true
+            });
+            const durableOk = hasDurableFast
+              ? Boolean(cacheSaveRes?.externalSaved || (process.env.BILLNAW_ALLOW_EPHEMERAL_QUOTA_FALLBACK === 'true' && cacheSaveRes?.diskSaved))
+              : Boolean(cacheSaveRes?.diskSaved);
+            if (!durableOk) {
+              return {
+                success: false,
+                status: 503,
+                quotaExceeded: true,
+                retryable: true,
+                storeCode: code,
+                error: 'Firestore quota exceeded and durable fallback persistence failed. Please retry.'
+              };
+            }
+            return {
+              success: true,
+              status: 200,
+              quotaFallback: true,
+              fastPath: 'tables_subcollection',
+              storeCode: code,
+              syncedFields: ['tables'],
+              tableCount: fastTableEntries.length
+            };
+          }
+          if (partialSucceededTables) {
+            await saveStoreStateToPersistentCache(code, {
+              tables: partialSucceededTables,
+              updatedAt: timestamp
+            }).catch(() => null);
+          }
+          return {
+            success: false,
+            status: fastPatchStatus,
+            error: fastPatchError,
+            storeCode: code
+          };
+        }
+
+        await saveStoreStateToPersistentCache(code, {
+          tables: fastMergedTables,
+          updatedAt: timestamp,
+          _quotaFallbackActive: false
+        }).catch(() => null);
+
+        return {
+          success: true,
+          status: 200,
+          fastPath: 'tables_subcollection',
+          storeCode: code,
+          syncedFields: ['tables'],
+          tableCount: fastTableEntries.length
+        };
+      }
+    }
+  }
   const wantsOwnerEmailPatch = Boolean(resolvedOwnerEmail && (hasProfileOrMediaPayload || isPureOwnerEmailInit));
   const needsRootRead = needsStaffMerge || Array.isArray(payload.staff) || hasTablesPayload || needsDeletedStaffMerge || needsProfileMerge || wantsOwnerEmailPatch || needsMenuVersionCheck || needsKhataMerge || needsHistoryMerge || hasStockDeltas || needsKotMerge;
   let existingRootFields = null;
@@ -2506,6 +2715,9 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       .sort((a, b) => getKotTs(b) - getKotTs(a))
       .slice(0, 50);
   }
+  const existingKotsBaseline = existingRootFields?.kots
+    ? firestoreValueToJson(existingRootFields.kots)
+    : (Array.isArray(cachedStore?.kots) ? cachedStore.kots : []);
   if (payload.subscription) fieldsToPatch.subscription = payload.subscription;
   fieldsToPatch.updatedAt = timestamp;
   fieldsToPatch.storeCode = code;
@@ -3400,6 +3612,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   // 5. Sync Invoices Subcollection (/{collection}/{storeCode}/invoices/{invoiceId})
   // Cost Guard: Diff against BOTH persistent cache AND existingRootFields.history (already fetched above)
   // so serverless cold starts NEVER re-patch 50 unchanged historical invoices!
+  let hasNewVoidOrEditTransition = false;
   if (Array.isArray(payload.history) && payload.history.length > 0) {
     const cachedHistoryMap = new Map();
     const rootExistingForDiff = existingRootFields?.history ? firestoreValueToJson(existingRootFields.history) : [];
@@ -3422,16 +3635,25 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
         const key = String(order.id || order.billNo || order.bill_no || order.invoiceNo || '').trim();
         if (!key) return false;
         const cached = cachedHistoryMap.get(key);
+        const incomingVoid = _isServerOrderVoid(order);
+        const incomingEditVer = _finiteEditVer(order);
         if (!cached) {
+          if (incomingVoid || incomingEditVer > 0) hasNewVoidOrEditTransition = true;
           if (isColdUnknownBaseline) {
             const oTs = _parseServerOrderTs(order);
             return oTs === 0 || oTs >= coldRecentCutoffMs;
           }
           return true;
         }
-        const incomingVoid = _isServerOrderVoid(order);
         const cachedVoid = _isServerOrderVoid(cached);
-        if (incomingVoid && !cachedVoid) return true;
+        const cachedEditVer = _finiteEditVer(cached);
+        if (incomingVoid && !cachedVoid) {
+          hasNewVoidOrEditTransition = true;
+          return true;
+        }
+        if (incomingEditVer > cachedEditVer) {
+          hasNewVoidOrEditTransition = true;
+        }
         if (cachedVoid && !incomingVoid) return false;
         const incVer = _finiteEditVer(order);
         const cacVer = _finiteEditVer(cached);
@@ -3548,6 +3770,103 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     postRootTasks.push(
       _runStockDocPatchWithCas().catch((err) => {
         console.warn('[SYNC REST] inventory_stock patch notice:', err?.message || err);
+      })
+    );
+  }
+
+  // 8. FinOps Phase 2: Dual-Write Changed KOTs to /{collection}/{storeCode}/kots/{kotId}
+  // Semantic dedup skips unchanged KOTs; canonical numeric updatedAt powers bounded orderBy('updatedAt','desc') KDS/Billing streams.
+  if (Array.isArray(fieldsToPatch.kots) && fieldsToPatch.kots.length > 0) {
+    const _kotDocKey = (k) => String(k?.kot_id || k?.id || k?.kotId || '').trim();
+    const _safeKotDocId = (rawId) => {
+      const cleaned = String(rawId || '').trim().replace(/[^A-Za-z0-9_-]/g, '_').replace(/^_+|_+$/g, '').slice(0, 80);
+      if (!cleaned || cleaned === '__proto__' || cleaned === 'constructor' || cleaned === 'prototype') return '';
+      return cleaned;
+    };
+    const _kotNumericTs = (k) => {
+      const raw = k?.updated_at ?? k?.updatedAt ?? k?.created_at ?? k?.createdAt ?? 0;
+      if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+      const p = raw ? Date.parse(raw) : 0;
+      return Number.isFinite(p) && p > 0 ? p : 0;
+    };
+    const _kotSemanticKey = (k) => {
+      if (!k || typeof k !== 'object') return '';
+      const items = Array.isArray(k.items) ? k.items.map(it => ({
+        id: it?.id ?? null,
+        name: it?.name ?? '',
+        qty: Number(it?.qty ?? it?.quantity ?? 0),
+        notes: it?.notes || ''
+      })) : [];
+      return JSON.stringify({
+        id: _safeKotDocId(_kotDocKey(k)),
+        status: String(k.status || '').toUpperCase(),
+        table: k.table ?? k.tableName ?? k.tableId ?? k.table_id ?? '',
+        tableSessionId: k.tableSessionId ?? null,
+        updatedAt: _kotNumericTs(k),
+        printedAt: k.printedAt ?? null,
+        servedAt: k.servedAt ?? null,
+        cancelledAt: k.cancelledAt ?? null,
+        notes: k.notes || k.comment || '',
+        isAddon: Boolean(k.isAddon),
+        orderType: k.orderType || '',
+        items
+      });
+    };
+    const existingKotSemMap = new Map();
+    if (Array.isArray(existingKotsBaseline)) {
+      for (const ek of existingKotsBaseline) {
+        const sId = _safeKotDocId(_kotDocKey(ek));
+        if (sId) existingKotSemMap.set(sId, _kotSemanticKey(ek));
+      }
+    }
+    const maxKotFutureMs = Date.now() + 60000;
+    const emittedKotSafeIds = new Set();
+    for (const kot of fieldsToPatch.kots) {
+      const rawId = _kotDocKey(kot);
+      const safeId = _safeKotDocId(rawId);
+      if (!safeId || emittedKotSafeIds.has(safeId)) continue;
+      emittedKotSafeIds.add(safeId);
+      if (existingKotSemMap.has(safeId) && existingKotSemMap.get(safeId) === _kotSemanticKey(kot)) {
+        continue;
+      }
+      const rawTs = _kotNumericTs(kot) || Date.now();
+      const safeUpdatedMs = Math.min(rawTs, maxKotFutureMs);
+      const kotDocUrl = `${base}/${collection}/${encodeURIComponent(code)}/kots/${encodeURIComponent(safeId)}`;
+      const kotSubPayload = {
+        ...kot,
+        kot_id: safeId,
+        id: safeId,
+        storeCode: code,
+        updatedAt: safeUpdatedMs,
+        _syncedAt: timestamp
+      };
+      postRootTasks.push(
+        fetchWithTimeout(kotDocUrl, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fields: jsonToFirestoreFields(kotSubPayload) })
+        }).catch((err) => {
+          console.warn(`[SYNC REST] kots/${safeId} patch notice:`, err?.message || err);
+        })
+      );
+    }
+  }
+
+  // 9. FinOps Phase 2: Bump Tiny /{collection}/{storeCode}/settings/live_meta Version Doc (ZERO PII, ~200 bytes)
+  // Only bumped when slow-changing domains actually mutate (guards against empty-array DoS & stale-void false storms).
+  const liveMetaKeysToBump = [];
+  if (fieldsToPatch.profile && typeof fieldsToPatch.profile === 'object') liveMetaKeysToBump.push('profileVersion');
+  if (fieldsToPatch.subscription && typeof fieldsToPatch.subscription === 'object') liveMetaKeysToBump.push('subVersion');
+  if (Array.isArray(payload.customers) && payload.customers.length > 0) liveMetaKeysToBump.push('customersVersion');
+  if (Array.isArray(payload.khata) && payload.khata.length > 0) liveMetaKeysToBump.push('khataVersion');
+  if (Array.isArray(payload.expenses) && payload.expenses.length > 0) liveMetaKeysToBump.push('expensesVersion');
+  if (hasNewVoidOrEditTransition) {
+    liveMetaKeysToBump.push('voidVersion');
+  }
+  if (liveMetaKeysToBump.length > 0) {
+    postRootTasks.push(
+      patchLiveMetaVersionDoc(code, liveMetaKeysToBump).catch((err) => {
+        console.warn('[SYNC REST] settings/live_meta bump notice:', err?.message || err);
       })
     );
   }
@@ -4023,7 +4342,135 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
       subscription: fields.subscription ? firestoreValueToJson(fields.subscription) : null,
       updatedAt: fields.updatedAt ? firestoreValueToJson(fields.updatedAt) : rawDoc.updateTime
     };
+
+    // FinOps Phase 2: Hydrate authoritative /tables subcollection (mandatory for table-only fast path)
+    // and conditionally hydrate /kots (via :runQuery updatedAt DESC + fallback) & /invoices when empty or explicitly requested.
+    const needKotsHydration = (!Array.isArray(baseResult.kots) || baseResult.kots.length === 0) || options.hydrateKots === true || options.hydrateSubcollections === true;
+    const needInvoicesHydration = options.skipInvoiceHydration !== true && (
+      (!Array.isArray(baseResult.history) || baseResult.history.length === 0) ||
+      options.hydrateInvoices === true ||
+      options.hydrateSubcollections === true
+    );
+    const fetchKotsSubcollection = async () => {
+      try {
+        const rqRes = await fetchWithTimeout(`${rootUrl}:runQuery`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            structuredQuery: {
+              from: [{ collectionId: 'kots' }],
+              orderBy: [{ field: { fieldPath: 'updatedAt' }, direction: 'DESCENDING' }],
+              limit: 50
+            }
+          })
+        }).catch(() => null);
+        if (rqRes && rqRes.ok && typeof rqRes.json === 'function') {
+          const rows = await rqRes.json().catch(() => null);
+          if (Array.isArray(rows)) {
+            const docs = rows.filter(r => r && r.document && r.document.fields).map(r => r.document);
+            if (docs.length > 0) return { ok: true, documents: docs };
+          }
+        }
+      } catch (_) {}
+      try {
+        const r = await fetchWithTimeout(`${rootUrl}/kots?pageSize=50`);
+        if (r && r.ok && typeof r.json === 'function') {
+          const data = await r.json().catch(() => null);
+          return { ok: true, documents: Array.isArray(data?.documents) ? data.documents : [] };
+        }
+        return { ok: false, documents: [] };
+      } catch (_) {
+        return { ok: false, documents: [] };
+      }
+    };
+
+    const [tablesSubRes, kotsSubRes, invoicesSubRes] = await Promise.all([
+      fetchWithTimeout(`${rootUrl}/tables?pageSize=100`)
+        .then(async (r) => (r && r.ok && typeof r.json === 'function') ? { ok: true, data: await r.json().catch(() => null) } : { ok: false, data: null })
+        .catch(() => ({ ok: false, data: null })),
+      needKotsHydration ? fetchKotsSubcollection() : Promise.resolve({ ok: true, documents: [] }),
+      needInvoicesHydration
+        ? getInvoicesFromFirestoreREST(code, { pageSize: MAX_ROOT_HISTORY_COUNT }).catch(() => ({ success: false }))
+        : Promise.resolve({ success: true, invoices: [] })
+    ]);
+
+    const subcollectionHydrationOk = Boolean(
+      tablesSubRes?.ok &&
+      (!needKotsHydration || kotsSubRes?.ok) &&
+      (!needInvoicesHydration || invoicesSubRes?.success)
+    );
+
     const resolvedTables = { ...(baseResult.tables || {}) };
+    let latestSubdocUpdatedMs = Date.parse(baseResult.updatedAt || 0) || 0;
+    if (tablesSubRes?.ok && tablesSubRes.data && Array.isArray(tablesSubRes.data.documents)) {
+      for (const doc of tablesSubRes.data.documents) {
+        const docId = doc?.name ? doc.name.split('/').pop() : '';
+        if (!docId || !isSafeTableId(docId) || !doc.fields) continue;
+        const subTbl = firestoreValueToJson({ mapValue: { fields: doc.fields } });
+        if (subTbl && typeof subTbl === 'object') {
+          resolvedTables[docId] = mergeTableEntry(resolvedTables[docId], subTbl, { tableId: docId });
+          const subSyncMs = parseComparableTimestamp(subTbl._syncedAt || subTbl.updatedAt || doc.updateTime) || 0;
+          if (subSyncMs > latestSubdocUpdatedMs) latestSubdocUpdatedMs = subSyncMs;
+        }
+      }
+    }
+    if (kotsSubRes?.ok && Array.isArray(kotsSubRes.documents) && kotsSubRes.documents.length > 0) {
+      const subKots = kotsSubRes.documents
+        .filter(d => d && d.fields)
+        .map(d => {
+          const kId = d.name ? d.name.split('/').pop() : '';
+          const parsed = firestoreValueToJson({ mapValue: { fields: d.fields } });
+          return { id: kId, kot_id: parsed?.kot_id || kId, ...parsed };
+        });
+      const kotMap = new Map();
+      const getKTs = (k) => {
+        const raw = k?.updated_at ?? k?.updatedAt ?? k?.created_at ?? k?.createdAt ?? 0;
+        if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+        const p = raw ? Date.parse(raw) : 0;
+        return Number.isFinite(p) ? p : 0;
+      };
+      [...(Array.isArray(baseResult.kots) ? baseResult.kots : []), ...subKots].forEach(k => {
+        const key = String(k?.kot_id || k?.id || '').trim();
+        if (!key) return;
+        const prev = kotMap.get(key);
+        if (!prev || getKTs(k) >= getKTs(prev)) kotMap.set(key, k);
+      });
+      baseResult.kots = Array.from(kotMap.values()).sort((a, b) => getKTs(b) - getKTs(a)).slice(0, 50);
+    }
+    if (invoicesSubRes && invoicesSubRes.success && Array.isArray(invoicesSubRes.invoices) && invoicesSubRes.invoices.length > 0) {
+      const invMap = new Map();
+      const isInvVoid = (o) => {
+        const st = String(o?.status || '').trim().toUpperCase();
+        return st === 'VOID' || st === 'CANCELLED' || o?.isVoided === true || o?.voided === true;
+      };
+      (Array.isArray(baseResult.history) ? baseResult.history : []).forEach(h => {
+        const k = String(h?.id || h?.billNo || h?.bill_no || h?.invoiceNo || '').trim();
+        if (k) invMap.set(k, h);
+      });
+      // Authoritative /invoices subcollection overlays VOID status and newer editVersion over stale root history
+      invoicesSubRes.invoices.forEach(inv => {
+        const k = String(inv?.id || inv?.billNo || inv?.bill_no || inv?.invoiceNo || '').trim();
+        if (!k) return;
+        const prev = invMap.get(k);
+        if (!prev) {
+          invMap.set(k, inv);
+        } else if (isInvVoid(inv) && !isInvVoid(prev)) {
+          invMap.set(k, { ...prev, ...inv });
+        } else if (!isInvVoid(prev) && Number(inv?.editVersion || 0) > Number(prev?.editVersion || 0)) {
+          invMap.set(k, { ...prev, ...inv });
+        }
+      });
+      baseResult.history = Array.from(invMap.values())
+        .sort((a, b) => {
+          const tA = parseComparableTimestamp(a?.created_at || a?.createdAt || a?.settled_at || a?.date || a?.id) || 0;
+          const tB = parseComparableTimestamp(b?.created_at || b?.createdAt || b?.settled_at || b?.date || b?.id) || 0;
+          return tB - tA;
+        })
+        .slice(0, fullHistory ? 500 : MAX_ROOT_HISTORY_COUNT);
+    }
+    if (latestSubdocUpdatedMs > (Date.parse(baseResult.updatedAt || 0) || 0)) {
+      baseResult.updatedAt = new Date(latestSubdocUpdatedMs).toISOString();
+    }
     const cTime = Date.parse(cached?.updatedAt || 0) || 0;
     const fTime = Date.parse(baseResult.updatedAt || 0) || 0;
     if ((cached?._quotaFallbackActive || cTime > fTime) && cached?.tables && typeof cached.tables === 'object') {
@@ -4124,15 +4571,17 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
           return tB - tA;
         });
       }
-      serverStoreMemoryCache.set(code, {
-        ...(cached || {}),
-        ...finalResponse,
-        ...(preservedAuthSecrets ? { _authSecrets: preservedAuthSecrets } : {}),
-        history: mergedCachedHistory,
-        _hasFullSnapshot: true,
-        _quotaFallbackActive: false,
-        _cachedAt: Date.now()
-      });
+      if (subcollectionHydrationOk) {
+        serverStoreMemoryCache.set(code, {
+          ...(cached || {}),
+          ...finalResponse,
+          ...(preservedAuthSecrets ? { _authSecrets: preservedAuthSecrets } : {}),
+          history: mergedCachedHistory,
+          _hasFullSnapshot: true,
+          _quotaFallbackActive: false,
+          _cachedAt: Date.now()
+        });
+      }
     }
 
     return maybeNotModified(finalResponse);
@@ -4155,9 +4604,72 @@ export async function getInvoicesFromFirestoreREST(storeCode, { pageSize = 50, p
   }
   const collection = getStoreCollectionName(code);
   const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
-  const limit = Math.min(Math.max(1, Number(pageSize) || 50), 100);
+  const limit = Math.min(Math.max(1, Math.trunc(Number(pageSize)) || 50), 100);
+  const sortNewestFirst = (list) => list.sort((a, b) => {
+    const tA = parseComparableTimestamp(a?.created_at || a?.createdAt || a?.settled_at || a?.date || a?.id) || 0;
+    const tB = parseComparableTimestamp(b?.created_at || b?.createdAt || b?.settled_at || b?.date || b?.id) || 0;
+    return tB - tA;
+  });
+
+  // FinOps Phase 2: Use Firestore REST :runQuery ordered by created_at DESCENDING with cursor pagination ('rq:<created_at>').
+  // Falls back to collection GET when page 1 returns 0 rows (legacy stores lacking created_at) or non-rq pageToken is passed.
+  const isRqCursor = typeof pageToken === 'string' && pageToken.startsWith('rq:');
+  if (!pageToken || isRqCursor) {
+    try {
+      const runQueryUrl = `${base}/${collection}/${encodeURIComponent(code)}:runQuery`;
+      const structuredQuery = {
+        from: [{ collectionId: 'invoices' }],
+        orderBy: [{ field: { fieldPath: 'created_at' }, direction: 'DESCENDING' }],
+        limit
+      };
+      if (isRqCursor) {
+        const cursorVal = pageToken.slice(3);
+        if (cursorVal) {
+          structuredQuery.startAt = { values: [{ stringValue: cursorVal }], before: false };
+        }
+      }
+      const rqRes = await fetchWithTimeout(runQueryUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ structuredQuery })
+      });
+      if (rqRes && rqRes.ok && typeof rqRes.json === 'function') {
+        const rows = await rqRes.json().catch(() => null);
+        if (Array.isArray(rows)) {
+          const invoices = rows
+            .filter(r => r && r.document && r.document.fields)
+            .map(r => {
+              const id = r.document.name ? r.document.name.split('/').pop() : '';
+              const docData = firestoreValueToJson({ mapValue: { fields: r.document.fields } });
+              return { id, ...docData };
+            });
+          if (invoices.length > 0 || isRqCursor) {
+            const lastCreatedAt = invoices.length === limit && typeof invoices[invoices.length - 1]?.created_at === 'string'
+              ? invoices[invoices.length - 1].created_at
+              : null;
+            return {
+              success: true,
+              storeCode: code,
+              invoices,
+              nextPageToken: lastCreatedAt ? `rq:${lastCreatedAt}` : null,
+              source: 'firestore'
+            };
+          }
+        }
+      }
+    } catch (_) {
+      if (isRqCursor) {
+        return { success: false, status: 502, error: 'Failed to fetch next page of invoices.' };
+      }
+      // Fall back transparently to collection GET below on page 1
+    }
+    if (isRqCursor) {
+      return { success: false, status: 502, error: 'Failed to fetch next page of invoices.' };
+    }
+  }
+
   let url = `${base}/${collection}/${encodeURIComponent(code)}/invoices?pageSize=${limit}`;
-  if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
+  if (pageToken && !isRqCursor) url += `&pageToken=${encodeURIComponent(pageToken)}`;
 
   try {
     const res = await fetchWithTimeout(url);
@@ -4175,11 +4687,11 @@ export async function getInvoicesFromFirestoreREST(storeCode, { pageSize = 50, p
       return { success: false, status: res.status, error: await res.text() };
     }
     const data = await res.json();
-    const invoices = (data.documents || []).map(doc => {
+    const invoices = sortNewestFirst((data.documents || []).map(doc => {
       const id = doc.name ? doc.name.split('/').pop() : '';
       const docData = doc.fields ? firestoreValueToJson({ mapValue: { fields: doc.fields } }) : {};
       return { id, ...docData };
-    });
+    }));
     return {
       success: true,
       storeCode: code,
@@ -4497,7 +5009,8 @@ export async function upsertTenantSessionDoc(storeCode, sessionPayload = {}, opt
     ..._sanitizeFirestoreSubdocFields(sessionPayload, ['id']),
     sessionId,
     storeCode: cleanCode,
-    lastActiveAt: sessionPayload?.lastActiveAt || nowIso,
+    // Always stamp server-authoritative lastActiveAt so clients cannot backdate below query cutoffs or forge far-future timestamps to evict limit(30) locks
+    lastActiveAt: nowIso,
     updatedAt: nowIso
   };
   const maskParams = Object.keys(docFields).map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join('&');
@@ -4705,6 +5218,9 @@ export async function voidInvoiceWithAuditInFirestore(storeCode, voidPayload = {
       await saveStoreStateToPersistentCache(cleanCode, { history: updatedHistory, updatedAt: nowIso }).catch(() => null);
     }
 
+    // Best-effort bump of tiny settings/live_meta.voidVersion so decoupled peers refresh voided bill state
+    await patchLiveMetaVersionDoc(cleanCode, ['voidVersion']).catch(() => null);
+
     return {
       success: true,
       status: 200,
@@ -4715,4 +5231,49 @@ export async function voidInvoiceWithAuditInFirestore(storeCode, voidPayload = {
   } catch (err) {
     return { success: false, status: 502, error: err?.message || 'Failed to void invoice in Firestore.' };
   }
+}
+
+const ALLOWED_LIVE_META_KEYS = new Set([
+  'profileVersion',
+  'subVersion',
+  'customersVersion',
+  'khataVersion',
+  'expensesVersion',
+  'voidVersion'
+]);
+
+/**
+ * FinOps Phase 2: Bumps version timestamps in /{collection}/{storeCode}/settings/live_meta (~200 bytes, ZERO PII)
+ * using targeted updateMask.fieldPaths so decoupled clients refresh only when slow-changing domains mutate.
+ */
+export async function patchLiveMetaVersionDoc(storeCode, keysToBump = []) {
+  const cleanCode = (typeof storeCode === 'string') ? storeCode.trim() : '';
+  if (!cleanCode || !/^[A-Za-z0-9_-]{3,64}$/.test(cleanCode)) {
+    return { success: false, status: 400, error: 'Valid storeCode required.' };
+  }
+  if (!CONFIG?.firebase?.projectId || !CONFIG?.firebase?.firestoreDatabaseId) {
+    return { success: false, status: 503, error: 'Firebase configuration missing on server' };
+  }
+  const safeKeys = Array.from(new Set(
+    (Array.isArray(keysToBump) ? keysToBump : [keysToBump])
+      .map(k => String(k || '').trim())
+      .filter(k => ALLOWED_LIVE_META_KEYS.has(k))
+  ));
+  if (safeKeys.length === 0) return { success: true, skipped: true };
+
+  const nowMs = Date.now();
+  const fieldsObj = { updatedAt: nowMs };
+  for (const k of safeKeys) fieldsObj[k] = nowMs;
+
+  const collection = getStoreCollectionName(cleanCode);
+  const base = `https://firestore.googleapis.com/v1/projects/${CONFIG.firebase.projectId}/databases/${CONFIG.firebase.firestoreDatabaseId}/documents`;
+  const maskParams = Object.keys(fieldsObj).map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join('&');
+  const url = `${base}/${collection}/${encodeURIComponent(cleanCode)}/settings/live_meta?${maskParams}`;
+
+  const res = await fetchWithTimeout(url, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields: jsonToFirestoreFields(fieldsObj) })
+  });
+  return { success: Boolean(res && res.ok), status: res?.status || 502, bumped: safeKeys };
 }

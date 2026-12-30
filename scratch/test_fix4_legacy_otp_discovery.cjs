@@ -341,7 +341,7 @@ async function main() {
             })
           };
         }
-        if (method === 'PATCH' && String(url).includes('/shops/SHOP_IMMUT_01')) {
+        if (method === 'PATCH' && String(url).includes('/shops/SHOP_IMMUT_01?')) {
           const body = JSON.parse(opts.body || '{}');
           patchedOwnerEmail = body?.fields?.ownerEmail?.stringValue || null;
           return { ok: true, status: 200, json: async () => ({}) };

@@ -6,7 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import { CONFIG } from './config.js';
 import { normalizeEmail, isValidEmail, generateStoreCode } from './auth-service.js';
-import { getFirestoreAuthHeaders, getStoreCollectionName } from './sync-service.js';
+import { getFirestoreAuthHeaders, getStoreCollectionName, patchLiveMetaVersionDoc, saveStoreStateToPersistentCache } from './sync-service.js';
 import { getDbClient } from '../src/core/db-client.js';
 
 const isServerless = Boolean(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT || process.env.K_SERVICE || process.env.K_REVISION);
@@ -280,6 +280,10 @@ export async function getShopSubscription(shopId, shopEmail) {
  * Persists subscription to cloud Firestore across dual paths using updateMask.
  */
 export async function persistSubscriptionToFirestore(shopId, subscription) {
+  const cleanShopId = String(shopId || '').trim();
+  if (!cleanShopId || !/^[A-Za-z0-9_-]{3,64}$/.test(cleanShopId)) {
+    return { shops: false, cafes: false, invalidShopId: true };
+  }
   if (!CONFIG?.firebase?.projectId || !CONFIG?.firebase?.firestoreDatabaseId) {
     return { shops: false, cafes: false, offline: true };
   }
@@ -340,12 +344,29 @@ export async function persistSubscriptionToFirestore(shopId, subscription) {
   }
 
   const fsAuthHeaders = await getFirestoreAuthHeaders();
-  const primaryColl = getStoreCollectionName(shopId);
-  const shopsOk = await fetch(`${base}/${primaryColl}/${encodeURIComponent(shopId)}?${updateMask}`, {
+  const primaryColl = getStoreCollectionName(cleanShopId);
+  const shopsOk = await fetch(`${base}/${primaryColl}/${encodeURIComponent(cleanShopId)}?${updateMask}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', ...fsAuthHeaders },
     body: JSON.stringify(firestorePayload)
   }).then(r => r.ok).catch(() => false);
+
+  if (shopsOk) {
+    // Keep warm/persistent store cache authoritative immediately so >10-terminal forceRate throttling never serves stale ACTIVE status
+    await saveStoreStateToPersistentCache(cleanShopId, {
+      subscription,
+      updatedAt: subscription?.updatedAt || new Date().toISOString()
+    }).catch((err) => {
+      console.warn('[SUBSCRIPTION SERVICE] Cache update warning:', err?.message || err);
+    });
+    const metaRes = await patchLiveMetaVersionDoc(cleanShopId, ['subVersion']).catch((err) => {
+      console.warn('[SUBSCRIPTION SERVICE] settings/live_meta.subVersion bump warning:', err?.message || err);
+      return { success: false };
+    });
+    if (metaRes && metaRes.success === false) {
+      console.warn(`[SUBSCRIPTION SERVICE] settings/live_meta.subVersion bump returned HTTP ${metaRes.status || 'err'}`);
+    }
+  }
 
   return { shops: shopsOk, cafes: shopsOk };
 }

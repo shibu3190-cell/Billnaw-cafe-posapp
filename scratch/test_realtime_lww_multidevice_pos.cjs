@@ -152,6 +152,12 @@ async function run() {
 
       global.fetch = async (url, opts = {}) => {
         const method = opts.method || 'GET';
+        if (method === 'GET' && url.includes('/tables/')) {
+          const tId = decodeURIComponent(url.split('/tables/')[1].split('?')[0]);
+          const tbl = existingFirestoreTables[tId];
+          if (!tbl) return { ok: false, status: 404, json: async () => ({}) };
+          return { ok: true, status: 200, json: async () => ({ fields: jsonToFirestoreFields(tbl) }) };
+        }
         if (method === 'GET') {
           return {
             ok: true,
@@ -159,7 +165,13 @@ async function run() {
             json: async () => ({ fields: jsonToFirestoreFields({ tables: existingFirestoreTables }) })
           };
         }
-        if (method === 'PATCH' && url.includes('/shops/SHOP_TBL_LWW?') && !url.includes('/tables/')) {
+        if (method === 'PATCH' && url.includes('/shops/SHOP_TBL_LWW/tables/')) {
+          const tId = decodeURIComponent(url.split('/tables/')[1].split('?')[0]);
+          const body = JSON.parse(opts.body);
+          const tblObj = firestoreValueToJson({ mapValue: { fields: body.fields } });
+          patchedTables = { ...(patchedTables || existingFirestoreTables), [tId]: tblObj };
+          existingFirestoreTables = { ...existingFirestoreTables, [tId]: tblObj };
+        } else if (method === 'PATCH' && url.includes('/shops/SHOP_TBL_LWW?') && !url.includes('/tables/')) {
           const body = JSON.parse(opts.body);
           patchedTables = firestoreValueToJson(body.fields.tables);
           existingFirestoreTables = patchedTables;

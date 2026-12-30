@@ -3234,14 +3234,18 @@ function applySubscriptionStatus(subscription) {
             try { updateStaffTopbarDisplay(); } catch (e) {}
         }
 
-        // 4. Disconnect operational subcollections (sessions, invoices)
-        if (typeof firestoreSessionsUnsubscribe === 'function') {
-            try { firestoreSessionsUnsubscribe(); } catch (e) {}
-            firestoreSessionsUnsubscribe = null;
-        }
-        if (typeof firestoreInvoicesUnsubscribe === 'function') {
-            try { firestoreInvoicesUnsubscribe(); } catch (e) {}
-            firestoreInvoicesUnsubscribe = null;
+        // 4. Disconnect ALL operational & realtime listeners cleanly on REVOKED
+        if (typeof detachFirestoreListener === 'function') {
+            try { detachFirestoreListener(); } catch (e) {}
+        } else {
+            if (typeof firestoreSessionsUnsubscribe === 'function') {
+                try { firestoreSessionsUnsubscribe(); } catch (e) {}
+                firestoreSessionsUnsubscribe = null;
+            }
+            if (typeof firestoreInvoicesUnsubscribe === 'function') {
+                try { firestoreInvoicesUnsubscribe(); } catch (e) {}
+                firestoreInvoicesUnsubscribe = null;
+            }
         }
 
         if (typeof setCloudSyncStatus === 'function') {
@@ -4338,7 +4342,10 @@ function _mergeActiveKotsList(localList, remoteList) {
         const p = raw ? Date.parse(raw) : 0;
         return Number.isFinite(p) ? p : 0;
     };
-    const isTerminalKot = (k) => Boolean(k && (k.status === 'SERVED' || k.status === 'CANCELLED'));
+    const isTerminalKot = (k) => {
+        const s = String(k && k.status || '').toUpperCase();
+        return s === 'SERVED' || s === 'CANCELLED';
+    };
     const acceptKot = (existing, incoming) => {
         if (!incoming) return existing;
         if (!existing) return incoming;
@@ -4598,7 +4605,20 @@ function subscribeSessionsCloudListener(targetStoreCode = null) {
         const sessionsColRef = getStoreSubcollectionRef('sessions', targetStoreCode);
         if (!sessionsColRef) return null;
 
-        firestoreSessionsUnsubscribe = window.firestoreOnSnapshot(sessionsColRef, (snap) => {
+        // FinOps Phase 2: Bound /sessions listener to newest 30 sessions ordered by server-stamped lastActiveAt DESC
+        // (avoids 24h cutoff blind spots on offline tablets while strictly capping read/realtime cost)
+        let queryTarget = sessionsColRef;
+        if (typeof window.firestoreQuery === 'function' && typeof window.firestoreLimit === 'function') {
+            try {
+                queryTarget = (typeof window.firestoreOrderBy === 'function')
+                    ? window.firestoreQuery(sessionsColRef, window.firestoreOrderBy('lastActiveAt', 'desc'), window.firestoreLimit(30))
+                    : window.firestoreQuery(sessionsColRef, window.firestoreLimit(30));
+            } catch (_) {
+                queryTarget = sessionsColRef;
+            }
+        }
+
+        const handleSessionsSnap = (snap) => {
             const sessions = [];
             snap.forEach(docSnap => {
                 sessions.push({ id: docSnap.id, ...docSnap.data() });
@@ -4655,8 +4675,10 @@ function subscribeSessionsCloudListener(targetStoreCode = null) {
             window.dispatchEvent(new CustomEvent('billnaw:sessions-updated', { detail: { sessions } }));
             if (typeof renderLiveSessionCards === 'function') renderLiveSessionCards();
             if (typeof renderStaffManagementUI === 'function') renderStaffManagementUI();
-        }, (err) => {
-            console.warn('[Firestore] sessions listener warning:', err.message);
+        };
+
+        firestoreSessionsUnsubscribe = window.firestoreOnSnapshot(queryTarget, handleSessionsSnap, (err) => {
+            console.warn('[Firestore] sessions listener warning:', err ? err.message : err);
             firestoreSessionsUnsubscribe = null;
         });
         return firestoreSessionsUnsubscribe;
@@ -5531,6 +5553,193 @@ function subscribeInventoryStockListener(targetStoreCode = null) {
 }
 window.subscribeInventoryStockListener = subscribeInventoryStockListener;
 
+let firestoreKotsUnsubscribe = null;
+
+function subscribeKotsCloudListener(targetStoreCode = null) {
+    if (!window.firestoreDB || !window.firestoreCollection || !window.firestoreOnSnapshot) return null;
+    if (!_isFirebaseAuthReadyForListeners()) return null;
+    if ((typeof window !== 'undefined' && window.isTerminalLocked) || (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true')) return null;
+    const resolvedCode = targetStoreCode || (typeof getActiveStoreIdentifier === 'function' ? getActiveStoreIdentifier() : '');
+    if (typeof resolvedCode !== 'string' || !/^[A-Za-z0-9_-]{3,64}$/.test(resolvedCode) || /^__.*__$/.test(resolvedCode)) return null;
+    if (firestoreKotsUnsubscribe) {
+        try { firestoreKotsUnsubscribe(); } catch (e) {}
+        firestoreKotsUnsubscribe = null;
+    }
+    try {
+        const kotsColRef = getStoreSubcollectionRef('kots', resolvedCode);
+        if (!kotsColRef) return null;
+
+        let queryTarget = kotsColRef;
+        if (typeof window.firestoreQuery === 'function' && typeof window.firestoreLimit === 'function') {
+            try {
+                queryTarget = (typeof window.firestoreOrderBy === 'function')
+                    ? window.firestoreQuery(kotsColRef, window.firestoreOrderBy('updatedAt', 'desc'), window.firestoreLimit(50))
+                    : window.firestoreQuery(kotsColRef, window.firestoreLimit(50));
+            } catch (_) {
+                queryTarget = kotsColRef;
+            }
+        }
+
+        let isInitialKotSnap = true;
+        const handleKotsSnap = (snap) => {
+            const remoteKots = [];
+            snap.forEach((docSnap) => {
+                const d = docSnap.data() || {};
+                remoteKots.push({ id: docSnap.id, kot_id: d.kot_id || docSnap.id, ...d });
+            });
+            try {
+                const rawPrev = localStorage.getItem('billnaw_active_kots');
+                const prevList = rawPrev ? JSON.parse(rawPrev) : [];
+                const prevIds = new Set((Array.isArray(prevList) ? prevList : []).map(k => k && (k.kot_id || k.id)).filter(Boolean));
+                const mergedKots = (typeof _mergeActiveKotsList === 'function')
+                    ? _mergeActiveKotsList(prevList, remoteKots)
+                    : remoteKots;
+                const nextJson = JSON.stringify(mergedKots);
+                const hadPrevLocalKots = prevIds.size > 0;
+                if (rawPrev !== nextJson) {
+                    const hasNewTicket = mergedKots.some(k => k && !prevIds.has(k.kot_id || k.id) && String(k.status || '').toUpperCase() === 'PENDING');
+                    localStorage.setItem('billnaw_active_kots', nextJson);
+                    if (hasNewTicket && (!isInitialKotSnap || hadPrevLocalKots) && typeof playKdsAudioChime === 'function') {
+                        try { playKdsAudioChime(); } catch (_) {}
+                    }
+                    if (typeof scheduleUIUpdate === 'function') {
+                        scheduleUIUpdate({ kots: true });
+                    } else if (typeof updateAllUI === 'function') {
+                        updateAllUI({ kots: true });
+                    }
+                }
+                lastCloudSyncTime = Date.now();
+                if (typeof setCloudSyncStatus === 'function') setCloudSyncStatus('synced', 'Real-Time Synced');
+                window.dispatchEvent(new CustomEvent('billnaw:kots-updated', { detail: { kots: mergedKots } }));
+            } catch (kotErr) {
+                console.warn('[KDS Sync] Subcollection KOT update notice:', kotErr);
+            } finally {
+                isInitialKotSnap = false;
+            }
+        };
+
+        firestoreKotsUnsubscribe = window.firestoreOnSnapshot(queryTarget, handleKotsSnap, (err) => {
+            console.debug('[Firestore] kots listener notice:', err?.message || err);
+            firestoreKotsUnsubscribe = null;
+            const isPermErr = Boolean(err && (err.code === 'permission-denied' || err.code === 'unauthenticated'));
+            if (!isPermErr && typeof runBackgroundHealthCheck === 'function') {
+                try { runBackgroundHealthCheck(true, { preferRest: true }); } catch (_) {}
+            }
+        });
+        return firestoreKotsUnsubscribe;
+    } catch (err) {
+        console.debug('Error attaching kots listener:', err);
+        return null;
+    }
+}
+window.subscribeKotsCloudListener = subscribeKotsCloudListener;
+
+let firestoreLiveMetaUnsubscribe = null;
+let _lastSeenLiveMetaVersions = {};
+let _liveMetaSyncTimer = null;
+let _pendingLiveMetaRefreshOpts = null;
+
+function subscribeLiveMetaListener(targetStoreCode = null) {
+    if (!window.firestoreDB || !window.firestoreDoc || !window.firestoreOnSnapshot) return null;
+    if (!_isFirebaseAuthReadyForListeners()) return null;
+    if ((typeof window !== 'undefined' && window.isTerminalLocked) || (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_terminal_locked') === 'true')) return null;
+    if (firestoreLiveMetaUnsubscribe) {
+        try { firestoreLiveMetaUnsubscribe(); } catch (e) {}
+        firestoreLiveMetaUnsubscribe = null;
+    }
+    try {
+        const storeCode = targetStoreCode || getActiveStoreIdentifier();
+        if (typeof storeCode !== 'string' || !/^[A-Za-z0-9_-]{3,64}$/.test(storeCode) || /^__.*__$/.test(storeCode)) return null;
+        const rootCol = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(storeCode) : 'shops';
+        const liveMetaRef = window.firestoreDoc(window.firestoreDB, rootCol, storeCode, 'settings', 'live_meta');
+        if (!liveMetaRef) return null;
+
+        const ALL_META_KEYS = ['profileVersion', 'subVersion', 'customersVersion', 'khataVersion', 'expensesVersion', 'voidVersion'];
+        const LIGHT_META_KEYS = ['profileVersion', 'subVersion'];
+        const zeroState = () => ({
+            profileVersion: 0,
+            subVersion: 0,
+            customersVersion: 0,
+            khataVersion: 0,
+            expensesVersion: 0,
+            voidVersion: 0
+        });
+
+        firestoreLiveMetaUnsubscribe = window.firestoreOnSnapshot(liveMetaRef, (snap) => {
+            const normKey = String(storeCode).trim().toUpperCase();
+            if (!snap || !snap.exists || !snap.exists()) {
+                // Record zero baseline when doc does not exist yet so the very first mutation creating live_meta (e.g. REVOKED/PAUSED/void) triggers a pull!
+                if (!_lastSeenLiveMetaVersions[normKey]) {
+                    _lastSeenLiveMetaVersions[normKey] = zeroState();
+                }
+                return;
+            }
+            const d = snap.data() || {};
+            const prev = _lastSeenLiveMetaVersions[normKey];
+            const nextState = {};
+            for (const k of ALL_META_KEYS) {
+                nextState[k] = Number(d[k] || 0);
+            }
+            if (!prev) {
+                _lastSeenLiveMetaVersions[normKey] = nextState;
+                return;
+            }
+
+            const activeStaffObj = (typeof currentStaff !== 'undefined' && currentStaff) ? currentStaff : (typeof window !== 'undefined' ? window.currentStaff : null);
+            const rawRole = (activeStaffObj && activeStaffObj.role) ? String(activeStaffObj.role) : '';
+            const normRole = (typeof normalizeRole === 'function' ? normalizeRole(rawRole) : rawRole);
+            const isMaster = (typeof isMasterTerminal === 'function' && isMasterTerminal()) || (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_is_master') === 'true');
+            const isBillingOrAdmin = isMaster || normRole === 'Admin' || normRole === 'Manager' || normRole === 'Owner' || normRole === 'Cashier';
+            const watchedKeys = isBillingOrAdmin ? ALL_META_KEYS : LIGHT_META_KEYS;
+
+            let shouldSync = false;
+            let didVoidBump = false;
+            const updatedBaseline = { ...prev };
+            for (const k of watchedKeys) {
+                if (nextState[k] > Number(prev[k] || 0)) {
+                    shouldSync = true;
+                    if (k === 'voidVersion') didVoidBump = true;
+                }
+                updatedBaseline[k] = nextState[k];
+            }
+            _lastSeenLiveMetaVersions[normKey] = updatedBaseline;
+            if (!shouldSync) return;
+
+            if (_liveMetaSyncTimer) {
+                clearTimeout(_liveMetaSyncTimer);
+                _liveMetaSyncTimer = null;
+            }
+            const refreshOpts = {
+                forceFull: true,
+                preferRest: true,
+                ...(didVoidBump ? { hydrateInvoices: true } : {})
+            };
+            _liveMetaSyncTimer = setTimeout(() => {
+                _liveMetaSyncTimer = null;
+                if (typeof _isBgSyncRunning !== 'undefined' && _isBgSyncRunning) {
+                    _pendingLiveMetaRefreshOpts = {
+                        ...(_pendingLiveMetaRefreshOpts || {}),
+                        ...refreshOpts,
+                        hydrateInvoices: Boolean(_pendingLiveMetaRefreshOpts?.hydrateInvoices || refreshOpts.hydrateInvoices)
+                    };
+                    return;
+                }
+                if (typeof runBackgroundHealthCheck === 'function') {
+                    runBackgroundHealthCheck(true, refreshOpts);
+                }
+            }, 400);
+        }, (err) => {
+            console.debug('[Firestore] live_meta listener notice:', err?.message || err);
+            firestoreLiveMetaUnsubscribe = null;
+        });
+        return firestoreLiveMetaUnsubscribe;
+    } catch (err) {
+        console.debug('Error attaching live_meta listener:', err);
+        return null;
+    }
+}
+window.subscribeLiveMetaListener = subscribeLiveMetaListener;
+
 async function syncBundledMenuFromCloud(storeCode, expectedVersion = null) {
     if (!storeCode) return;
     try {
@@ -5853,8 +6062,12 @@ function attachFirestoreListener(targetStoreCode = null) {
     const isKdsStation = (activeRoleNorm === 'Kitchen Chef' || activeRoleNorm === 'Chef' || (!activeRoleNorm && stationProfile === 'KDS'));
     const isFloorServerStation = (activeRoleNorm === 'Floor Server' || activeRoleNorm === 'Server' || activeRoleNorm === 'Waiter' || (!activeRoleNorm && stationProfile === 'WAITER_MOBILE'));
     const isBillingRole = !isTerminalCurrentlyLocked && (isMaster || isAdminOrManager || (activeRoleNorm === 'Cashier'));
-    // FinOps Phase 1: Locked terminals (including locked Master) never attach heavy operational listeners.
-    const needsRootStoreDoc = !isTerminalCurrentlyLocked && (isBillingRole || isKdsStation);
+    const hasDecoupledSubcollectionListeners = Boolean(window.firestoreCollection && window.firestoreDoc);
+    const needsKotsListener = !isTerminalCurrentlyLocked && (isBillingRole || isKdsStation);
+    const needsLiveMetaListener = !isTerminalCurrentlyLocked;
+    // FinOps Phase 2: All unlocked stations stream from tiny subcollection listeners (tables, kots, invoices, live_meta, menu_meta, inventory_stock, staff, devices, sessions)
+    // instead of the monolithic ~121 KiB root storeDoc. Keep root fallback only if subcollection helpers are absent or explicitly forced.
+    const needsRootStoreDoc = !isTerminalCurrentlyLocked && (isBillingRole || isKdsStation) && (!hasDecoupledSubcollectionListeners || (typeof window !== 'undefined' && window.__BILLNAW_FORCE_ROOT_LISTENER__ === true));
 
     // Guard against rapid duplicate listener thrashing on the exact same store & role configuration
     const canStoreData = (typeof canAccessStoreData !== 'function') || canAccessStoreData();
@@ -5867,6 +6080,8 @@ function attachFirestoreListener(targetStoreCode = null) {
         (isTerminalCurrentlyLocked || isKdsStation || !window.firestoreCollection || Boolean(firestoreTablesUnsubscribe)) &&
         (isTerminalCurrentlyLocked || isKdsStation || !window.firestoreDoc || Boolean(firestoreMenuMetaUnsubscribe)) &&
         (isTerminalCurrentlyLocked || isKdsStation || !window.firestoreDoc || Boolean(firestoreInventoryStockUnsubscribe)) &&
+        (!needsKotsListener || !window.firestoreCollection || (typeof firestoreKotsUnsubscribe !== 'undefined' && Boolean(firestoreKotsUnsubscribe))) &&
+        (!needsLiveMetaListener || !window.firestoreDoc || (typeof firestoreLiveMetaUnsubscribe !== 'undefined' && Boolean(firestoreLiveMetaUnsubscribe))) &&
         (!canStoreData || !window.firestoreCollection || Boolean(firestoreSessionsUnsubscribe)) &&
         (isTerminalCurrentlyLocked || !canStoreData || !window.firestoreCollection || Boolean(firestoreStaffUnsubscribe)) &&
         (!needsRootStoreDoc || firestoreUnsubscribe)
@@ -5938,15 +6153,38 @@ function attachFirestoreListener(targetStoreCode = null) {
             if (firestoreMenuMetaUnsubscribe) { try { firestoreMenuMetaUnsubscribe(); } catch (_) {} firestoreMenuMetaUnsubscribe = null; }
             if (firestoreInventoryStockUnsubscribe) { try { firestoreInventoryStockUnsubscribe(); } catch (_) {} firestoreInventoryStockUnsubscribe = null; }
             if (firestoreInvoicesUnsubscribe) { try { firestoreInvoicesUnsubscribe(); } catch (_) {} firestoreInvoicesUnsubscribe = null; }
+            if (typeof firestoreKotsUnsubscribe !== 'undefined' && firestoreKotsUnsubscribe) { try { firestoreKotsUnsubscribe(); } catch (_) {} firestoreKotsUnsubscribe = null; }
+            if (typeof firestoreLiveMetaUnsubscribe !== 'undefined' && firestoreLiveMetaUnsubscribe) { try { firestoreLiveMetaUnsubscribe(); } catch (_) {} firestoreLiveMetaUnsubscribe = null; }
+            if (typeof _liveMetaSyncTimer !== 'undefined' && _liveMetaSyncTimer) { clearTimeout(_liveMetaSyncTimer); _liveMetaSyncTimer = null; }
             setCloudSyncStatus('offline', 'PIN Locked');
             return;
         }
 
         // Operational subcollection listeners (attached strictly after staff PIN unlock)
         subscribeStaffCloudListener(targetStoreCode);
-        subscribeTablesCloudListener(targetStoreCode);
-        subscribeMenuMetaCloudListener(targetStoreCode);
-        subscribeInventoryStockListener(targetStoreCode);
+        if (!isKdsStation) {
+            subscribeTablesCloudListener(targetStoreCode);
+            subscribeMenuMetaCloudListener(targetStoreCode);
+            subscribeInventoryStockListener(targetStoreCode);
+        } else {
+            if (firestoreTablesUnsubscribe) { try { firestoreTablesUnsubscribe(); } catch (_) {} firestoreTablesUnsubscribe = null; }
+            if (firestoreMenuMetaUnsubscribe) { try { firestoreMenuMetaUnsubscribe(); } catch (_) {} firestoreMenuMetaUnsubscribe = null; }
+            if (firestoreInventoryStockUnsubscribe) { try { firestoreInventoryStockUnsubscribe(); } catch (_) {} firestoreInventoryStockUnsubscribe = null; }
+        }
+
+        if (needsKotsListener && typeof subscribeKotsCloudListener === 'function') {
+            subscribeKotsCloudListener(targetStoreCode);
+        } else if (typeof firestoreKotsUnsubscribe !== 'undefined' && firestoreKotsUnsubscribe) {
+            try { firestoreKotsUnsubscribe(); } catch (_) {}
+            firestoreKotsUnsubscribe = null;
+        }
+
+        if (needsLiveMetaListener && typeof subscribeLiveMetaListener === 'function') {
+            subscribeLiveMetaListener(targetStoreCode);
+        } else if (typeof firestoreLiveMetaUnsubscribe !== 'undefined' && firestoreLiveMetaUnsubscribe) {
+            try { firestoreLiveMetaUnsubscribe(); } catch (_) {}
+            firestoreLiveMetaUnsubscribe = null;
+        }
 
         // Billing / Counter Cashier terminals: listen to decoupled 10-day invoices subcollection
         if (isBillingRole) {
@@ -6045,6 +6283,24 @@ function detachFirestoreListener() {
     if (firestoreInventoryStockUnsubscribe) {
         try { firestoreInventoryStockUnsubscribe(); } catch(e) {}
         firestoreInventoryStockUnsubscribe = null;
+    }
+    if (typeof firestoreKotsUnsubscribe !== 'undefined' && firestoreKotsUnsubscribe) {
+        try { firestoreKotsUnsubscribe(); } catch(e) {}
+        firestoreKotsUnsubscribe = null;
+    }
+    if (typeof firestoreLiveMetaUnsubscribe !== 'undefined' && firestoreLiveMetaUnsubscribe) {
+        try { firestoreLiveMetaUnsubscribe(); } catch(e) {}
+        firestoreLiveMetaUnsubscribe = null;
+    }
+    if (typeof _liveMetaSyncTimer !== 'undefined' && _liveMetaSyncTimer) {
+        clearTimeout(_liveMetaSyncTimer);
+        _liveMetaSyncTimer = null;
+    }
+    if (typeof _lastSeenLiveMetaVersions !== 'undefined') {
+        _lastSeenLiveMetaVersions = {};
+    }
+    if (typeof _pendingLiveMetaRefreshOpts !== 'undefined') {
+        _pendingLiveMetaRefreshOpts = null;
     }
     setCloudSyncStatus('offline', 'Disconnected');
 }
@@ -9602,15 +9858,35 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
         // Skip redundant root getDoc / REST pull when Firestore realtime listeners for this station are healthy
         // (unless server is actively in Firestore 429 quotaFallback mode, where REST serves fresher Blobs state!)
         const isQuotaFallbackActive = Boolean(typeof window !== 'undefined' && window._cloudQuotaFallbackActive === true);
+        const _curStaffRoleNorm = (() => {
+            const st = (typeof currentStaff !== 'undefined' && currentStaff) ? currentStaff : (typeof window !== 'undefined' ? window.currentStaff : null);
+            const r = st && st.role ? String(st.role) : '';
+            return (typeof normalizeRole === 'function' ? normalizeRole(r) : r);
+        })();
+        const _isKdsBg = (_curStaffRoleNorm === 'Kitchen Chef' || _curStaffRoleNorm === 'Chef');
+        const _isBillingBg = (typeof isMasterTerminal === 'function' && isMasterTerminal()) ||
+            (typeof localStorage !== 'undefined' && localStorage.getItem('billnaw_is_master') === 'true') ||
+            _curStaffRoleNorm === 'Admin' || _curStaffRoleNorm === 'Manager' || _curStaffRoleNorm === 'Owner' || _curStaffRoleNorm === 'Cashier';
+        const _stationListenersHealthy = _isKdsBg
+            ? (typeof firestoreKotsUnsubscribe === 'function' && typeof firestoreLiveMetaUnsubscribe === 'function')
+            : (_isBillingBg
+                ? (typeof firestoreTablesUnsubscribe === 'function' && typeof firestoreInventoryStockUnsubscribe === 'function' && typeof firestoreKotsUnsubscribe === 'function' && typeof firestoreLiveMetaUnsubscribe === 'function' && typeof firestoreInvoicesUnsubscribe === 'function')
+                : (typeof firestoreTablesUnsubscribe === 'function' && typeof firestoreInventoryStockUnsubscribe === 'function' && typeof firestoreLiveMetaUnsubscribe === 'function'));
         const hasHealthyRealtimeListeners = Boolean(
             !isQuotaFallbackActive &&
             (!options || !options.forceFull) &&
-            (typeof firestoreUnsubscribe === 'function' || (typeof firestoreTablesUnsubscribe === 'function' && typeof firestoreInventoryStockUnsubscribe === 'function')) &&
+            (typeof firestoreUnsubscribe === 'function' || _stationListenersHealthy) &&
             (typeof _hasPendingOfflineQueueForBgSync !== 'function' || !_hasPendingOfflineQueueForBgSync()) &&
             window.firestoreDB && window.auth && window.auth.currentUser
         );
         if (hasHealthyRealtimeListeners) {
-            _lastBgHealthCheckAt = Date.now();
+            const nowBgMs = Date.now();
+            _lastBgHealthCheckAt = nowBgMs;
+            // Lightweight 10-minute subscription backstop (served from backend memory cache) in case a live_meta.subVersion bump ever failed transiently
+            if (typeof checkSubscriptionStatusNow === 'function' && (nowBgMs - (window._lastSubBackstopCheckAt || 0)) >= 600000) {
+                window._lastSubBackstopCheckAt = nowBgMs;
+                checkSubscriptionStatusNow().catch(() => {});
+            }
             return;
         }
 
@@ -9620,7 +9896,8 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
         if (activeToken) reqHeaders['Authorization'] = 'Bearer ' + activeToken;
         if (storeCode) reqHeaders['x-store-code'] = storeCode;
 
-        if (!isQuotaFallbackActive && window.firestoreDB && window.firestoreDoc && window.firestoreGetDoc && window.auth && window.auth.currentUser) {
+        const preferRest = Boolean(options && options.preferRest === true);
+        if (!preferRest && !isQuotaFallbackActive && window.firestoreDB && window.firestoreDoc && window.firestoreGetDoc && window.auth && window.auth.currentUser) {
             try {
                 const collectionName = (typeof getStoreCollectionName === 'function') ? getStoreCollectionName(storeCode) : 'shops';
                 const docRef = window.firestoreDoc(window.firestoreDB, collectionName, storeCode);
@@ -9650,6 +9927,9 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
                     syncUrl += '&force=1';
                 } else if (knownUpdatedAt) {
                     syncUrl += '&since=' + encodeURIComponent(knownUpdatedAt);
+                }
+                if (options && options.hydrateInvoices === true) {
+                    syncUrl += '&hydrateInvoices=1';
                 }
                 const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
                 if (controller) {
@@ -9710,6 +9990,15 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
     } finally {
         _isBgSyncRunning = false;
         _bgSyncStartedAt = 0;
+        if (typeof _pendingLiveMetaRefreshOpts !== 'undefined' && _pendingLiveMetaRefreshOpts) {
+            const nextOpts = _pendingLiveMetaRefreshOpts;
+            _pendingLiveMetaRefreshOpts = null;
+            setTimeout(() => {
+                if (typeof runBackgroundHealthCheck === 'function') {
+                    runBackgroundHealthCheck(true, nextOpts);
+                }
+            }, 50);
+        }
     }
 }
 
@@ -9785,7 +10074,13 @@ function _getBackgroundSyncInterval() {
         return SYNC_ACTIVE_INTERVAL;
     }
     const hasRealtime = Boolean(
-        (typeof firestoreInvoicesUnsubscribe === 'function' || typeof firestoreTablesUnsubscribe === 'function' || typeof firestoreUnsubscribe === 'function') &&
+        (
+            typeof firestoreInvoicesUnsubscribe === 'function' ||
+            typeof firestoreTablesUnsubscribe === 'function' ||
+            typeof firestoreKotsUnsubscribe === 'function' ||
+            typeof firestoreLiveMetaUnsubscribe === 'function' ||
+            typeof firestoreUnsubscribe === 'function'
+        ) &&
         !_hasPendingOfflineQueueForBgSync()
     );
     return hasRealtime ? SYNC_REALTIME_FALLBACK_INTERVAL : SYNC_ACTIVE_INTERVAL;

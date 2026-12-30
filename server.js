@@ -1964,9 +1964,12 @@ app.post('/api/sessions/sync', async (req, res) => {
     }
 
     const canManageStaff = Boolean(auth.isSuperAdmin || auth.isAdminSecret || hasRolePermission(auth.role, 'manage_staff'));
+    const serverNowIso = new Date().toISOString();
     if (action === 'remote_lock') {
       mergedSession.status = 'REMOTE_LOCKED';
       mergedSession.isLocked = true;
+      mergedSession.lastActiveAt = serverNowIso;
+      mergedSession.lockedAt = serverNowIso;
     } else if (action === 'end') {
       if (!canManageStaff && auth.staff?.staffId) {
         if (mergedSession.staffId && String(mergedSession.staffId) !== String(auth.staff.staffId)) {
@@ -2704,7 +2707,8 @@ app.get('/api/sync/store-data', async (req, res) => {
     }
     const fullReportsRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'view_reports' });
     const settleRbacRead = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'settle_bills' });
-    const result = await getStoreFromFirestoreREST(storeCode, { since, forceRefresh });
+    const hydrateInvoices = req.query?.hydrateInvoices === '1' || req.query?.hydrateInvoices === 'true';
+    const result = await getStoreFromFirestoreREST(storeCode, { since, forceRefresh, hydrateInvoices });
     const status = result.status || (result.success ? 200 : 500);
     const roleFiltered = result.success
       ? sanitizeStoreDataForRole(result, {
@@ -2809,6 +2813,10 @@ app.post('/api/sync/store-data', async (req, res) => {
         return sendRbacDenied(res, opsRbac);
       }
       if (tables && typeof tables === 'object' && !Array.isArray(tables)) {
+        const hasNonObjectTable = Object.values(tables).some(t => t !== undefined && t !== null && (typeof t !== 'object' || Array.isArray(t)));
+        if (hasNonObjectTable) {
+          return res.status(400).json({ success: false, error: 'Invalid table payload: table entries must be objects.' });
+        }
         const settlementKeys = Object.keys(tables).filter(k => {
           const t = tables[k];
           if (!t || typeof t !== 'object') return false;
@@ -3846,45 +3854,82 @@ app.post('/api/reports/generate-statement', async (req, res) => {
     const start = new Date(startMs).toISOString();
     const end = new Date(endMs).toISOString();
 
-    // Collect real settled non-void transactions from request payload, Firestore REST, and in-memory DB
-    const seenIds = new Set();
-    const collected = [];
-    const addTx = (tx) => {
-      if (!tx || typeof tx !== 'object') return;
-      const st = String(tx.status || 'SETTLED').trim().toUpperCase();
-      if (st === 'VOID' || st === 'CANCELLED') return;
+    // Collect real settled non-void transactions across all sources,
+    // first indexing authoritative VOID/CANCELLED IDs so a voided bill in /invoices NEVER leaks back from stale root/body history.
+    const getTxKey = (tx) => {
+      if (!tx || typeof tx !== 'object') return '';
+      const rawId = String(tx.id || tx.invoiceNo || tx.billNo || tx.bill_no || '').trim();
+      if (rawId) return rawId;
       const dt = Date.parse(tx.createdAt || tx.created_at || tx.settled_at || tx.date || '');
-      if (Number.isFinite(dt) && (dt < startMs || dt > endMs)) return;
-      const txKey = String(tx.id || tx.invoiceNo || tx.billNo || `${dt}_${tx.total || tx.amount || 0}`);
-      if (seenIds.has(txKey)) return;
-      seenIds.add(txKey);
-      collected.push(tx);
+      return `${dt}_${tx.total || tx.amount || 0}`;
+    };
+    const isTxVoid = (tx) => {
+      if (!tx || typeof tx !== 'object') return false;
+      const st = String(tx.status || '').trim().toUpperCase();
+      return st === 'VOID' || st === 'CANCELLED' || tx.isVoided === true || tx.voided === true;
     };
 
-    if (Array.isArray(transactions)) {
-      transactions.forEach(addTx);
+    const paginatedCloudInvoices = [];
+    let invCursor = null;
+    for (let page = 0; page < 5; page++) {
+      const invPage = await getInvoicesFromFirestoreREST(code, { pageSize: 100, pageToken: invCursor }).catch(() => null);
+      if (!invPage || !invPage.success || !Array.isArray(invPage.invoices) || invPage.invoices.length === 0) break;
+      paginatedCloudInvoices.push(...invPage.invoices);
+      if (!invPage.nextPageToken) break;
+      invCursor = invPage.nextPageToken;
     }
 
-    const cloudStore = await getStoreFromFirestoreREST(code).catch(() => null);
-    if (cloudStore && cloudStore.success && Array.isArray(cloudStore.history)) {
-      cloudStore.history.forEach(addTx);
-    }
+    const [cloudStore, cachedStoreState] = await Promise.all([
+      getStoreFromFirestoreREST(code, { skipInvoiceHydration: true }).catch(() => null),
+      getStoreStateFromPersistentCache(code).catch(() => null)
+    ]);
 
-    const cachedStoreState = await getStoreStateFromPersistentCache(code).catch(() => null);
-    if (cachedStoreState && Array.isArray(cachedStoreState.history)) {
-      cachedStoreState.history.forEach(addTx);
-    }
-
+    const memInvoices = [];
     try {
       const db = getDbClient();
       if (db?.memoryStore instanceof Map) {
         for (const [k, v] of db.memoryStore.entries()) {
           if ((k.startsWith(`shops/${code}/invoices/`) || k.startsWith(`cafes/${code}/invoices/`)) && v && typeof v === 'object') {
-            addTx(v);
+            memInvoices.push(v);
           }
         }
       }
     } catch (_) {}
+
+    const allSourceBatches = [
+      paginatedCloudInvoices,
+      (cachedStoreState && Array.isArray(cachedStoreState.history)) ? cachedStoreState.history : [],
+      (cloudStore && cloudStore.success && Array.isArray(cloudStore.history)) ? cloudStore.history : [],
+      Array.isArray(transactions) ? transactions : [],
+      memInvoices
+    ];
+
+    const voidedIds = new Set();
+    for (const batch of allSourceBatches) {
+      for (const tx of batch) {
+        if (isTxVoid(tx)) {
+          const k = getTxKey(tx);
+          if (k) voidedIds.add(k);
+        }
+      }
+    }
+
+    const seenIds = new Set();
+    const collected = [];
+    const addTx = (tx) => {
+      if (!tx || typeof tx !== 'object') return;
+      if (isTxVoid(tx)) return;
+      const txKey = getTxKey(tx);
+      if (!txKey || voidedIds.has(txKey) || seenIds.has(txKey)) return;
+      const dt = Date.parse(tx.createdAt || tx.created_at || tx.settled_at || tx.date || '');
+      if (Number.isFinite(dt) && (dt < startMs || dt > endMs)) return;
+      seenIds.add(txKey);
+      collected.push(tx);
+    };
+
+    for (const batch of allSourceBatches) {
+      batch.forEach(addTx);
+    }
 
     const safeFormat = fmt;
     const token = crypto.randomBytes(32).toString('hex');

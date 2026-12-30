@@ -164,7 +164,8 @@ async function test(name, fn) {
         return { ok: true, status: 200, json: async () => ({}) };
       };
       const res = await syncMod.syncStoreToFirestoreREST('SHOP-P1-DOTMASK', {
-        tables: { '1': { status: 'occupied', items: [{ id: 'a', qty: 3 }], updatedAt: 2000 } }
+        tables: { '1': { status: 'occupied', items: [{ id: 'a', qty: 3 }], updatedAt: 2000 } },
+        kots: [{ kot_id: 'K_DOT_1', status: 'PENDING', updatedAt: 2000 }]
       });
       assert.strictEqual(res.success, true);
       const expectedEncoded = encodeURIComponent('tables.`1`');
