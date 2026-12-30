@@ -2532,7 +2532,7 @@
     }
 
     // App Version & Update Manager (Single-Source package.json -> Static /version.json + Silent Boot Migration)
-    const CLIENT_APP_VERSION = '4.5.12';
+    const CLIENT_APP_VERSION = '4.5.13';
     window.CLIENT_APP_VERSION = CLIENT_APP_VERSION;
     let appUpdateWorker = null;
     let _latestServerVersion = CLIENT_APP_VERSION;

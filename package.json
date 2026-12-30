@@ -1,7 +1,7 @@
 {
   "name": "billnaw-pos",
-  "version": "4.5.12",
-  "assetVer": "3024",
+  "version": "4.5.13",
+  "assetVer": "3025",
   "private": true,
   "type": "module",
   "engines": {
