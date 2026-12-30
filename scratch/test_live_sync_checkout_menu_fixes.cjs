@@ -556,11 +556,13 @@ async function runTest(name, fn) {
   await runTest('5b. js/menu.js keeps stock synchronized alongside stockQty and refreshes Menu Catalog UI on quick stock adjust', () => {
     const menuSrc = fs.readFileSync(path.join(ROOT, 'js/menu.js'), 'utf8');
     const quickAdjStart = menuSrc.indexOf('function saveQuickStockAdjustment()');
-    const quickAdjSlice = menuSrc.slice(quickAdjStart, quickAdjStart + 1400);
+    const quickAdjEnd = menuSrc.indexOf('window.saveQuickStockAdjustment = saveQuickStockAdjustment;', quickAdjStart);
+    const quickAdjSlice = menuSrc.slice(quickAdjStart, quickAdjEnd);
     assert.ok(quickAdjSlice.includes('renderMenuCatalogUI'), 'saveQuickStockAdjustment must refresh renderMenuCatalogUI()');
 
     const addStart = menuSrc.indexOf('function addMenuItem(');
-    const addSlice = menuSrc.slice(addStart, addStart + 5500);
+    const addEnd = menuSrc.indexOf('window.addMenuItem = addMenuItem;', addStart);
+    const addSlice = menuSrc.slice(addStart, addEnd);
     assert.ok(addSlice.includes('stock: stockQty'), 'addMenuItem must keep stock: stockQty synchronized with stockQty');
   });
 

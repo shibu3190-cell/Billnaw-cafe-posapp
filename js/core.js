@@ -3754,10 +3754,34 @@ function handleRemoteFirestoreUpdate(data) {
                            (rm.name && localItemMap.get('name:' + String(rm.name).trim().toLowerCase()));
                 const lTs = _parseMenuTs(lm?.updatedAt);
                 const rTs = _parseMenuTs(rm?.updatedAt);
+                const lStockTs = _parseMenuTs(lm?.stockUpdatedAt);
+                const rStockTs = _parseMenuTs(rm?.stockUpdatedAt);
+                let localWinsMeta = false;
+                let merged = { ...rm };
                 if (lm && lTs > 0 && lTs > rTs) {
-                    return _preserveLocalCustomDishImages({ ...rm, ...lm }, localItemMap);
+                    merged = { ...rm, ...lm };
+                    localWinsMeta = true;
                 }
-                return _preserveLocalCustomDishImages(rm, localItemMap);
+                if (lm && !localWinsMeta && lStockTs > 0 && lStockTs > rStockTs) {
+                    merged.trackStock = lm.trackStock;
+                    merged.stockQty = lm.stockQty;
+                    merged.stock = lm.stock;
+                    merged.stockUpdatedAt = lm.stockUpdatedAt;
+                    if (lm.wasUnlimitedBeforeOutOfStock !== undefined) merged.wasUnlimitedBeforeOutOfStock = lm.wasUnlimitedBeforeOutOfStock;
+                    else delete merged.wasUnlimitedBeforeOutOfStock;
+                    if (lm.prevStockQty !== undefined) merged.prevStockQty = lm.prevStockQty;
+                    else delete merged.prevStockQty;
+                } else if (lm && localWinsMeta && rStockTs > 0 && rStockTs > lStockTs) {
+                    merged.trackStock = rm.trackStock;
+                    merged.stockQty = rm.stockQty;
+                    merged.stock = rm.stock;
+                    merged.stockUpdatedAt = rm.stockUpdatedAt;
+                    if (rm.wasUnlimitedBeforeOutOfStock !== undefined) merged.wasUnlimitedBeforeOutOfStock = rm.wasUnlimitedBeforeOutOfStock;
+                    else delete merged.wasUnlimitedBeforeOutOfStock;
+                    if (rm.prevStockQty !== undefined) merged.prevStockQty = rm.prevStockQty;
+                    else delete merged.prevStockQty;
+                }
+                return _preserveLocalCustomDishImages(merged, localItemMap);
             });
             window.menuItems = menuItems;
             _changed.menu = true;
@@ -5399,31 +5423,54 @@ let firestoreInventoryStockUnsubscribe = null;
 
 function _applyRealtimeStockLevelsToLocalMenu(levelsObj, itemTimestampsObj = null, fallbackTsMs = 0) {
     if (!levelsObj || typeof levelsObj !== 'object' || !Array.isArray(menuItems) || menuItems.length === 0) return false;
+    const _isSetVal = (v) => v !== undefined && v !== null && typeof v !== 'boolean' && !(typeof v === 'string' && v.trim() === '');
+    const _parseTsMs = (val) => {
+        if (!_isSetVal(val)) return 0;
+        const n = Number(val);
+        if (Number.isFinite(n) && n > 0) return n;
+        if (typeof val === 'string') {
+            const parsed = Date.parse(val);
+            if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+        }
+        return 0;
+    };
+    const safeFallbackTs = _parseTsMs(fallbackTsMs);
     let changed = false;
+    let metadataUpdated = false;
     menuItems = menuItems.map(m => {
-        if (!m || m.id === undefined) return m;
+        if (!m || m.id === undefined || m.trackStock !== true) return m;
         const k = String(m.id);
         if (!Object.prototype.hasOwnProperty.call(levelsObj, k)) return m;
-        const nextQty = Number(levelsObj[k]);
+        const rawNext = levelsObj[k];
+        if (!_isSetVal(rawNext)) return m;
+        const nextQty = Number(rawNext);
         if (!Number.isFinite(nextQty) || nextQty < 0) return m;
-        const perItemTs = (itemTimestampsObj && Number.isFinite(Number(itemTimestampsObj[k])))
-            ? Number(itemTimestampsObj[k])
-            : fallbackTsMs;
-        const localStockUpdatedMs = Number(m.stockUpdatedAt ?? 0) || 0;
-        if (perItemTs > 0 && localStockUpdatedMs > perItemTs) return m;
-        const curQty = Number(m.stockQty ?? m.stock);
-        if (curQty === nextQty) {
-            if (perItemTs > localStockUpdatedMs) return { ...m, stockUpdatedAt: perItemTs };
+        const rawItemTs = (itemTimestampsObj && Object.prototype.hasOwnProperty.call(itemTimestampsObj, k))
+            ? _parseTsMs(itemTimestampsObj[k])
+            : 0;
+        const perItemTs = rawItemTs > 0 ? rawItemTs : safeFallbackTs;
+        const localStockUpdatedMs = _parseTsMs(m.stockUpdatedAt);
+        if (localStockUpdatedMs > 0 && (perItemTs === 0 || localStockUpdatedMs > perItemTs)) return m;
+        const hasValidStockQty = _isSetVal(m.stockQty) && Number.isFinite(Number(m.stockQty)) && Number(m.stockQty) >= 0;
+        const rawCur = hasValidStockQty ? m.stockQty : m.stock;
+        const curQty = _isSetVal(rawCur) ? Number(rawCur) : NaN;
+        if (hasValidStockQty && curQty === nextQty) {
+            if (perItemTs > localStockUpdatedMs) {
+                metadataUpdated = true;
+                return { ...m, stockUpdatedAt: perItemTs };
+            }
             return m;
         }
         changed = true;
         return { ...m, stockQty: nextQty, stock: nextQty, stockUpdatedAt: perItemTs || Date.now() };
     });
-    if (changed) {
+    if (changed || metadataUpdated) {
         window.menuItems = menuItems;
         if (typeof idb !== 'undefined' && idb && typeof idb.set === 'function') {
             idb.set('cafe_menu', menuItems);
         }
+    }
+    if (changed) {
         if (typeof scheduleUIUpdate === 'function') {
             scheduleUIUpdate({ menu: true });
         } else {

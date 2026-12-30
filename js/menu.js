@@ -332,6 +332,16 @@ if (typeof window !== 'undefined') {
     window.debouncedMenuSearch = debouncedMenuSearch;
 }
 
+function _getMenuStockQty(item) {
+    if (!item) return 0;
+    const isPresent = (v) => v !== undefined && v !== null && typeof v !== 'boolean' && !(typeof v === 'string' && v.trim() === '');
+    const raw = isPresent(item.stockQty) ? item.stockQty : item.stock;
+    if (!isPresent(raw)) return 0;
+    const num = Number(raw);
+    return (Number.isFinite(num) && num > 0) ? num : 0;
+}
+if (typeof window !== 'undefined') window._getMenuStockQty = _getMenuStockQty;
+
 function renderMenuUI() {
     if (typeof window !== 'undefined' && Array.isArray(window.menuItems) && window.menuItems.length > 0 && (!Array.isArray(menuItems) || menuItems.length === 0)) {
         menuItems = window.menuItems;
@@ -454,20 +464,25 @@ function renderMenuUI() {
             }
 
             // Patch sold-out state & overlay
-            const isOut = Boolean(item.trackStock && item.stockQty <= 0);
+            const stockQty = _getMenuStockQty(item);
+            const isOut = Boolean(item.trackStock && stockQty <= 0);
             if (cardEl.classList && typeof cardEl.classList.toggle === 'function') {
                 cardEl.classList.toggle('is-out', isOut);
             }
             const imgWrap = cardEl.querySelector ? cardEl.querySelector('.card-img-wrapper') : null;
             if (imgWrap) {
                 let soldOverlay = imgWrap.querySelector ? imgWrap.querySelector('.sold-overlay') : null;
-                if (isOut && !soldOverlay) {
+                if (isOut && !soldOverlay && typeof document !== 'undefined') {
                     soldOverlay = document.createElement('div');
                     soldOverlay.className = 'sold-overlay';
-                    soldOverlay.innerHTML = '<span class="sold-badge">Sold Out</span>';
+                    const soldBadge = document.createElement('span');
+                    soldBadge.className = 'sold-badge';
+                    soldBadge.textContent = 'Sold Out';
+                    soldOverlay.appendChild(soldBadge);
                     imgWrap.appendChild(soldOverlay);
-                } else if (!isOut && soldOverlay && typeof soldOverlay.remove === 'function') {
-                    soldOverlay.remove();
+                } else if (!isOut && soldOverlay) {
+                    if (typeof soldOverlay.remove === 'function') soldOverlay.remove();
+                    else if (soldOverlay.style) soldOverlay.style.display = 'none';
                 }
             }
 
@@ -478,22 +493,71 @@ function renderMenuUI() {
                 priceEl.textContent = expectedPrice;
             }
 
-            // Patch stock badge without rebuilding card
-            const stockBadge = cardEl.querySelector ? cardEl.querySelector('.stock-badge') : null;
-            if (item.trackStock && item.stockQty <= 5 && item.stockQty > 0) {
-                if (stockBadge) {
-                    stockBadge.className = 'stock-badge low';
-                    stockBadge.textContent = `${item.stockQty} left`;
-                    stockBadge.style.display = '';
+            // Patch stock badge without rebuilding card (create when missing after restock/unlimited toggle)
+            let stockBadge = cardEl.querySelector ? cardEl.querySelector('.stock-badge') : null;
+            if (item.trackStock && stockQty > 0) {
+                const expectedBadgeCls = stockQty <= 5 ? 'stock-badge low' : 'stock-badge';
+                const expectedBadgeText = `${stockQty} left`;
+                if (!stockBadge && imgWrap && typeof document !== 'undefined') {
+                    stockBadge = document.createElement('div');
+                    imgWrap.appendChild(stockBadge);
                 }
-            } else if (item.trackStock && item.stockQty > 5) {
                 if (stockBadge) {
-                    stockBadge.className = 'stock-badge';
-                    stockBadge.textContent = `${item.stockQty} left`;
-                    stockBadge.style.display = '';
+                    if (stockBadge.className !== expectedBadgeCls) stockBadge.className = expectedBadgeCls;
+                    if (stockBadge.textContent !== expectedBadgeText) stockBadge.textContent = expectedBadgeText;
+                    if (stockBadge.style && stockBadge.style.display !== '') stockBadge.style.display = '';
                 }
             } else if (stockBadge) {
-                stockBadge.style.display = 'none';
+                if (typeof stockBadge.remove === 'function') stockBadge.remove();
+                else if (stockBadge.style) stockBadge.style.display = 'none';
+            }
+
+            // Patch stock pill (+Xpc) in top row without rebuilding card
+            const topRow = cardEl.querySelector ? cardEl.querySelector('.card-top-row') : null;
+            let stockPill = cardEl.querySelector ? cardEl.querySelector('.stock-pill') : null;
+            if (item.trackStock && stockQty > 0) {
+                const expectedPillText = `+${stockQty}pc`;
+                if (!stockPill && topRow && typeof document !== 'undefined') {
+                    stockPill = document.createElement('span');
+                    stockPill.className = 'stock-pill';
+                    topRow.appendChild(stockPill);
+                }
+                if (stockPill) {
+                    if (stockPill.textContent !== expectedPillText) stockPill.textContent = expectedPillText;
+                    if (stockPill.style && stockPill.style.display !== '') stockPill.style.display = '';
+                }
+            } else if (stockPill) {
+                if (typeof stockPill.remove === 'function') stockPill.remove();
+                else if (stockPill.style) stockPill.style.display = 'none';
+            }
+
+            // Patch stock status indicator (In Stock / Out of Stock) in price column without rebuilding card
+            const priceCol = cardEl.querySelector ? cardEl.querySelector('.card-price-col') : null;
+            let stockIndicator = cardEl.querySelector ? cardEl.querySelector('.stock-indicator') : null;
+            if (item.trackStock) {
+                const expectedIndCls = stockQty > 0 ? 'stock-indicator green' : 'stock-indicator red';
+                const expectedIndLabel = stockQty > 0 ? ' In Stock' : ' Out of Stock';
+                if (!stockIndicator && priceCol && typeof document !== 'undefined') {
+                    stockIndicator = document.createElement('span');
+                    priceCol.appendChild(stockIndicator);
+                }
+                if (stockIndicator) {
+                    const clsChanged = stockIndicator.className !== expectedIndCls;
+                    if (clsChanged) stockIndicator.className = expectedIndCls;
+                    if (clsChanged || stockIndicator.textContent.trim() !== expectedIndLabel.trim()) {
+                        stockIndicator.textContent = '';
+                        if (typeof document !== 'undefined' && typeof document.createTextNode === 'function') {
+                            stockIndicator.appendChild(document.createElement('i'));
+                            stockIndicator.appendChild(document.createTextNode(expectedIndLabel));
+                        } else {
+                            stockIndicator.innerHTML = stockQty > 0 ? '<i></i> In Stock' : '<i></i> Out of Stock';
+                        }
+                    }
+                    if (stockIndicator.style && stockIndicator.style.display !== '') stockIndicator.style.display = '';
+                }
+            } else if (stockIndicator) {
+                if (typeof stockIndicator.remove === 'function') stockIndicator.remove();
+                else if (stockIndicator.style) stockIndicator.style.display = 'none';
             }
         });
 
@@ -529,14 +593,15 @@ function renderMenuUI() {
     // Single-assignment DOM build (avoids O(N^2) innerHTML += layout destruction)
     const cardsHtml = visibleMenu.map(item => {
         let popularBadge = item.badge ? `<div class="badge-popular">${escapeHtml(item.badge)}</div>` : '';
+        const stockQty = _getMenuStockQty(item);
         let stockIndicator = '';
-        if(item.trackStock) {
-            stockIndicator = item.stockQty > 0 ? `<span class="stock-indicator green"><i></i> In Stock</span>` : `<span class="stock-indicator red"><i></i> Out of Stock</span>`;
+        if (item.trackStock) {
+            stockIndicator = stockQty > 0 ? `<span class="stock-indicator green"><i></i> In Stock</span>` : `<span class="stock-indicator red"><i></i> Out of Stock</span>`;
         }
 
         const thumbSrc = _resolveStableMenuThumb(item);
         const safeItemId = _menuEsc(String(item.id));
-        const isOut = Boolean(item.trackStock && item.stockQty <= 0);
+        const isOut = Boolean(item.trackStock && stockQty <= 0);
         const imageHtml = `<img src="${_menuEsc(thumbSrc)}" data-resolved-src="${_menuEsc(thumbSrc)}" class="card-img" alt="${_menuEsc(item.name)}" loading="lazy" decoding="async" data-item-name="${_menuEsc(item.name || '')}" data-item-cat="${_menuEsc(item.category || '')}" onerror="_handleMenuImgError(this)">`;
 
         return `
@@ -544,14 +609,14 @@ function renderMenuUI() {
             <div class="card-img-wrapper">
                 ${imageHtml}
                 ${popularBadge}
-                ${item.trackStock && item.stockQty <= 5 && item.stockQty > 0 ? `<div class="stock-badge low">${Number(item.stockQty)} left</div>` : (item.trackStock && item.stockQty > 5 ? `<div class="stock-badge">${Number(item.stockQty)} left</div>` : '')}
+                ${item.trackStock && stockQty <= 5 && stockQty > 0 ? `<div class="stock-badge low">${stockQty} left</div>` : (item.trackStock && stockQty > 5 ? `<div class="stock-badge">${stockQty} left</div>` : '')}
                 ${isOut ? '<div class="sold-overlay"><span class="sold-badge">Sold Out</span></div>' : ''}
                 <div class="card-img-price-pill" style="display: none !important;">₹ ${Number(item.price).toFixed(0)}</div>
             </div>
             <div class="card-content">
                 <div class="card-top-row">
                     <span class="cat-label">${_menuEsc(item.category)}</span>
-                    ${item.trackStock && item.stockQty > 0 ? `<span class="stock-pill">+${item.stockQty}pc</span>` : ''}
+                    ${item.trackStock && stockQty > 0 ? `<span class="stock-pill">+${stockQty}pc</span>` : ''}
                 </div>
                 <div class="name">${_menuEsc(item.name)}</div>
                 <div class="card-bottom-row">
@@ -858,10 +923,15 @@ function _executeBulkSetMenuItemsStockStatus(safeMode) {
         if (!item || item.isDeleted || item.isAvailable === false || item.is_active === false) return;
         if (!selectedSet.has(String(item.id))) return;
         if (safeMode === 'out') {
+            const isSet = (v) => v !== undefined && v !== null && typeof v !== 'boolean' && !(typeof v === 'string' && v.trim() === '');
+            const rawCurQty = isSet(item.stockQty) ? item.stockQty : item.stock;
+            const parsedCurQty = isSet(rawCurQty) ? Number(rawCurQty) : 0;
+            const curQty = (Number.isFinite(parsedCurQty) && parsedCurQty > 0) ? parsedCurQty : 0;
             if (!item.trackStock) {
                 item.wasUnlimitedBeforeOutOfStock = true;
-            } else if (Number(item.stockQty) > 0) {
-                item.prevStockQty = Number(item.stockQty);
+                delete item.prevStockQty;
+            } else if (curQty > 0) {
+                item.prevStockQty = curQty;
                 item.wasUnlimitedBeforeOutOfStock = false;
             }
             item.trackStock = true;
@@ -872,14 +942,15 @@ function _executeBulkSetMenuItemsStockStatus(safeMode) {
         } else {
             if (item.wasUnlimitedBeforeOutOfStock) {
                 item.trackStock = false;
-                delete item.wasUnlimitedBeforeOutOfStock;
             } else {
-                const restoredQty = Math.max(1, Number(item.prevStockQty) || 10);
+                const prevNum = Number(item.prevStockQty);
+                const restoredQty = (Number.isFinite(prevNum) && prevNum >= 1) ? prevNum : 10;
                 item.trackStock = true;
                 item.stockQty = restoredQty;
                 item.stock = restoredQty;
-                delete item.prevStockQty;
             }
+            delete item.wasUnlimitedBeforeOutOfStock;
+            delete item.prevStockQty;
             item.stockUpdatedAt = nowTs;
             item.updatedAt = nowTs;
         }
@@ -1103,8 +1174,9 @@ function renderMenuCatalogUI() {
         } else {
             const getCatalogStockMeta = (item) => {
                 if (!item.trackStock) return { cls: 'unlimited', label: '∞ Unlimited' };
-                if (item.stockQty > 5) return { cls: 'in-stock', label: `${item.stockQty} in stock` };
-                if (item.stockQty > 0) return { cls: 'low-stock', label: `${item.stockQty} low` };
+                const qty = _getMenuStockQty(item);
+                if (qty > 5) return { cls: 'in-stock', label: `${qty} in stock` };
+                if (qty > 0) return { cls: 'low-stock', label: `${qty} low` };
                 return { cls: 'out-stock', label: 'Out of stock' };
             };
 
@@ -1416,9 +1488,12 @@ async function handleExcelMenuUpload(event) {
                             isDeleted: false,
                             isAvailable: true,
                             deletedAt: null,
+                            stockUpdatedAt: Date.now(),
                             updatedAt: Date.now()
                         };
                         menuItems.push(newItem);
+                        if (Array.isArray(window._excelStockModifiedIds)) window._excelStockModifiedIds.push(String(targetId));
+                        else window._excelStockModifiedIds = [String(targetId)];
                     }
                     if (targetId && typeof removeDeletedMenuItemId === 'function') {
                         removeDeletedMenuItemId(targetId);
@@ -1435,8 +1510,10 @@ async function handleExcelMenuUpload(event) {
         }
 
         if (importedCount > 0) {
+            const excelStockIds = Array.isArray(window._excelStockModifiedIds) ? window._excelStockModifiedIds : [];
+            window._excelStockModifiedIds = [];
             window.menuItems = menuItems;
-            persistMenu();
+            persistMenu({ stockModifiedIds: excelStockIds });
             persistCategories();
             renderCategoryDropdown();
             renderCategoryFilters();
@@ -1471,10 +1548,11 @@ function openQuickAdjustStockModal(itemId) {
     const idEl = document.getElementById('quickAdjustItemId');
     const inputEl = document.getElementById('quickAdjustStockInput');
 
+    const curStockQty = _getMenuStockQty(item);
     if (nameEl) nameEl.innerText = item.name;
-    if (catEl) catEl.innerText = `${item.category} • Current: ${item.trackStock ? item.stockQty + ' in stock' : 'Unlimited'}`;
+    if (catEl) catEl.innerText = `${item.category} • Current: ${item.trackStock ? curStockQty + ' in stock' : 'Unlimited'}`;
     if (idEl) idEl.value = item.id;
-    if (inputEl) inputEl.value = item.trackStock ? (item.stockQty || 0) : 100;
+    if (inputEl) inputEl.value = item.trackStock ? curStockQty : 100;
 
     if (modal) modal.style.display = 'flex';
 }
@@ -1520,9 +1598,13 @@ function toggleStockUnlimited() {
         return;
     }
     const itemName = activeAdjustingItem.name || 'Item';
+    const adjustTs = Date.now();
     activeAdjustingItem.trackStock = false;
-    activeAdjustingItem.updatedAt = Date.now();
-    persistMenu({ stockModifiedIds: [] });
+    delete activeAdjustingItem.wasUnlimitedBeforeOutOfStock;
+    delete activeAdjustingItem.prevStockQty;
+    activeAdjustingItem.stockUpdatedAt = adjustTs;
+    activeAdjustingItem.updatedAt = adjustTs;
+    persistMenu({ stockModifiedIds: [String(activeAdjustingItem.id)] });
     renderMenuUI();
     if (typeof renderMenuCatalogUI === 'function') renderMenuCatalogUI();
     closeQuickAdjustStockModal();
@@ -1551,6 +1633,8 @@ function saveQuickStockAdjustment() {
     activeAdjustingItem.trackStock = true;
     activeAdjustingItem.stockQty = isNaN(newQty) ? 0 : Math.max(0, newQty);
     activeAdjustingItem.stock = activeAdjustingItem.stockQty;
+    delete activeAdjustingItem.wasUnlimitedBeforeOutOfStock;
+    delete activeAdjustingItem.prevStockQty;
     const adjustTs = Date.now();
     activeAdjustingItem.updatedAt = adjustTs;
     activeAdjustingItem.stockUpdatedAt = adjustTs;
@@ -1594,7 +1678,7 @@ function syncMenuUIQuantities(onlyItemId = null) {
         const qtyInCart = cartQtyById.get(String(item.id)) || 0;
         const safeItemId = _menuEsc(String(item.id));
         let buttonHtml = '';
-        if (item.trackStock && item.stockQty <= 0) {
+        if (item.trackStock && _getMenuStockQty(item) <= 0) {
             buttonHtml = `<button type="button" class="add-btn is-out-btn" disabled>OUT</button>`;
         } else if (qtyInCart > 0) {
             buttonHtml = `<div class="item-qty-control" onclick="event.stopPropagation()"><button type="button" data-item-id="${safeItemId}" onclick="modifyQty(this.dataset.itemId, -1, event)" aria-label="Decrease quantity">−</button><span>${qtyInCart}</span><button type="button" data-item-id="${safeItemId}" onclick="addToCart(this.dataset.itemId, event)" aria-label="Increase quantity">+</button></div>`;
@@ -2218,18 +2302,19 @@ function editMenuItem(id) {
         if (gstEl) gstEl.value = item.gstRate || 0;
         const trackStockEl = document.getElementById('newItemTrackStock');
         if (trackStockEl) trackStockEl.checked = item.trackStock || false; 
-        const initialStockVal = (item.stockQty !== undefined && item.stockQty !== null) ? Number(item.stockQty) : (item.stock !== undefined && item.stock !== null ? Number(item.stock) : 0);
+        const initialStockVal = _getMenuStockQty(item);
         if (typeof window !== 'undefined') {
             window._editingInitialStockSnapshot = {
                 id: String(item.id),
                 trackStock: Boolean(item.trackStock),
-                stockQty: Number.isFinite(initialStockVal) ? initialStockVal : 0
+                stockQty: initialStockVal
             };
         }
         const stockEl = document.getElementById('newItemStock');
         if (stockEl) {
             stockEl.style.display = item.trackStock ? 'block' : 'none'; 
-            stockEl.value = (item.stockQty !== undefined && item.stockQty !== null) ? String(item.stockQty) : (item.stock !== undefined && item.stock !== null ? String(item.stock) : '');
+            const hasExplicitQty = (v) => v !== undefined && v !== null && typeof v !== 'boolean' && !(typeof v === 'string' && v.trim() === '');
+            stockEl.value = hasExplicitQty(item.stockQty) ? String(item.stockQty) : (hasExplicitQty(item.stock) ? String(item.stock) : '');
         }
 
         // Context fields
@@ -2344,12 +2429,10 @@ function addMenuItem(bypassRoleCheck = false) {
                     Boolean(trackStock) === Boolean(editSnap.trackStock) &&
                     Number(stockQty) === Number(editSnap.stockQty)
                 );
-                const liveQtyNow = (existingItem.stockQty !== undefined && existingItem.stockQty !== null)
-                    ? Number(existingItem.stockQty)
-                    : (existingItem.stock !== undefined && existingItem.stock !== null ? Number(existingItem.stock) : stockQty);
+                const liveQtyNow = _getMenuStockQty(existingItem);
                 const preservedStockQty = stockUnchangedInModal && trackStock ? liveQtyNow : stockQty;
                 stockModifiedIdsForSave = stockUnchangedInModal ? [] : [String(existingItem.id || editingMenuItemId)];
-                menuItems[index] = {
+                const updatedItem = {
                     ...existingItem,
                     id: existingItem.id || editingMenuItemId,
                     name,
@@ -2371,11 +2454,16 @@ function addMenuItem(bypassRoleCheck = false) {
                     isDeleted: false,
                     isAvailable: true,
                     deletedAt: null
-                }; 
+                };
+                if (!stockUnchangedInModal) {
+                    delete updatedItem.wasUnlimitedBeforeOutOfStock;
+                    delete updatedItem.prevStockQty;
+                }
+                menuItems[index] = updatedItem;
                 savedDishId = menuItems[index].id;
             } else {
                 savedDishId = editingMenuItemId || now;
-                stockModifiedIdsForSave = trackStock ? [String(savedDishId)] : [];
+                stockModifiedIdsForSave = [String(savedDishId)];
                 menuItems.push({
                     id: savedDishId,
                     name,
@@ -2385,7 +2473,7 @@ function addMenuItem(bypassRoleCheck = false) {
                     trackStock,
                     stockQty,
                     stock: stockQty,
-                    stockUpdatedAt: trackStock ? now : 0,
+                    stockUpdatedAt: now,
                     cuisine,
                     servingStyle,
                     dietary,
@@ -2403,7 +2491,7 @@ function addMenuItem(bypassRoleCheck = false) {
             // Deduplicate by case-insensitive name so accidental duplicate items are updated rather than duplicated
             const existingIndex = (Array.isArray(menuItems) ? menuItems : []).findIndex(i => i.name && i.name.trim().toLowerCase() === name.toLowerCase());
             if (existingIndex > -1) {
-                menuItems[existingIndex] = {
+                const updatedDupItem = {
                     ...menuItems[existingIndex],
                     category,
                     price,
@@ -2411,6 +2499,7 @@ function addMenuItem(bypassRoleCheck = false) {
                     trackStock,
                     stockQty,
                     stock: stockQty,
+                    stockUpdatedAt: now,
                     cuisine,
                     servingStyle,
                     dietary,
@@ -2422,7 +2511,11 @@ function addMenuItem(bypassRoleCheck = false) {
                     isAvailable: true,
                     deletedAt: null
                 };
+                delete updatedDupItem.wasUnlimitedBeforeOutOfStock;
+                delete updatedDupItem.prevStockQty;
+                menuItems[existingIndex] = updatedDupItem;
                 savedDishId = menuItems[existingIndex].id;
+                stockModifiedIdsForSave = [String(savedDishId)];
                 showToast("✅ Existing item updated!");
             } else {
                 savedDishId = now;
@@ -2435,6 +2528,7 @@ function addMenuItem(bypassRoleCheck = false) {
                     trackStock,
                     stockQty,
                     stock: stockQty,
+                    stockUpdatedAt: trackStock ? now : 0,
                     cuisine,
                     servingStyle,
                     dietary,
@@ -3627,6 +3721,8 @@ async function confirmAiImport(bypassRoleCheck = false) {
                     gstRate: defaultRate,
                     trackStock: false,
                     stockQty: 0,
+                    stock: 0,
+                    stockUpdatedAt: 0,
                     image: finalImage,
                     updatedAt: Date.now(),
                     is_active: true,
@@ -3657,7 +3753,7 @@ async function confirmAiImport(bypassRoleCheck = false) {
         }
         window.menuItems = menuItems;
         persistCategories();
-        persistMenu();
+        persistMenu({ stockModifiedIds: [] });
         renderCategoryDropdown();
         renderCategoryFilters();
         renderCategoryListUI();

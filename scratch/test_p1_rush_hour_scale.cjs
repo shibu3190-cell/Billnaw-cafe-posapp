@@ -56,7 +56,9 @@ async function test(name, fn) {
   await test('P1-2a: confirmCheckout() uses persistMenuStockDelta() instead of persistMenu() for trackStock deductions', () => {
     const idx = posCode.indexOf('let stockModified = false;');
     assert.ok(idx > 0, 'stockModified block must exist in js/pos.js');
-    const block = posCode.slice(idx, idx + 900);
+    const blockEnd = posCode.indexOf('orderHistory.unshift(newOrder);', idx);
+    assert.ok(blockEnd > idx, 'stockModified block end marker must exist in js/pos.js');
+    const block = posCode.slice(idx, blockEnd);
     assert.ok(block.includes('persistMenuStockDelta'), 'Checkout stock deduction must call persistMenuStockDelta()');
     assert.ok(!block.includes('persistMenu();'), 'Checkout stock deduction must NOT call persistMenu()');
     assert.ok(coreCode.includes('function persistMenuStockDelta'), 'js/core.js must define persistMenuStockDelta()');

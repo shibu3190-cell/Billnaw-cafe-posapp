@@ -2797,7 +2797,7 @@ app.post('/api/sync/store-data', async (req, res) => {
         return sendRbacDenied(res, staffRbac);
       }
     }
-    if (menu !== undefined || deletedMenuIds !== undefined || deletedMenuNames !== undefined || menuVersion !== undefined || categories !== undefined) {
+    if (menu !== undefined || deletedMenuIds !== undefined || deletedMenuNames !== undefined || menuVersion !== undefined || categories !== undefined || stockModifiedIds !== undefined) {
       const menuRbac = verifyEndpointAccess({ authResult: auth, eventOrReq: req, requiredPermission: 'manage_menu' });
       if (!menuRbac.allowed) {
         return sendRbacDenied(res, menuRbac);
@@ -2910,7 +2910,7 @@ app.post('/api/sync/store-data', async (req, res) => {
       allowVoidOnly,
       verifiedEditorRole,
       staff, replaceStaff, deletedStaffId, deletedStaffIds, tables, menu, deletedMenuIds, deletedMenuNames, menuVersion, categories, history, expenses, customers, khata, kots, dailyReport, stockUpdates, stockDeltas, stockModifiedIds, replaceMenu
-    }, { canEditStock: Boolean(menuStockRbac.allowed), canRestoreStock: allowVoidAndEdit, canSettleBills: Boolean(settleBillsRbac.allowed) });
+    }, { canEditStock: Boolean(menuStockRbac.allowed), canDeleteStockLevels: allowVoidAndEdit, canRestoreStock: allowVoidAndEdit, canSettleBills: Boolean(settleBillsRbac.allowed) });
     res.status(result.success ? 200 : (result.status >= 400 ? result.status : 500)).json(result);
   } catch (err) {
     sendSafe500(res, err, 'Sync failed');

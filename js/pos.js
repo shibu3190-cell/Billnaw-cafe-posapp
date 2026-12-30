@@ -817,7 +817,9 @@ function addToCart(itemId, event) {
     }
     const wasEmpty = !Array.isArray(tInfo.items) || tInfo.items.length === 0;
     const existing = tInfo.items.find(i => String(i.id) === String(itemId) || (i.name && menuItem.name && i.name === menuItem.name));
-    if (menuItem.trackStock && (existing ? existing.qty + 1 : 1) > menuItem.stockQty) return showToast(`Only ${menuItem.stockQty} left!`);
+    const _rawAvail = (menuItem.stockQty !== undefined && menuItem.stockQty !== null && typeof menuItem.stockQty !== 'boolean' && !(typeof menuItem.stockQty === 'string' && menuItem.stockQty.trim() === '')) ? menuItem.stockQty : menuItem.stock;
+    const _availNum = (typeof window !== 'undefined' && typeof window._getMenuStockQty === 'function') ? window._getMenuStockQty(menuItem) : ((Number.isFinite(Number(_rawAvail)) && Number(_rawAvail) > 0) ? Number(_rawAvail) : 0);
+    if (menuItem.trackStock && (existing ? existing.qty + 1 : 1) > _availNum) return showToast(`Only ${_availNum} left!`);
     const nowTs = Date.now();
     if (existing) {
         existing.qty = Number(existing.qty || 1) + 1;
@@ -884,7 +886,9 @@ function modifyQty(itemId, delta, event) {
             if (typeof showToast === 'function') showToast(`⚠️ ${(menuItem && menuItem.name) || item.name || 'Item'} is unavailable or removed from menu.`);
             return;
         }
-        if (delta > 0 && menuItem && menuItem.trackStock && (item.qty + delta) > menuItem.stockQty) return showToast(`Only ${menuItem.stockQty} left!`);
+        const _rawAvail = menuItem ? ((menuItem.stockQty !== undefined && menuItem.stockQty !== null && typeof menuItem.stockQty !== 'boolean' && !(typeof menuItem.stockQty === 'string' && menuItem.stockQty.trim() === '')) ? menuItem.stockQty : menuItem.stock) : 0;
+        const _availNum = menuItem ? ((typeof window !== 'undefined' && typeof window._getMenuStockQty === 'function') ? window._getMenuStockQty(menuItem) : ((Number.isFinite(Number(_rawAvail)) && Number(_rawAvail) > 0) ? Number(_rawAvail) : 0)) : 0;
+        if (delta > 0 && menuItem && menuItem.trackStock && (item.qty + delta) > _availNum) return showToast(`Only ${_availNum} left!`);
         if (delta < 0) {
             const printedForItem = Math.max(
                 Number(item.qtyKotPrinted || 0) || 0,
@@ -3604,10 +3608,12 @@ async function confirmCheckout() {
         tInfo.items.forEach(cartItem => {
             const mItem = menuItems.find(m => m && String(m.id) === String(cartItem.id));
             if (mItem && mItem.trackStock) {
-                const qtySold = Number(cartItem.qty ?? cartItem.quantity ?? 0) || 0;
-                const newStock = Math.max(0, (Number(mItem.stockQty) || 0) - qtySold);
+                const qtySold = Math.max(0, Number(cartItem.qty ?? cartItem.quantity ?? 0) || 0);
+                const curQty = (typeof window._getMenuStockQty === 'function') ? window._getMenuStockQty(mItem) : Math.max(0, Number.isFinite(Number(mItem.stockQty ?? mItem.stock)) ? Number(mItem.stockQty ?? mItem.stock) : 0);
+                const newStock = Math.max(0, curQty - qtySold);
                 mItem.stockQty = newStock;
                 mItem.stock = newStock;
+                mItem.stockUpdatedAt = stockUpdatedAt;
                 mItem.updatedAt = stockUpdatedAt;
                 const idKey = String(mItem.id);
                 stockUpdates[idKey] = newStock;
@@ -6637,13 +6643,14 @@ function renderLowStockNotifications() {
     const items = window.menuItems || [];
     if (Array.isArray(items)) {
         items.forEach(item => {
-            if (item.trackStock && (Number(item.stockQty ?? item.stock ?? 0) <= 3)) {
+            const lowStockQty = (typeof window._getMenuStockQty === 'function') ? window._getMenuStockQty(item) : Math.max(0, Number.isFinite(Number((item.stockQty !== undefined && item.stockQty !== null && !(typeof item.stockQty === 'string' && item.stockQty.trim() === '')) ? item.stockQty : item.stock)) ? Number((item.stockQty !== undefined && item.stockQty !== null && !(typeof item.stockQty === 'string' && item.stockQty.trim() === '')) ? item.stockQty : item.stock) : 0);
+            if (item.trackStock && lowStockQty <= 3) {
                 alertCount++;
                 alertsHtml += `
                     <div style="display: flex; align-items: center; justify-content: space-between; background: #FFFBEB; border: 1px solid #FDE68A; padding: 10px 12px; border-radius: 10px;">
                         <div>
                             <div style="font-size: 13px; font-weight: 700; color: #92400E;">📦 ${item.name}</div>
-                            <div style="font-size: 11px; color: #B45309;">Only ${item.stockQty ?? item.stock ?? 0} left in stock</div>
+                            <div style="font-size: 11px; color: #B45309;">Only ${lowStockQty} left in stock</div>
                         </div>
                     </div>
                 `;
@@ -6730,9 +6737,10 @@ function renderCatalogTile(item) {
     const thumbSrc = item.image || item.image_url || (typeof getGourmetFoodImage === 'function' ? getGourmetFoodImage(item.name, item.category) : (typeof generateFallbackImage === 'function' ? generateFallbackImage(item.name, item.category) : 'assets/default-food.png'));
     const fallbackSrc = typeof generateFallbackImage === 'function' ? generateFallbackImage(item.name, item.category || '') : 'assets/default-food.png';
     const popularBadge = item.badge ? `<div class="badge-popular">${escapeHtml(item.badge)}</div>` : '';
-    const stockBadge = item.trackStock && item.stockQty <= 5 && item.stockQty > 0 
-        ? `<div class="stock-badge low">${item.stockQty} left</div>` 
-        : (item.trackStock && item.stockQty > 5 ? `<div class="stock-badge">${item.stockQty} left</div>` : '');
+    const tileStockQty = (typeof window._getMenuStockQty === 'function') ? window._getMenuStockQty(item) : Math.max(0, Number.isFinite(Number((item.stockQty !== undefined && item.stockQty !== null && !(typeof item.stockQty === 'string' && item.stockQty.trim() === '')) ? item.stockQty : item.stock)) ? Number((item.stockQty !== undefined && item.stockQty !== null && !(typeof item.stockQty === 'string' && item.stockQty.trim() === '')) ? item.stockQty : item.stock) : 0);
+    const stockBadge = item.trackStock && tileStockQty <= 5 && tileStockQty > 0 
+        ? `<div class="stock-badge low">${tileStockQty} left</div>` 
+        : (item.trackStock && tileStockQty > 5 ? `<div class="stock-badge">${tileStockQty} left</div>` : '');
 
     const safeItemJsArg = JSON.stringify(item.id).replace(/"/g, '&quot;');
     const safeThumbAttr = escapeHtml(String(thumbSrc || ''));
@@ -6747,7 +6755,7 @@ function renderCatalogTile(item) {
         <div class="card-content">
             <div class="card-top-row">
                 <span class="cat-label">${escapeHtml(item.category || 'General')}</span>
-                ${item.trackStock && item.stockQty > 0 ? `<span class="stock-pill">+${Number(item.stockQty) || 0}pc</span>` : ''}
+                ${item.trackStock && tileStockQty > 0 ? `<span class="stock-pill">+${tileStockQty}pc</span>` : ''}
             </div>
             <div class="name">${escapeHtml(item.name)}</div>
             <div class="card-bottom-row">

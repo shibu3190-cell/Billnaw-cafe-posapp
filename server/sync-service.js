@@ -545,6 +545,65 @@ export function getStoreCollectionName(code = '') {
   return 'shops';
 }
 
+const FORBIDDEN_STOCK_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']);
+const VALID_STOCK_KEY_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const MAX_STOCK_MOD_IDS = 200;
+const MAX_STOCK_PATCH_URL_LEN = 12000;
+
+function _parseNonNegativeFiniteQty(raw) {
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  const num = Number(raw);
+  return (Number.isFinite(num) && num >= 0) ? num : null;
+}
+
+function _parsePositiveTs(raw) {
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  const num = Number(raw);
+  return (Number.isFinite(num) && num > 0) ? num : null;
+}
+
+function _resolveItemStockQty(item) {
+  if (!item || typeof item !== 'object') return null;
+  const primary = _parseNonNegativeFiniteQty(item.stockQty);
+  if (primary !== null) return primary;
+  return _parseNonNegativeFiniteQty(item.stock);
+}
+
+function _normalizeStockModSet(rawIds) {
+  if (!Array.isArray(rawIds)) return null;
+  const set = new Set();
+  for (let i = 0; i < rawIds.length && set.size < MAX_STOCK_MOD_IDS; i++) {
+    const raw = rawIds[i];
+    if (typeof raw !== 'string' && typeof raw !== 'number') continue;
+    const id = String(raw).trim();
+    if (!id || FORBIDDEN_STOCK_KEYS.has(id) || !VALID_STOCK_KEY_RE.test(id)) continue;
+    set.add(id);
+  }
+  return set;
+}
+
+function _hasOwn(obj, key) {
+  return Boolean(obj && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key));
+}
+
+function _copyStockFieldsFrom(target, source) {
+  target.trackStock = source.trackStock;
+  const sq = _parseNonNegativeFiniteQty(source.stockQty);
+  const st = _parseNonNegativeFiniteQty(source.stock);
+  if (sq !== null) target.stockQty = sq;
+  else if (st !== null) target.stockQty = st;
+  else if (source.stockQty !== undefined) target.stockQty = 0;
+  if (st !== null) target.stock = st;
+  else if (sq !== null) target.stock = sq;
+  else if (source.stock !== undefined) target.stock = 0;
+  if (source.wasUnlimitedBeforeOutOfStock !== undefined) target.wasUnlimitedBeforeOutOfStock = source.wasUnlimitedBeforeOutOfStock;
+  else delete target.wasUnlimitedBeforeOutOfStock;
+  if (source.prevStockQty !== undefined) target.prevStockQty = source.prevStockQty;
+  else delete target.prevStockQty;
+}
+
 export function mergeMenuItems(existingMenu = [], incomingMenu = [], deletedMenuIds = [], deletedMenuNames = []) {
   const existingArr = Array.isArray(existingMenu) ? existingMenu : [];
   const incomingArr = Array.isArray(incomingMenu) ? incomingMenu : [];
@@ -595,17 +654,28 @@ export function mergeMenuItems(existingMenu = [], incomingMenu = [], deletedMenu
       return;
     }
     const exTs = parseComparableTimestamp(existing.updatedAt) || 0;
+    const exStockTs = parseComparableTimestamp(existing.stockUpdatedAt) || 0;
+    const inStockRawTs = parseComparableTimestamp(im.stockUpdatedAt) || 0;
+    const inStockTs = inStockRawTs > maxAllowedTs ? maxAllowedTs : inStockRawTs;
+    if (inStockRawTs > maxAllowedTs) imClean.stockUpdatedAt = maxAllowedTs;
     if (exTs > inTs && exTs > 0 && inTs > 0) {
+      if (inStockTs > 0 && inStockTs > exStockTs) {
+        const patchedStockItem = { ...existing, stockUpdatedAt: inStockTs };
+        _copyStockFieldsFrom(patchedStockItem, imClean);
+        mergedById.set(k, patchedStockItem);
+      }
       return;
     }
     const nextItem = { ...existing, ...imClean };
-    if (im._stockUnchanged === true) {
+    if (exStockTs > 0 && exStockTs > inStockTs) {
+      // Strictly newer existing stock state always wins over stale incoming stock (including stale _stockUnchanged modal renames)
+      nextItem.stockUpdatedAt = exStockTs;
+      _copyStockFieldsFrom(nextItem, existing);
+    } else if (im._stockUnchanged === true && im.trackStock === existing.trackStock) {
       if (existing.stockQty !== undefined) nextItem.stockQty = existing.stockQty;
       if (existing.stock !== undefined) nextItem.stock = existing.stock;
       if (existing.stockUpdatedAt !== undefined) nextItem.stockUpdatedAt = existing.stockUpdatedAt;
-      if (existing.trackStock !== undefined && im.trackStock === existing.trackStock) {
-        nextItem.trackStock = existing.trackStock;
-      }
+      nextItem.trackStock = existing.trackStock;
     }
     mergedById.set(k, nextItem);
   });
@@ -1344,6 +1414,10 @@ function _mergeSecretsIntoAuthState(profile, staffList, authSecrets, legacyStaff
  */
 export async function syncStoreToFirestoreREST(storeCode, payload = {}, options = {}) {
   const canEditStock = options?.canEditStock !== false;
+  const canDeleteStockLevels = options?.canDeleteStockLevels !== undefined
+    ? Boolean(options.canDeleteStockLevels)
+    : canEditStock;
+  const normalizedStockModSet = _normalizeStockModSet(payload.stockModifiedIds);
   const cleanCode = (typeof storeCode === 'string') ? storeCode.trim() : '';
   if (!cleanCode || !/^[A-Za-z0-9_-]{3,64}$/.test(cleanCode)) {
     return { success: false, error: 'Tenant isolation error: valid storeCode required.' };
@@ -1406,6 +1480,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     Object.keys(payload.stockDeltas).length > 0
   );
   const hasTrackedMenuInPayload = Array.isArray(payload.menu) && payload.menu.some(m => m && m.trackStock === true);
+  const hasExplicitStockModIds = Boolean(canEditStock && Array.isArray(payload.menu) && normalizedStockModSet && normalizedStockModSet.size > 0);
   const needsMenuVersionCheck = Array.isArray(payload.menu) || Array.isArray(payload.categories) || payload.menuVersion !== undefined;
   const needsKhataMerge = Array.isArray(payload.khata);
   const needsHistoryMerge = Array.isArray(payload.history);
@@ -1431,7 +1506,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
       })()
     : Promise.resolve({ fields: null, ok: false });
 
-  const stockReadPromise = (hasStockDeltas || hasTrackedMenuInPayload)
+  const stockReadPromise = (hasStockDeltas || hasTrackedMenuInPayload || hasExplicitStockModIds)
     ? fetchWithTimeout(`${rootUrl}/inventory_stock/levels`)
         .then(r => (r && r.ok && typeof r.json === 'function') ? r.json() : null)
         .catch(() => null)
@@ -1735,18 +1810,23 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     const mergeDeletedIds = isSameVerConcurrent ? combinedDelIdsRaw : (Array.isArray(payload.deletedMenuIds) ? payload.deletedMenuIds : []);
     const mergeDeletedNames = isSameVerConcurrent ? combinedDelNamesRaw : (Array.isArray(payload.deletedMenuNames) ? payload.deletedMenuNames : []);
 
+    const unchangedMenuIdSet = new Set();
     if (Array.isArray(payload.menu)) {
+      for (const rawInItem of payload.menu) {
+        if (rawInItem && rawInItem._stockUnchanged === true && rawInItem.id !== undefined && rawInItem.id !== null) {
+          unchangedMenuIdSet.add(String(rawInItem.id).trim());
+        }
+      }
       if (isSameVerConcurrent) {
         fieldsToPatch.menu = mergeMenuItems(existingCloudMenu, payload.menu, mergeDeletedIds, mergeDeletedNames);
       } else {
         fieldsToPatch.menu = payload.menu;
       }
       if (Array.isArray(fieldsToPatch.menu)) {
-        const stockModSet = Array.isArray(payload.stockModifiedIds)
-          ? new Set(payload.stockModifiedIds.map(id => String(id).trim()).filter(Boolean))
-          : null;
         const docLevelsForMenu = existingStockDoc?.fields?.levels ? firestoreValueToJson(existingStockDoc.fields.levels) : null;
         const docTsForMenu = existingStockDoc?.fields?.itemTimestamps ? firestoreValueToJson(existingStockDoc.fields.itemTimestamps) : null;
+        const docUpdatedForMenuStr = existingStockDoc?.fields?.updatedAt ? firestoreValueToJson(existingStockDoc.fields.updatedAt) : '';
+        const docFallbackTsForMenu = docUpdatedForMenuStr ? (Date.parse(docUpdatedForMenuStr) || 0) : 0;
         const existingById = new Map();
         (Array.isArray(existingCloudMenu) ? existingCloudMenu : []).forEach(em => {
           if (em && em.id !== undefined && em.id !== null) existingById.set(String(em.id).trim(), em);
@@ -1758,30 +1838,31 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
           const wasUnchangedFlag = mCopy._stockUnchanged === true;
           delete mCopy._stockUnchanged;
           if (typeof mCopy.updatedAt === 'number' && mCopy.updatedAt > maxFutureTs) mCopy.updatedAt = maxFutureTs;
+          const curStockTsRaw = _parsePositiveTs(mCopy.stockUpdatedAt);
+          if (curStockTsRaw !== null && curStockTsRaw > maxFutureTs) mCopy.stockUpdatedAt = maxFutureTs;
           if (mCopy.trackStock === true && mCopy.id !== undefined) {
             const idKey = String(mCopy.id).trim();
-            const explicitlyModified = stockModSet ? stockModSet.has(idKey) : !wasUnchangedFlag;
-            if (!explicitlyModified) {
-              const docQty = (docLevelsForMenu && Object.prototype.hasOwnProperty.call(docLevelsForMenu, idKey)) ? Number(docLevelsForMenu[idKey]) : null;
-              const docTs = (docTsForMenu && Number.isFinite(Number(docTsForMenu[idKey]))) ? Number(docTsForMenu[idKey]) : null;
-              const cacheEntry = cachedStore?._stockLevels?.[idKey];
-              const cacheQty = (cacheEntry && Number.isFinite(Number(cacheEntry.qty))) ? Number(cacheEntry.qty) : null;
-              const cacheTs = (cacheEntry && Number.isFinite(Number(cacheEntry.updatedAt))) ? Number(cacheEntry.updatedAt) : null;
+            const explicitlyModified = normalizedStockModSet ? normalizedStockModSet.has(idKey) : !wasUnchangedFlag;
+            if (!explicitlyModified && !FORBIDDEN_STOCK_KEYS.has(idKey)) {
+              const docQty = _hasOwn(docLevelsForMenu, idKey) ? _parseNonNegativeFiniteQty(docLevelsForMenu[idKey]) : null;
+              const rawDocTs = _hasOwn(docTsForMenu, idKey) ? _parsePositiveTs(docTsForMenu[idKey]) : null;
+              const docTs = rawDocTs !== null ? rawDocTs : (docFallbackTsForMenu > 0 ? docFallbackTsForMenu : 0);
+              const cacheEntry = _hasOwn(cachedStore?._stockLevels, idKey) ? cachedStore._stockLevels[idKey] : null;
+              const cacheQty = cacheEntry ? _parseNonNegativeFiniteQty(cacheEntry.qty) : null;
+              const cacheTs = cacheEntry ? (_parsePositiveTs(cacheEntry.updatedAt) || 0) : 0;
               const exItem = existingById.get(idKey);
-              const exQty = exItem ? Number(exItem.stockQty ?? exItem.stock) : null;
-              const exStockTs = exItem ? (Number(exItem.stockUpdatedAt || 0) || 0) : 0;
-              const liveQty = (docQty !== null && Number.isFinite(docQty) && docQty >= 0)
-                ? docQty
-                : ((cacheQty !== null && Number.isFinite(cacheQty) && cacheQty >= 0) ? cacheQty : (Number.isFinite(exQty) ? exQty : mCopy.stockQty));
-              const liveTs = Math.max(docTs || 0, cacheTs || 0, exStockTs || 0);
-              if (liveQty !== undefined && Number.isFinite(Number(liveQty))) {
-                mCopy.stockQty = Number(liveQty);
-                mCopy.stock = Number(liveQty);
+              const exQty = _resolveItemStockQty(exItem);
+              const exStockTs = exItem ? (_parsePositiveTs(exItem.stockUpdatedAt) || 0) : 0;
+              const candidates = [];
+              if (docQty !== null) candidates.push({ qty: docQty, ts: docTs, rank: 3 });
+              if (cacheQty !== null) candidates.push({ qty: cacheQty, ts: cacheTs, rank: 2 });
+              if (exQty !== null) candidates.push({ qty: exQty, ts: exStockTs, rank: 1 });
+              candidates.sort((a, b) => (b.ts - a.ts) || (b.rank - a.rank));
+              if (candidates.length > 0) {
+                mCopy.stockQty = candidates[0].qty;
+                mCopy.stock = candidates[0].qty;
+                if (candidates[0].ts > 0) mCopy.stockUpdatedAt = candidates[0].ts;
               }
-              if (liveTs > 0) mCopy.stockUpdatedAt = liveTs;
-            } else {
-              const curStockTs = Number(mCopy.stockUpdatedAt || 0) || 0;
-              if (curStockTs > maxFutureTs) mCopy.stockUpdatedAt = maxFutureTs;
             }
           }
           return mCopy;
@@ -2373,15 +2454,16 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   const _overlayStockLevelsOnMenu = (menuArr, levelsObj, fallbackUpdatedAtMs = 0) => {
     if (!Array.isArray(menuArr) || !levelsObj) return menuArr;
     return menuArr.map(m => {
-      const k = m && m.id !== undefined ? String(m.id) : '';
-      if (k && Object.prototype.hasOwnProperty.call(levelsObj, k)) {
+      if (!m || m.trackStock !== true || m.id === undefined) return m;
+      const k = String(m.id);
+      if (!FORBIDDEN_STOCK_KEYS.has(k) && _hasOwn(levelsObj, k)) {
         const entry = levelsObj[k];
-        const qtyVal = (entry && typeof entry === 'object') ? Number(entry.qty) : Number(entry);
-        const entryTs = (entry && typeof entry === 'object' && Number.isFinite(Number(entry.updatedAt)))
-          ? Number(entry.updatedAt)
-          : fallbackUpdatedAtMs;
-        const itemStockTs = Number(m.stockUpdatedAt ?? 0) || 0;
-        if (Number.isFinite(qtyVal) && qtyVal >= 0 && (!entryTs || !itemStockTs || entryTs >= itemStockTs)) {
+        const qtyVal = (entry && typeof entry === 'object') ? _parseNonNegativeFiniteQty(entry.qty) : _parseNonNegativeFiniteQty(entry);
+        const rawEntryTs = (entry && typeof entry === 'object') ? _parsePositiveTs(entry.updatedAt) : null;
+        const entryTs = rawEntryTs !== null ? rawEntryTs : (fallbackUpdatedAtMs > 0 ? fallbackUpdatedAtMs : 0);
+        const itemStockTs = _parsePositiveTs(m.stockUpdatedAt) || 0;
+        const isTsFresh = itemStockTs === 0 ? true : (entryTs > 0 && entryTs >= itemStockTs);
+        if (qtyVal !== null && isTsFresh) {
           return { ...m, stockQty: qtyVal, stock: qtyVal, ...(entryTs ? { stockUpdatedAt: entryTs } : {}) };
         }
       }
@@ -2398,14 +2480,12 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
   const stockMaskIdSet = new Set();
   const stockMaskPaths = [];
   let acceptedStockKeys = 0;
-  const FORBIDDEN_STOCK_KEYS = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty']);
   const _recordCleanStock = (rawId, rawQty, { isExplicitOverride = false } = {}) => {
     const safeId = String(rawId || '').trim();
-    if (!safeId || FORBIDDEN_STOCK_KEYS.has(safeId) || !/^[A-Za-z0-9_.:-]{1,64}$/.test(safeId)) return false;
+    if (!safeId || FORBIDDEN_STOCK_KEYS.has(safeId) || !VALID_STOCK_KEY_RE.test(safeId)) return false;
     if (!stockMaskIdSet.has(safeId) && acceptedStockKeys >= 100) return false;
-    if (typeof rawQty !== 'number' && (typeof rawQty !== 'string' || rawQty.trim() === '')) return false;
-    const numQty = Number(rawQty);
-    if (Number.isFinite(numQty) && numQty >= 0) {
+    const numQty = _parseNonNegativeFiniteQty(rawQty);
+    if (numQty !== null) {
       if (!stockMaskIdSet.has(safeId)) {
         const seg = _formatFirestoreFieldSegment(safeId);
         stockMaskIdSet.add(safeId);
@@ -2420,37 +2500,73 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     return false;
   };
 
-  const carriedStockLevels = (cachedStore && cachedStore._stockLevels && typeof cachedStore._stockLevels === 'object')
-    ? { ...cachedStore._stockLevels }
-    : {};
+  const carriedStockLevels = Object.create(null);
+  if (cachedStore && cachedStore._stockLevels && typeof cachedStore._stockLevels === 'object') {
+    for (const [ck, cv] of Object.entries(cachedStore._stockLevels)) {
+      if (!FORBIDDEN_STOCK_KEYS.has(ck) && VALID_STOCK_KEY_RE.test(ck)) carriedStockLevels[ck] = cv;
+    }
+  }
+  const deletedStockMaskIdSet = new Set();
+  const deletedStockMaskPaths = [];
+  let deletedCachedStockLevel = false;
 
   if (canEditStock && Array.isArray(payload.menu) && Array.isArray(fieldsToPatch.menu)) {
-    const stockModSet = Array.isArray(payload.stockModifiedIds)
-      ? new Set(payload.stockModifiedIds.map(id => String(id).trim()).filter(Boolean))
-      : null;
     const existingDocStockLevels = existingStockDoc?.fields?.levels ? firestoreValueToJson(existingStockDoc.fields.levels) : null;
     const existingDocItemTs = existingStockDoc?.fields?.itemTimestamps ? firestoreValueToJson(existingStockDoc.fields.itemTimestamps) : null;
     const existingDocUpdatedStr = existingStockDoc?.fields?.updatedAt ? firestoreValueToJson(existingStockDoc.fields.updatedAt) : (existingStockDoc?.updateTime || '');
     const existingDocFallbackTs = existingDocUpdatedStr ? (Date.parse(existingDocUpdatedStr) || 0) : 0;
+    const existingRootMenuList = existingRootFields?.menu ? firestoreValueToJson(existingRootFields.menu) : (Array.isArray(cachedStore?.menu) ? cachedStore.menu : []);
+    const existingTrackedIdSet = new Set(
+      (Array.isArray(existingRootMenuList) ? existingRootMenuList : [])
+        .filter(em => em && em.trackStock === true && em.id !== undefined)
+        .map(em => String(em.id).trim())
+    );
+    const hasStockUpdatePayload = payload.stockUpdates && typeof payload.stockUpdates === 'object' && !Array.isArray(payload.stockUpdates);
+    const hasStockDeltaPayload = payload.stockDeltas && typeof payload.stockDeltas === 'object' && !Array.isArray(payload.stockDeltas);
     for (const m of fieldsToPatch.menu) {
-      if (m && m.trackStock === true && m.id !== undefined) {
-        const idStr = String(m.id).trim();
-        const qty = (m.stockQty !== undefined) ? m.stockQty : m.stock;
-        const numQty = Number(qty);
-        const hasCloudDocLevel = Boolean(existingDocStockLevels && Object.prototype.hasOwnProperty.call(existingDocStockLevels, idStr));
-        const cloudDocQty = hasCloudDocLevel ? Number(existingDocStockLevels[idStr]) : null;
-        const cloudDocTs = Number(existingDocItemTs?.[idStr] || 0) || existingDocFallbackTs;
-        if (hasCloudDocLevel && Number.isFinite(cloudDocQty) && !Object.prototype.hasOwnProperty.call(carriedStockLevels, idStr)) {
+      if (!m || m.id === undefined) continue;
+      const idStr = String(m.id).trim();
+      if (!idStr || FORBIDDEN_STOCK_KEYS.has(idStr) || !VALID_STOCK_KEY_RE.test(idStr)) continue;
+      const hasCloudDocLevel = _hasOwn(existingDocStockLevels, idStr);
+      const hasCloudDocTs = _hasOwn(existingDocItemTs, idStr);
+      if (m.trackStock === true) {
+        const qty = _resolveItemStockQty(m);
+        const cloudDocQty = hasCloudDocLevel ? _parseNonNegativeFiniteQty(existingDocStockLevels[idStr]) : null;
+        const rawCloudTs = hasCloudDocTs ? _parsePositiveTs(existingDocItemTs[idStr]) : null;
+        const cloudDocTs = rawCloudTs !== null ? rawCloudTs : existingDocFallbackTs;
+        if (hasCloudDocLevel && cloudDocQty !== null && !_hasOwn(carriedStockLevels, idStr)) {
           carriedStockLevels[idStr] = { qty: cloudDocQty, updatedAt: cloudDocTs };
         }
-        const cachedStockTs = Number(carriedStockLevels[idStr]?.updatedAt || 0) || 0;
-        const itemTs = Number(m.stockUpdatedAt ?? m.updatedAt ?? 0) || 0;
-        const matchesCloudLevel = Boolean(hasCloudDocLevel && Number.isFinite(cloudDocQty) && Number.isFinite(numQty) && cloudDocQty === numQty);
-        const shouldRecordFromMenu = stockModSet
-          ? (stockModSet.has(idStr) && !matchesCloudLevel)
-          : (!matchesCloudLevel && (!Object.prototype.hasOwnProperty.call(carriedStockLevels, idStr) || (itemTs > 0 && itemTs >= cachedStockTs)));
-        if (shouldRecordFromMenu) {
+        const cachedStockTs = _hasOwn(carriedStockLevels, idStr) ? (_parsePositiveTs(carriedStockLevels[idStr]?.updatedAt) || 0) : 0;
+        const itemTs = _parsePositiveTs(m.stockUpdatedAt ?? m.updatedAt) || 0;
+        const matchesCloudLevel = Boolean(hasCloudDocLevel && cloudDocQty !== null && qty !== null && cloudDocQty === qty);
+        const shouldRecordFromMenu = normalizedStockModSet
+          ? normalizedStockModSet.has(idStr)
+          : (!matchesCloudLevel && (!_hasOwn(carriedStockLevels, idStr) || (itemTs > 0 && itemTs >= cachedStockTs)));
+        if (shouldRecordFromMenu && qty !== null) {
           _recordCleanStock(m.id, qty, { isExplicitOverride: true });
+        }
+      } else if (canDeleteStockLevels) {
+        const isExplicitlyUpdatedHere = Boolean(
+          (hasStockUpdatePayload && _hasOwn(payload.stockUpdates, idStr)) ||
+          (hasStockDeltaPayload && _hasOwn(payload.stockDeltas, idStr))
+        );
+        const explicitDeleteIntent = normalizedStockModSet
+          ? normalizedStockModSet.has(idStr)
+          : (m.trackStock === false && existingTrackedIdSet.has(idStr) && !unchangedMenuIdSet.has(idStr));
+        const allowedToClear = explicitDeleteIntent && !isExplicitlyUpdatedHere;
+        const hadCachedLevel = _hasOwn(carriedStockLevels, idStr);
+        const hadCloudOrTracked = hasCloudDocLevel || hasCloudDocTs || existingTrackedIdSet.has(idStr);
+        if (allowedToClear && (hadCloudOrTracked || hadCachedLevel)) {
+          if (hadCachedLevel) {
+            delete carriedStockLevels[idStr];
+            deletedCachedStockLevel = true;
+          }
+          if ((hasCloudDocLevel || hasCloudDocTs) && !deletedStockMaskIdSet.has(idStr) && deletedStockMaskIdSet.size < 100) {
+            const seg = _formatFirestoreFieldSegment(idStr);
+            deletedStockMaskIdSet.add(idStr);
+            deletedStockMaskPaths.push(`levels.${seg}`, `itemTimestamps.${seg}`);
+          }
         }
       }
     }
@@ -2589,7 +2705,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
         ...(fallbackMenuBase !== undefined
           ? { menu: hasAnyStockLevels ? _overlayStockLevelsOnMenu(fallbackMenuBase, carriedStockLevels, nowStockMs) : fallbackMenuBase }
           : {}),
-        ...(hasAnyStockLevels ? { _stockLevels: carriedStockLevels } : {}),
+        ...(hasAnyStockLevels || deletedStockMaskIdSet.size > 0 || deletedCachedStockLevel ? { _stockLevels: carriedStockLevels } : {}),
         ...(resolvedAuthSecrets ? { _authSecrets: resolvedAuthSecrets } : {}),
         staff: effectiveStaff,
         history: fullMergedHistory,
@@ -2704,7 +2820,7 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
     ...(mergedMenuForState !== undefined
       ? { menu: hasAnyStockLevels ? _overlayStockLevelsOnMenu(mergedMenuForState, carriedStockLevels, nowStockMs) : mergedMenuForState }
       : {}),
-    ...(hasAnyStockLevels ? { _stockLevels: carriedStockLevels } : {}),
+    ...(hasAnyStockLevels || deletedStockMaskIdSet.size > 0 || deletedCachedStockLevel ? { _stockLevels: carriedStockLevels } : {}),
     ...(resolvedAuthSecrets ? { _authSecrets: resolvedAuthSecrets } : {}),
     staff: Array.isArray(effectiveStaff) ? effectiveStaff.map(_stripStaffMemberCredentials) : effectiveStaff,
     history: fullMergedHistory.length > 0 ? fullMergedHistory : (hydratedRootSnapshot.history || []),
@@ -3126,62 +3242,137 @@ export async function syncStoreToFirestoreREST(storeCode, payload = {}, options 
 
   // 7. Sync Lightweight Menu Stock Levels Subcollection (/{collection}/{storeCode}/inventory_stock/levels)
   // Decouples checkout stock deduction from persistMenu() so menuVersion & 9-device menu re-fetches are never triggered!
-  if (acceptedStockKeys > 0) {
+  if (acceptedStockKeys > 0 || deletedStockMaskPaths.length > 0) {
+    const initialCleanLevels = { ...cleanStockLevels };
+    const initialCleanTs = { ...cleanItemTimestamps };
+    const initialDeletedIds = new Set(deletedStockMaskIdSet);
+    const _buildStockPatchChunks = (writeLevels, writeTs, deleteIds, orderIds) => {
+      const baseUrl = `${base}/${collection}/${encodeURIComponent(code)}/inventory_stock/levels`;
+      const ops = [];
+      for (const [id, qty] of Object.entries(writeLevels)) ops.push({ kind: 'set', id, qty, ts: writeTs[id] });
+      for (const id of deleteIds) {
+        if (!_hasOwn(writeLevels, id)) ops.push({ kind: 'del', id });
+      }
+      const chunks = [];
+      let cur = { levels: Object.create(null), itemTimestamps: Object.create(null), maskPaths: [], count: 0 };
+      const flushChunk = () => {
+        if (cur.count > 0) {
+          chunks.push(cur);
+          cur = { levels: Object.create(null), itemTimestamps: Object.create(null), maskPaths: [], count: 0 };
+        }
+      };
+      for (const op of ops) {
+        const seg = _formatFirestoreFieldSegment(op.id);
+        const addPaths = [`levels.${seg}`, `itemTimestamps.${seg}`];
+        const projectedMaskLen = Array.from(new Set([...cur.maskPaths, ...addPaths, ...(orderIds.length > 0 ? ['appliedOrderIds'] : []), 'storeCode', 'updatedAt']))
+          .map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join('&').length;
+        if (cur.count > 0 && (baseUrl.length + projectedMaskLen + 128) > MAX_STOCK_PATCH_URL_LEN) {
+          flushChunk();
+        }
+        cur.maskPaths.push(...addPaths);
+        if (op.kind === 'set') {
+          cur.levels[op.id] = op.qty;
+          cur.itemTimestamps[op.id] = op.ts;
+        }
+        cur.count++;
+      }
+      flushChunk();
+      return { baseUrl, chunks };
+    };
     const _patchStockDocWithCas = async () => {
       let currentDocForCas = existingStockDoc;
+      let activeDeletedIds = new Set(initialDeletedIds);
       for (let attempt = 0; attempt < 3; attempt++) {
-        if (acceptedStockKeys === 0 || Object.keys(cleanStockLevels).length === 0) return;
-        const maskParts = [...stockMaskPaths, ...(appliedStockOrderIds.length > 0 ? ['appliedOrderIds'] : []), 'storeCode', 'updatedAt']
-          .map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`);
-        if (currentDocForCas && typeof currentDocForCas.updateTime === 'string' && currentDocForCas.updateTime.trim()) {
-          maskParts.push(`currentDocument.updateTime=${encodeURIComponent(currentDocForCas.updateTime.trim())}`);
+        const { baseUrl, chunks } = _buildStockPatchChunks(cleanStockLevels, cleanItemTimestamps, activeDeletedIds, appliedStockOrderIds);
+        if (chunks.length === 0) return;
+        let retryNeeded = false;
+        let lastStatus = 0;
+        for (let ci = 0; ci < chunks.length; ci++) {
+          const ch = chunks[ci];
+          const isLastChunk = ci === chunks.length - 1;
+          const maskList = [...ch.maskPaths, ...(isLastChunk && appliedStockOrderIds.length > 0 ? ['appliedOrderIds'] : []), 'storeCode', 'updatedAt'];
+          const maskParts = Array.from(new Set(maskList)).map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`);
+          if (currentDocForCas && typeof currentDocForCas.updateTime === 'string' && currentDocForCas.updateTime.trim()) {
+            maskParts.push(`currentDocument.updateTime=${encodeURIComponent(currentDocForCas.updateTime.trim())}`);
+          }
+          const stockDocUrl = `${baseUrl}?${maskParts.join('&')}`;
+          const stockPatchPayload = {
+            levels: { ...ch.levels },
+            itemTimestamps: { ...ch.itemTimestamps },
+            storeCode: code,
+            updatedAt: timestamp
+          };
+          if (isLastChunk && appliedStockOrderIds.length > 0) {
+            stockPatchPayload.appliedOrderIds = appliedStockOrderIds;
+          }
+          const patchRes = await fetchWithTimeout(stockDocUrl, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fields: jsonToFirestoreFields(stockPatchPayload)
+            })
+          });
+          if (!patchRes || patchRes.ok) {
+            if (patchRes && typeof patchRes.json === 'function') {
+              try {
+                const updatedDoc = await patchRes.json();
+                if (updatedDoc && typeof updatedDoc.updateTime === 'string' && updatedDoc.updateTime.trim()) {
+                  currentDocForCas = updatedDoc;
+                }
+              } catch (_) {}
+            }
+            continue;
+          }
+          lastStatus = Number(patchRes.status || 0);
+          if ((lastStatus === 409 || lastStatus === 412) && attempt < 2) {
+            retryNeeded = true;
+            break;
+          }
+          console.warn(`[SYNC REST] inventory_stock patch notice (${lastStatus})`);
+          return;
         }
-        const stockDocUrl = `${base}/${collection}/${encodeURIComponent(code)}/inventory_stock/levels?${maskParts.join('&')}`;
-        const stockPatchPayload = {
-          levels: { ...cleanStockLevels },
-          itemTimestamps: { ...cleanItemTimestamps },
-          storeCode: code,
-          updatedAt: timestamp
-        };
-        if (appliedStockOrderIds.length > 0) {
-          stockPatchPayload.appliedOrderIds = appliedStockOrderIds;
-        }
-        const patchRes = await fetchWithTimeout(stockDocUrl, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fields: jsonToFirestoreFields(stockPatchPayload)
-          })
-        });
-        if (!patchRes || patchRes.ok) {
+        if (!retryNeeded) {
           // Commit appliedOrderIds to in-memory cache strictly AFTER Firestore PATCH succeeds
           if (appliedStockOrderIds.length > 0 && cachedStore) {
             cachedStore._appliedStockOrderIds = appliedStockOrderIds;
           }
           return;
         }
-        const st = Number(patchRes.status || 0);
-        if ((st === 409 || st === 412) && hasStockDeltas && attempt < 2) {
-          try {
-            const freshRes = await fetchWithTimeout(`${rootUrl}/inventory_stock/levels`);
-            if (freshRes && freshRes.ok && typeof freshRes.json === 'function') {
-              currentDocForCas = await freshRes.json();
-              for (const kDel of Object.keys(cleanStockLevels)) {
-                delete cleanStockLevels[kDel];
+        try {
+          const freshRes = await fetchWithTimeout(`${rootUrl}/inventory_stock/levels`);
+          if (freshRes && freshRes.ok && typeof freshRes.json === 'function') {
+            currentDocForCas = await freshRes.json();
+            for (const kDel of Object.keys(cleanStockLevels)) delete cleanStockLevels[kDel];
+            for (const kTs of Object.keys(cleanItemTimestamps)) delete cleanItemTimestamps[kTs];
+            stockMaskIdSet.clear();
+            stockMaskPaths.length = 0;
+            acceptedStockKeys = 0;
+            // Restore explicit Manager overrides so CAS retry never drops them
+            for (const [kExp, vExp] of Object.entries(initialCleanLevels)) {
+              if (explicitStockOverrideIds.has(kExp)) {
+                cleanStockLevels[kExp] = vExp;
+                cleanItemTimestamps[kExp] = initialCleanTs[kExp];
+                const seg = _formatFirestoreFieldSegment(kExp);
+                stockMaskIdSet.add(kExp);
+                stockMaskPaths.push(`levels.${seg}`, `itemTimestamps.${seg}`);
+                acceptedStockKeys++;
               }
-              for (const kTs of Object.keys(cleanItemTimestamps)) {
-                delete cleanItemTimestamps[kTs];
-              }
-              stockMaskIdSet.clear();
-              stockMaskPaths.length = 0;
-              acceptedStockKeys = 0;
-              // On CAS retry, reconcile strictly against fresh cloud doc (never optimistic cache)
-              _applyStockDeltasAgainstDoc(currentDocForCas, { ignoreAlreadyRecorded: true, includeLocalCache: false });
-              continue;
             }
-          } catch (_) {}
-        }
-        console.warn(`[SYNC REST] inventory_stock patch notice (${st})`);
+            // Recompute active delete IDs against fresh cloud doc (skip anything explicitly written here)
+            const freshLevels = currentDocForCas?.fields?.levels ? firestoreValueToJson(currentDocForCas.fields.levels) : null;
+            const freshTs = currentDocForCas?.fields?.itemTimestamps ? firestoreValueToJson(currentDocForCas.fields.itemTimestamps) : null;
+            activeDeletedIds = new Set();
+            for (const dId of initialDeletedIds) {
+              if (!explicitStockOverrideIds.has(dId) && (_hasOwn(freshLevels, dId) || _hasOwn(freshTs, dId))) {
+                activeDeletedIds.add(dId);
+              }
+            }
+            // Re-apply stockDeltas against fresh cloud doc while preserving explicit overrides
+            _applyStockDeltasAgainstDoc(currentDocForCas, { ignoreAlreadyRecorded: false, includeLocalCache: false });
+            continue;
+          }
+        } catch (_) {}
+        console.warn(`[SYNC REST] inventory_stock patch notice (${lastStatus})`);
         return;
       }
     };
@@ -3620,14 +3811,15 @@ export async function getStoreFromFirestoreREST(storeCode, options = {}) {
           const stockDocUpdatedAtMs = stockDocUpdatedAtStr ? (Date.parse(stockDocUpdatedAtStr) || 0) : 0;
           if (stockLevels && typeof stockLevels === 'object' && !Array.isArray(stockLevels)) {
             parsedMenu = parsedMenu.map(m => {
-              const k = m && m.id !== undefined ? String(m.id) : '';
-              if (k && Object.prototype.hasOwnProperty.call(stockLevels, k)) {
-                const numQty = Number(stockLevels[k]);
-                const perItemTs = (stockItemTimestamps && Number.isFinite(Number(stockItemTimestamps[k])))
-                  ? Number(stockItemTimestamps[k])
-                  : stockDocUpdatedAtMs;
-                const itemStockUpdatedAtMs = Number(m.stockUpdatedAt ?? 0) || 0;
-                if (Number.isFinite(numQty) && numQty >= 0 && (!perItemTs || !itemStockUpdatedAtMs || perItemTs >= itemStockUpdatedAtMs)) {
+              if (!m || m.trackStock !== true || m.id === undefined) return m;
+              const k = String(m.id);
+              if (!FORBIDDEN_STOCK_KEYS.has(k) && _hasOwn(stockLevels, k)) {
+                const numQty = _parseNonNegativeFiniteQty(stockLevels[k]);
+                const rawPerItemTs = _hasOwn(stockItemTimestamps, k) ? _parsePositiveTs(stockItemTimestamps[k]) : null;
+                const perItemTs = rawPerItemTs !== null ? rawPerItemTs : stockDocUpdatedAtMs;
+                const itemStockUpdatedAtMs = _parsePositiveTs(m.stockUpdatedAt) || 0;
+                const isTsFresh = itemStockUpdatedAtMs === 0 ? true : (perItemTs > 0 && perItemTs >= itemStockUpdatedAtMs);
+                if (numQty !== null && isTsFresh) {
                   return { ...m, stockQty: numQty, stock: numQty, ...(perItemTs ? { stockUpdatedAt: perItemTs } : {}) };
                 }
               }
