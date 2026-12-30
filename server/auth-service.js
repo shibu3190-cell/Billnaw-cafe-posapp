@@ -2130,6 +2130,11 @@ export async function sendActualOtpEmail(toEmail, otp, purpose = 'login') {
     return { sent: true, provider: 'test-mock' };
   }
 
+  // Overall wall-clock budget keeps awaited OTP dispatch well under Cloudflare Pages' 28s proxy timeout
+  const OVERALL_EMAIL_DEADLINE_MS = 12000;
+  const deadlineAt = Date.now() + OVERALL_EMAIL_DEADLINE_MS;
+  const remainingMs = () => deadlineAt - Date.now();
+
   const isSignup = purpose === 'signup';
   const actionText = isSignup ? 'verify your new cafe shop profile' : 'sign in to your shop counter';
   const subject = `🔐 Billnaw POS - Your 6-Digit Code is ${otp}`;
@@ -2185,19 +2190,20 @@ export async function sendActualOtpEmail(toEmail, otp, purpose = 'login') {
   const text = `Billnaw POS Verification Code: ${otp}\n\nUse this 6-digit code to ${actionText}.\nThis code expires in 10 minutes.\nNever share this code with anyone.`;
 
   // 1. Resend API support if configured
-  if (CONFIG?.email?.resendApiKey) {
+  if (CONFIG?.email?.resendApiKey && remainingMs() > 500) {
     try {
       const rawCfgFrom = String(CONFIG?.email?.from || '').trim();
       const resendFrom = process.env.SMTP_FROM || process.env.EMAIL_FROM ||
         (rawCfgFrom.includes('@') ? rawCfgFrom : '') ||
         (CONFIG?.email?.user ? `"Billnaw POS" <${CONFIG.email.user}>` : 'Billnaw POS <onboarding@resend.dev>');
+      const resendTimeoutMs = Math.max(1000, Math.min(8000, remainingMs()));
       const res = await fetch('https://api.resend.com/emails', {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${CONFIG.email.resendApiKey}`,
           'Content-Type': 'application/json'
         },
-        signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(8000) : undefined,
+        signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(resendTimeoutMs) : undefined,
         body: JSON.stringify({
           from: resendFrom,
           to: [toEmail],
@@ -2219,31 +2225,51 @@ export async function sendActualOtpEmail(toEmail, otp, purpose = 'login') {
   }
 
   // 2. Nodemailer SMTP support (Gmail, SendGrid, custom SMTP)
-  if (CONFIG?.email?.user && CONFIG?.email?.pass) {
+  if (CONFIG?.email?.user && CONFIG?.email?.pass && remainingMs() > 1000) {
+    let transporter = null;
+    let deadlineTimer = null;
     try {
-      const transporter = nodemailer.createTransport({
+      const smtpBudgetMs = Math.max(1000, remainingMs());
+      transporter = nodemailer.createTransport({
         host: CONFIG.email.host,
         port: CONFIG.email.port,
         secure: CONFIG.email.secure,
-        connectionTimeout: 8000,
-        greetingTimeout: 8000,
-        socketTimeout: 10000,
+        connectionTimeout: Math.min(8000, smtpBudgetMs),
+        greetingTimeout: Math.min(8000, smtpBudgetMs),
+        socketTimeout: Math.min(10000, smtpBudgetMs),
+        dnsTimeout: Math.min(4000, smtpBudgetMs),
         auth: {
           user: CONFIG.email.user,
           pass: CONFIG.email.pass
         }
       });
-      await transporter.sendMail({
-        from: CONFIG.email.from,
-        to: toEmail,
-        subject,
-        text,
-        html
-      });
+      await Promise.race([
+        transporter.sendMail({
+          from: CONFIG.email.from,
+          to: toEmail,
+          subject,
+          text,
+          html
+        }),
+        new Promise((_, reject) => {
+          deadlineTimer = setTimeout(() => {
+            if (transporter && typeof transporter.close === 'function') {
+              try { transporter.close(); } catch (_) {}
+            }
+            reject(new Error('SMTP wall-clock deadline exceeded'));
+          }, smtpBudgetMs);
+          if (deadlineTimer && typeof deadlineTimer.unref === 'function') deadlineTimer.unref();
+        })
+      ]);
       console.log(`[AUTH OTP] 🚀 Real email successfully delivered via SMTP (${CONFIG.email.host}) to ${toEmail}`);
       return { sent: true, provider: 'smtp' };
     } catch (err) {
       console.warn(`[AUTH OTP] SMTP send error to ${toEmail}:`, err.message);
+    } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      if (transporter && typeof transporter.close === 'function') {
+        try { transporter.close(); } catch (_) {}
+      }
     }
   }
 
@@ -4007,7 +4033,14 @@ async function patchFirestoreOtpDoc(docPath, fieldsObj, queryParams = '') {
       ...(controller ? { signal: controller.signal } : {})
     });
     if (!res) return { ok: false, status: 503 };
-    return { ok: res.ok, status: res.status };
+    let updateTime = null;
+    if (res.ok && typeof res.json === 'function') {
+      try {
+        const doc = await res.json();
+        updateTime = doc?.updateTime || null;
+      } catch (_) {}
+    }
+    return { ok: res.ok, status: res.status, updateTime };
   } catch (err) {
     return { ok: false, status: 503, message: err?.message || 'Firestore OTP write error' };
   } finally {
@@ -4092,6 +4125,7 @@ export async function sendOtpAsync(email, purpose = 'login', options = {}) {
     updatedAt: now
   };
 
+  let initialWriteUpdateTime = null;
   if (shouldUseFirestore) {
     const fsWritePayload = {
       emailHash,
@@ -4115,14 +4149,46 @@ export async function sendOtpAsync(email, purpose = 'login', options = {}) {
         data: { success: false, error: 'Failed to persist verification code. Please try again.' }
       };
     }
+    initialWriteUpdateTime = writeRes.updateTime || null;
   }
 
   otpStore.set(normalizedEmail, record);
 
+  // Await email dispatch before returning HTTP 200 so serverless/Cloud Run does not throttle CPU mid-TLS handshake
   const hasLiveEmailCredentials = Boolean((CONFIG?.email?.user && CONFIG?.email?.pass) || CONFIG?.email?.resendApiKey);
-  sendActualOtpEmail(normalizedEmail, otp, purpose).catch(err => {
-    console.warn(`[AUTH OTP] Async dispatch error for ${normalizedEmail}:`, err.message);
-  });
+  let delivery = { sent: false, devMock: !hasLiveEmailCredentials };
+  try {
+    delivery = await sendActualOtpEmail(normalizedEmail, otp, purpose);
+  } catch (err) {
+    console.warn(`[AUTH OTP] Dispatch error for ${normalizedEmail}:`, err.message);
+    delivery = { sent: false, error: err?.message || 'Email dispatch error' };
+  }
+
+  if (hasLiveEmailCredentials && delivery?.sent !== true) {
+    const retryAfter = 5;
+    const failedAt = Date.now();
+    const retryAt = Math.min(resendAvailableAt, failedAt + (retryAfter * 1000));
+    const currentMem = otpStore.get(normalizedEmail);
+    if (currentMem && currentMem.generation === generation) {
+      otpStore.set(normalizedEmail, { ...currentMem, resendAvailableAt: retryAt, updatedAt: failedAt });
+    }
+    if (shouldUseFirestore && initialWriteUpdateTime) {
+      const casMask = `updateMask.fieldPaths=resendAvailableAt&updateMask.fieldPaths=updatedAt&currentDocument.updateTime=${encodeURIComponent(initialWriteUpdateTime)}`;
+      await patchFirestoreOtpDoc(
+        getOtpDocPath(normalizedEmail),
+        { resendAvailableAt: retryAt, updatedAt: failedAt },
+        casMask
+      ).catch(() => null);
+    }
+    return {
+      status: 502,
+      data: {
+        success: false,
+        error: 'Unable to send verification email right now. Please try again in a few seconds.',
+        retryAfter
+      }
+    };
+  }
 
   const isTestOrAudit = !isProductionRuntime() && (
     normalizedEmail.includes('selftest') ||
