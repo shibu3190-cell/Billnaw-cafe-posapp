@@ -273,6 +273,9 @@ async function initFirebaseFromBackend() {
         }
         _isTransitioningStaffFirebaseAuth = true;
         try {
+            if (typeof window !== 'undefined' && typeof window.detachFirestoreListener === 'function') {
+                try { window.detachFirestoreListener(); } catch (_) {}
+            }
             if (typeof window !== 'undefined' && window._staffTokenInFlightPromise) {
                 await Promise.resolve(window._staffTokenInFlightPromise).catch(() => null);
             }
@@ -289,6 +292,9 @@ async function initFirebaseFromBackend() {
         clearFirebaseTokenRefreshTimer();
         _isTransitioningStaffFirebaseAuth = true;
         try {
+            if (typeof window !== 'undefined' && typeof window.detachFirestoreListener === 'function') {
+                try { window.detachFirestoreListener(); } catch (_) {}
+            }
             if (auth && auth.currentUser && typeof signOut === 'function') {
                 await signOut(auth).catch(() => {});
             }

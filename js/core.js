@@ -4421,8 +4421,13 @@ let firestoreDevicesUnsubscribe = null;
 let firestoreSessionsUnsubscribe = null;
 let firestoreStaffUnsubscribe = null;
 
+function _isFirebaseAuthReadyForListeners() {
+    return !(typeof window !== 'undefined' && window.auth && !window.auth.currentUser);
+}
+
 function subscribeDevicesCloudListener(targetStoreCode = null) {
     if (!window.firestoreDB || !window.firestoreCollection || !window.firestoreOnSnapshot) return null;
+    if (!_isFirebaseAuthReadyForListeners()) return null;
     if (firestoreDevicesUnsubscribe) {
         try { firestoreDevicesUnsubscribe(); } catch (e) {}
         firestoreDevicesUnsubscribe = null;
@@ -4551,6 +4556,7 @@ window.subscribeDevicesCloudListener = subscribeDevicesCloudListener;
 
 function subscribeSessionsCloudListener(targetStoreCode = null) {
     if (!window.firestoreDB || !window.firestoreCollection || !window.firestoreOnSnapshot) return null;
+    if (!_isFirebaseAuthReadyForListeners()) return null;
     if (firestoreSessionsUnsubscribe) {
         try { firestoreSessionsUnsubscribe(); } catch (e) {}
         firestoreSessionsUnsubscribe = null;
@@ -4630,6 +4636,7 @@ window.subscribeSessionsCloudListener = subscribeSessionsCloudListener;
 
 function subscribeStaffCloudListener(targetStoreCode = null) {
     if (!window.firestoreDB || !window.firestoreCollection || !window.firestoreOnSnapshot) return null;
+    if (!_isFirebaseAuthReadyForListeners()) return null;
     if (firestoreStaffUnsubscribe) {
         try { firestoreStaffUnsubscribe(); } catch (e) {}
         firestoreStaffUnsubscribe = null;
@@ -5782,6 +5789,7 @@ function attachFirestoreListener(targetStoreCode = null) {
     const needsRootStoreDoc = isBillingRole || isKdsStation;
 
     // Guard against rapid duplicate listener thrashing on the exact same store & role configuration
+    const canStoreData = (typeof canAccessStoreData !== 'function') || canAccessStoreData();
     const roleStateUnchanged = (lastSubscribedStoreCode === activeStoreCode && 
                                 lastSubscribedWasBillingRole === isBillingRole && 
                                 lastSubscribedWasRootDoc === needsRootStoreDoc &&
@@ -5789,6 +5797,8 @@ function attachFirestoreListener(targetStoreCode = null) {
                                 (isKdsStation || !window.firestoreCollection || Boolean(firestoreTablesUnsubscribe)) &&
                                 (isKdsStation || !window.firestoreDoc || Boolean(firestoreMenuMetaUnsubscribe)) &&
                                 (isKdsStation || !window.firestoreDoc || Boolean(firestoreInventoryStockUnsubscribe)) &&
+                                (!canStoreData || !window.firestoreCollection || Boolean(firestoreSessionsUnsubscribe)) &&
+                                (!canStoreData || !window.firestoreCollection || Boolean(firestoreStaffUnsubscribe)) &&
                                 (!needsRootStoreDoc || firestoreUnsubscribe));
 
     if (roleStateUnchanged) {
@@ -5797,6 +5807,17 @@ function attachFirestoreListener(targetStoreCode = null) {
 
     if (!window.firestoreDB || !window.firestoreDoc || !window.firestoreOnSnapshot) {
         setCloudSyncStatus('offline', 'Offline (Local)');
+        return;
+    }
+
+    // Avoid attaching tenant listeners before Firebase Auth hydrates (prevents permission-denied warnings
+    // on initial boot & staff switch). onAuthStateChanged() calls attachFirestoreListener() once signed in.
+    if (!_isFirebaseAuthReadyForListeners()) {
+        if (isTerminalCurrentlyLocked) {
+            setCloudSyncStatus('offline', 'PIN Locked');
+        } else {
+            setCloudSyncStatus('syncing', 'Authenticating Cloud...');
+        }
         return;
     }
 
