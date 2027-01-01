@@ -406,6 +406,27 @@ async function runTest(name, fn) {
     global.fetch = async (url, init = {}) => {
       const u = String(url);
       if (!init.method || init.method === 'GET') {
+        if (u.includes('/tables?') || u.endsWith('/tables')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              documents: [
+                { name: `projects/p/databases/d/documents/shops/${storeCode}/tables/1`, fields: { status: { stringValue: 'empty' }, items: { arrayValue: {} } } },
+                {
+                  name: `projects/p/databases/d/documents/shops/${storeCode}/tables/4`,
+                  fields: {
+                    status: { stringValue: 'empty' },
+                    clearedAt: { integerValue: String(clearedTs) },
+                    updatedAt: { integerValue: String(clearedTs) },
+                    items: { arrayValue: {} }
+                  }
+                }
+              ]
+            }),
+            text: async () => ''
+          };
+        }
         return {
           ok: true,
           status: 200,

@@ -137,17 +137,31 @@ function extractBlock(src, startMarker, endMarker) {
       const authPatchSecret = calls.filter(c => c.method === 'PATCH' && c.url.includes('/private/auth_secrets'));
       assert.strictEqual(authPatchSecret.length, 1, 'Changed adminPinHash MUST trigger PATCH /private/auth_secrets');
 
-      // 1d: KOT-only payload without ownerEmail must STILL fetch masked kots and merge with existingCloudKots
+      // 1d: KOT-only payload without ownerEmail does 0 root GET/PATCH in Phase 3A (writes /kots/{kotId}),
+      // and under rollback flag BILLNAW_KEEP_ROOT_DUPLICATION=true fetches masked kots and merges with existingCloudKots
       calls.length = 0;
       await syncStoreToFirestoreREST(storeCode, {
         kots: [{ kot_id: 'KOT_LOCAL_2', status: 'PENDING', updatedAt: 6000 }]
       });
-      const kotRootGet = calls.find(c => c.method === 'GET' && c.url.includes(`/shops/${storeCode}`));
-      assert.ok(kotRootGet && kotRootGet.url.includes('mask.fieldPaths=kots'), `KOT-only sync must fetch masked kots, got ${kotRootGet?.url}`);
-      const kotRootPatch = calls.find(c => c.method === 'PATCH' && c.url.includes(`/shops/${storeCode}?`));
-      assert.ok(kotRootPatch, 'Expected root PATCH with merged kots');
-      const patchedKots = kotRootPatch.body.fields.kots.arrayValue.values.map(v => v.mapValue.fields.kot_id.stringValue);
-      assert.ok(patchedKots.includes('KOT_CLOUD_1') && patchedKots.includes('KOT_LOCAL_2'), `Merged kots must keep both cloud and local KOTs, got ${JSON.stringify(patchedKots)}`);
+      assert.strictEqual(calls.some(c => c.method === 'PATCH' && c.url.includes(`/shops/${storeCode}/kots/KOT_LOCAL_2`)), true, 'Phase 3A KOT-only sync must PATCH /kots/KOT_LOCAL_2');
+      assert.strictEqual(calls.some(c => c.method === 'PATCH' && c.url.includes(`/shops/${storeCode}?`)), false, 'Phase 3A KOT-only sync must do 0 root PATCHes');
+
+      const prevKeepKot = process.env.BILLNAW_KEEP_ROOT_DUPLICATION;
+      process.env.BILLNAW_KEEP_ROOT_DUPLICATION = 'true';
+      calls.length = 0;
+      try {
+        await syncStoreToFirestoreREST(storeCode, {
+          kots: [{ kot_id: 'KOT_LOCAL_2', status: 'PENDING', updatedAt: 6000 }]
+        });
+        const kotRootGet = calls.find(c => c.method === 'GET' && c.url.includes(`/shops/${storeCode}`));
+        assert.ok(kotRootGet && kotRootGet.url.includes('mask.fieldPaths=kots'), `Rollback KOT-only sync must fetch masked kots, got ${kotRootGet?.url}`);
+        const kotRootPatch = calls.find(c => c.method === 'PATCH' && c.url.includes(`/shops/${storeCode}?`));
+        assert.ok(kotRootPatch, 'Expected root PATCH with merged kots under rollback');
+        const patchedKots = kotRootPatch.body.fields.kots.arrayValue.values.map(v => v.mapValue.fields.kot_id.stringValue);
+        assert.ok(patchedKots.includes('KOT_CLOUD_1') && patchedKots.includes('KOT_LOCAL_2'), `Merged kots must keep both cloud and local KOTs, got ${JSON.stringify(patchedKots)}`);
+      } finally {
+        if (prevKeepKot === undefined) delete process.env.BILLNAW_KEEP_ROOT_DUPLICATION; else process.env.BILLNAW_KEEP_ROOT_DUPLICATION = prevKeepKot;
+      }
 
       // 1e: Pure stockUpdates payload (no root domain fields) must SKIP no-op root doc PATCH (0 root write units / 0 root fan-out)
       calls.length = 0;
@@ -376,6 +390,25 @@ function extractBlock(src, startMarker, endMarker) {
       const u = String(url);
       const method = String(opts.method || 'GET').toUpperCase();
       calls.push({ url: u, method });
+      if (method === 'GET' && u.includes(`/shops/${storeCode}/tables?`)) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            documents: Object.entries(existingTables).map(([id, tbl]) => ({
+              name: `projects/p/databases/d/documents/shops/${storeCode}/tables/${id}`,
+              fields: jsonToFirestoreFields(tbl)
+            }))
+          })
+        };
+      }
+      if (method === 'GET' && u.includes(`/shops/${storeCode}/tables/`)) {
+        const tId = u.split('/tables/')[1].split('?')[0];
+        if (existingTables[tId]) {
+          return { ok: true, status: 200, json: async () => ({ fields: jsonToFirestoreFields(existingTables[tId]) }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      }
       if (method === 'GET' && u.includes(`/shops/${storeCode}`) && !u.includes('/tables/')) {
         return {
           ok: true,

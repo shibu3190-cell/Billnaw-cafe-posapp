@@ -352,14 +352,17 @@ export async function persistSubscriptionToFirestore(shopId, subscription) {
   }).then(r => r.ok).catch(() => false);
 
   if (shopsOk) {
+    const bumpTs = Date.now();
     // Keep warm/persistent store cache authoritative immediately so >10-terminal forceRate throttling never serves stale ACTIVE status
     await saveStoreStateToPersistentCache(cleanShopId, {
       subscription,
-      updatedAt: subscription?.updatedAt || new Date().toISOString()
+      updatedAt: subscription?.updatedAt || new Date().toISOString(),
+      _liveMetaVersion: bumpTs,
+      _liveMetaVersions: { subVersion: bumpTs }
     }).catch((err) => {
       console.warn('[SUBSCRIPTION SERVICE] Cache update warning:', err?.message || err);
     });
-    const metaRes = await patchLiveMetaVersionDoc(cleanShopId, ['subVersion']).catch((err) => {
+    const metaRes = await patchLiveMetaVersionDoc(cleanShopId, ['subVersion'], bumpTs).catch((err) => {
       console.warn('[SUBSCRIPTION SERVICE] settings/live_meta.subVersion bump warning:', err?.message || err);
       return { success: false };
     });

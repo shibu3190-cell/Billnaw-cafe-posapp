@@ -408,9 +408,10 @@ async function runTests() {
       const patchedProfileVer = Number(rootPatchA?.body?.fields?.profile?.mapValue?.fields?.menuVersion?.integerValue || 0);
       assert.ok(patchedProfileVer >= 1795339807140, `Expected profile.menuVersion converged to >= 1795339807140, got ${patchedProfileVer}`);
 
-      // Verify root history normalized missing status to 'PAID'
-      const patchedHistoryItem = rootPatchA?.body?.fields?.history?.arrayValue?.values?.[0]?.mapValue?.fields;
-      assert.strictEqual(patchedHistoryItem?.status?.stringValue, 'PAID', `Expected root history entry status normalized to 'PAID', got ${patchedHistoryItem?.status?.stringValue}`);
+      // Verify invoice subdoc normalized missing status to 'PAID' (and Phase 3A keeps root doc free of history duplication)
+      const invPatchA = patches.find(p => p.url.includes('/invoices/ORD_1079'));
+      const patchedHistoryItem = invPatchA?.body?.fields || rootPatchA?.body?.fields?.history?.arrayValue?.values?.[0]?.mapValue?.fields;
+      assert.strictEqual(patchedHistoryItem?.status?.stringValue, 'PAID', `Expected invoice history entry status normalized to 'PAID', got ${patchedHistoryItem?.status?.stringValue}`);
       console.log('  PASS (Case A): 0 redundant staff/menu_meta/inventory_stock writes; profile.menuVersion & history.status converged.');
 
       // Case B: Actual delta — change ONLY 1 staff name, add 1 menu item (version bump), change stock 5 -> 8

@@ -5636,6 +5636,7 @@ window.subscribeKotsCloudListener = subscribeKotsCloudListener;
 
 let firestoreLiveMetaUnsubscribe = null;
 let _lastSeenLiveMetaVersions = {};
+let _selfBumpedLiveMetaVersions = {};
 let _liveMetaSyncTimer = null;
 let _pendingLiveMetaRefreshOpts = null;
 
@@ -5694,13 +5695,27 @@ function subscribeLiveMetaListener(targetStoreCode = null) {
 
             let shouldSync = false;
             let didVoidBump = false;
+            let maxBumpedMetaVersion = 0;
             const updatedBaseline = { ...prev };
+            const selfBumped = (typeof _selfBumpedLiveMetaVersions !== 'undefined' && _selfBumpedLiveMetaVersions[normKey])
+                ? _selfBumpedLiveMetaVersions[normKey]
+                : null;
             for (const k of watchedKeys) {
-                if (nextState[k] > Number(prev[k] || 0)) {
+                const nextVal = nextState[k];
+                if (nextVal > Number(prev[k] || 0)) {
+                    // Exact-match self-echo suppression: skip redundant REST pull for our own mutation
+                    // while NEVER suppressing subVersion (always enforce instant lock/plan updates)
+                    // and NEVER suppressing a strictly newer peer bump (nextVal > selfTs).
+                    const selfTs = (k !== 'subVersion' && selfBumped) ? Number(selfBumped[k] || 0) : 0;
+                    if (selfTs > 0 && nextVal === selfTs) {
+                        updatedBaseline[k] = nextVal;
+                        continue;
+                    }
                     shouldSync = true;
+                    if (nextVal > maxBumpedMetaVersion) maxBumpedMetaVersion = nextVal;
                     if (k === 'voidVersion') didVoidBump = true;
                 }
-                updatedBaseline[k] = nextState[k];
+                updatedBaseline[k] = nextVal;
             }
             _lastSeenLiveMetaVersions[normKey] = updatedBaseline;
             if (!shouldSync) return;
@@ -5710,24 +5725,29 @@ function subscribeLiveMetaListener(targetStoreCode = null) {
                 _liveMetaSyncTimer = null;
             }
             const refreshOpts = {
-                forceFull: true,
+                bypassRealtimeSkip: true,
                 preferRest: true,
+                ...(maxBumpedMetaVersion > 0 ? { metaVersion: maxBumpedMetaVersion } : {}),
                 ...(didVoidBump ? { hydrateInvoices: true } : {})
             };
+            const jitterMs = 300 + Math.floor(Math.random() * 500);
             _liveMetaSyncTimer = setTimeout(() => {
                 _liveMetaSyncTimer = null;
                 if (typeof _isBgSyncRunning !== 'undefined' && _isBgSyncRunning) {
+                    const prevPending = _pendingLiveMetaRefreshOpts || {};
+                    const mergedMetaVer = Math.max(Number(prevPending.metaVersion || 0), Number(refreshOpts.metaVersion || 0));
                     _pendingLiveMetaRefreshOpts = {
-                        ...(_pendingLiveMetaRefreshOpts || {}),
+                        ...prevPending,
                         ...refreshOpts,
-                        hydrateInvoices: Boolean(_pendingLiveMetaRefreshOpts?.hydrateInvoices || refreshOpts.hydrateInvoices)
+                        ...(mergedMetaVer > 0 ? { metaVersion: mergedMetaVer } : {}),
+                        hydrateInvoices: Boolean(prevPending.hydrateInvoices || refreshOpts.hydrateInvoices)
                     };
                     return;
                 }
                 if (typeof runBackgroundHealthCheck === 'function') {
                     runBackgroundHealthCheck(true, refreshOpts);
                 }
-            }, 400);
+            }, jitterMs);
         }, (err) => {
             console.debug('[Firestore] live_meta listener notice:', err?.message || err);
             firestoreLiveMetaUnsubscribe = null;
@@ -6298,6 +6318,9 @@ function detachFirestoreListener() {
     }
     if (typeof _lastSeenLiveMetaVersions !== 'undefined') {
         _lastSeenLiveMetaVersions = {};
+    }
+    if (typeof _selfBumpedLiveMetaVersions !== 'undefined') {
+        _selfBumpedLiveMetaVersions = {};
     }
     if (typeof _pendingLiveMetaRefreshOpts !== 'undefined') {
         _pendingLiveMetaRefreshOpts = null;
@@ -7335,6 +7358,19 @@ async function dispatchBackendStoreSync(partialPayload = {}, immediate = false, 
                 }
                 if (typeof window !== 'undefined') {
                     window._cloudQuotaFallbackActive = Boolean(respJson && respJson.quotaFallback === true);
+                }
+                if (respJson && respJson.liveMetaVersions && typeof respJson.liveMetaVersions === 'object' && typeof _selfBumpedLiveMetaVersions !== 'undefined') {
+                    const ALLOWED_CLIENT_SELF_META_KEYS = new Set(['profileVersion', 'customersVersion', 'khataVersion', 'expensesVersion', 'voidVersion']);
+                    const prevSelf = _selfBumpedLiveMetaVersions[normTargetKey] || {};
+                    const nextSelf = { ...prevSelf };
+                    for (const [mk, mv] of Object.entries(respJson.liveMetaVersions)) {
+                        if (!ALLOWED_CLIENT_SELF_META_KEYS.has(mk)) continue;
+                        const numMv = Number(mv || 0);
+                        if (Number.isFinite(numMv) && numMv > Number(nextSelf[mk] || 0)) {
+                            nextSelf[mk] = numMv;
+                        }
+                    }
+                    _selfBumpedLiveMetaVersions[normTargetKey] = nextSelf;
                 }
                 lastCloudSyncTime = Date.now();
                 setCloudSyncStatus('synced', 'Real-Time Synced');
@@ -9067,6 +9103,16 @@ async function persistHistoryFirebase(newOrder = null, options = {}) {
                             try { voidJson = await voidRes.json(); } catch (_) {}
                         }
                         syncOk = Boolean(voidRes.ok && (!voidJson || voidJson.success !== false));
+                        if (syncOk && voidJson && voidJson.liveMetaVersions && typeof voidJson.liveMetaVersions === 'object' && typeof _selfBumpedLiveMetaVersions !== 'undefined') {
+                            const normVoidKey = String(voidStoreCode).trim().toUpperCase();
+                            const prevSelfV = _selfBumpedLiveMetaVersions[normVoidKey] || {};
+                            const nextSelfV = { ...prevSelfV };
+                            const voidVerNum = Number(voidJson.liveMetaVersions.voidVersion || 0);
+                            if (Number.isFinite(voidVerNum) && voidVerNum > Number(nextSelfV.voidVersion || 0)) {
+                                nextSelfV.voidVersion = voidVerNum;
+                                _selfBumpedLiveMetaVersions[normVoidKey] = nextSelfV;
+                            }
+                        }
                     }
                 }
             } catch (_) {}
@@ -9882,7 +9928,7 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
         const isQuotaFallbackActive = Boolean(typeof window !== 'undefined' && window._cloudQuotaFallbackActive === true);
         const hasHealthyRealtimeListeners = Boolean(
             !isQuotaFallbackActive &&
-            (!options || !options.forceFull) &&
+            (!options || (!options.forceFull && !options.bypassRealtimeSkip)) &&
             (typeof firestoreUnsubscribe === 'function' || _areStationRealtimeListenersHealthy()) &&
             (typeof _hasPendingOfflineQueueForBgSync !== 'function' || !_hasPendingOfflineQueueForBgSync()) &&
             window.firestoreDB && window.auth && window.auth.currentUser
@@ -9929,12 +9975,16 @@ async function runBackgroundHealthCheck(silent = true, options = {}) {
         if (!data) {
             let syncTimeoutId = null;
             try {
-                const knownUpdatedAt = (!options || !options.forceFull) ? _lastCloudStoreUpdatedAtByStore[normStoreKey] : null;
+                const knownUpdatedAt = (!options || (!options.forceFull && !options.bypassRealtimeSkip)) ? _lastCloudStoreUpdatedAtByStore[normStoreKey] : null;
                 let syncUrl = '/api/sync/store-data?storeCode=' + encodeURIComponent(storeCode);
                 if (options && options.forceFull) {
                     syncUrl += '&force=1';
                 } else if (knownUpdatedAt) {
                     syncUrl += '&since=' + encodeURIComponent(knownUpdatedAt);
+                }
+                const metaVerNum = Number(options && options.metaVersion || 0);
+                if (Number.isFinite(metaVerNum) && metaVerNum > 0) {
+                    syncUrl += '&metaVersion=' + encodeURIComponent(String(Math.floor(metaVerNum)));
                 }
                 if (options && options.hydrateInvoices === true) {
                     syncUrl += '&hydrateInvoices=1';

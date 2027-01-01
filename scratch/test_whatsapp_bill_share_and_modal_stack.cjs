@@ -411,20 +411,36 @@ async function run() {
     };
 
     const origFetch = global.fetch;
+    let storedInvoice = { ...baseOrder };
+    let lastPatchedInvoice = null;
     try {
       global.fetch = async (url, opts = {}) => {
-        const method = opts.method || 'GET';
+        const u = String(url);
+        const method = String(opts.method || 'GET').toUpperCase();
+        if (method === 'GET' && u.includes('/invoices/3001')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ fields: syncService.jsonToFirestoreFields(storedInvoice) }),
+            text: async () => ''
+          };
+        }
         if (method === 'GET') {
           return {
             ok: true,
             status: 200,
-            json: async () => ({ fields: syncService.jsonToFirestoreFields({ history: [baseOrder] }) }),
+            json: async () => ({ fields: syncService.jsonToFirestoreFields({ history: [storedInvoice] }) }),
             text: async () => ''
           };
         }
         if (method === 'PATCH' && opts.body) {
           const parsed = JSON.parse(opts.body);
-          if (parsed.fields?.history) {
+          if (u.includes('/invoices/3001') && parsed.fields) {
+            const patchObj = syncService.firestoreValueToJson({ mapValue: { fields: parsed.fields } });
+            // Simulate Firestore updateMask merge so financial fields remain untouched when only WA fields are masked
+            storedInvoice = { ...storedInvoice, ...patchObj };
+            lastPatchedInvoice = { ...storedInvoice };
+          } else if (parsed.fields?.history) {
             lastPatchedHistory = syncService.firestoreValueToJson(parsed.fields.history);
           }
         }
@@ -445,11 +461,12 @@ async function run() {
       });
 
       assert.strictEqual(res.success, true, 'Safe WhatsApp metadata attach by Cashier must succeed');
-      assert.ok(Array.isArray(lastPatchedHistory) && lastPatchedHistory.length === 1);
-      assert.strictEqual(lastPatchedHistory[0].amount, 250, 'Financial amount MUST remain immutable for Cashier');
-      assert.strictEqual(lastPatchedHistory[0].customerPhone, '919876543210', 'Validated customerPhone MUST persist for Cashier');
-      assert.strictEqual(lastPatchedHistory[0].whatsappSharedAt, 5000, 'whatsappSharedAt MUST persist');
-      assert.strictEqual(lastPatchedHistory[0].whatsappShareCount, 1, 'whatsappShareCount MUST persist');
+      const targetOrder = lastPatchedInvoice || (Array.isArray(lastPatchedHistory) ? lastPatchedHistory[0] : null);
+      assert.ok(targetOrder, 'Updated invoice must be persisted');
+      assert.strictEqual(targetOrder.amount, 250, 'Financial amount MUST remain immutable for Cashier');
+      assert.strictEqual(targetOrder.customerPhone, '919876543210', 'Validated customerPhone MUST persist for Cashier');
+      assert.strictEqual(targetOrder.whatsappSharedAt, 5000, 'whatsappSharedAt MUST persist');
+      assert.strictEqual(targetOrder.whatsappShareCount, 1, 'whatsappShareCount MUST persist');
 
       // Stale phone overwrite attempt by Cashier must NOT overwrite existing customerPhone
       const resOverwrite = await syncService.syncStoreToFirestoreREST('SHOP_WA_RBAC_TEST', {
@@ -463,7 +480,8 @@ async function run() {
         }]
       });
       assert.strictEqual(resOverwrite.success, true);
-      assert.strictEqual(lastPatchedHistory[0].customerPhone, '919876543210', 'Stale phone MUST NOT overwrite newer customerPhone');
+      const afterOrder = lastPatchedInvoice || (Array.isArray(lastPatchedHistory) ? lastPatchedHistory[0] : null);
+      assert.strictEqual(afterOrder.customerPhone, '919876543210', 'Stale phone MUST NOT overwrite newer customerPhone');
     } finally {
       global.fetch = origFetch;
     }

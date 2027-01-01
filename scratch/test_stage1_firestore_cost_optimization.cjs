@@ -124,6 +124,30 @@ async function runTests() {
       const urlStr = String(url || '');
       const method = (init.method || 'GET').toUpperCase();
       if (urlStr.includes('firestore.googleapis.com')) {
+        if (method === 'POST' && urlStr.includes(`/shops/${coldShop}:runQuery`)) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => existing50.map(inv => ({
+              document: {
+                name: `projects/p/databases/d/documents/shops/${coldShop}/invoices/${inv.id}`,
+                fields: syncService.jsonToFirestoreFields(inv)
+              }
+            }))
+          };
+        }
+        if (method === 'GET' && urlStr.includes(`/shops/${coldShop}/invoices`)) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              documents: existing50.map(inv => ({
+                name: `projects/p/databases/d/documents/shops/${coldShop}/invoices/${inv.id}`,
+                fields: syncService.jsonToFirestoreFields(inv)
+              }))
+            })
+          };
+        }
         if (method === 'GET' && urlStr.endsWith(`/shops/${coldShop}`)) {
           return {
             ok: true,

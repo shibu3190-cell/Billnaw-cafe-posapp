@@ -163,20 +163,26 @@ async function test(name, fn) {
         }
         return { ok: true, status: 200, json: async () => ({}) };
       };
-      const res = await syncMod.syncStoreToFirestoreREST('SHOP-P1-DOTMASK', {
-        tables: { '1': { status: 'occupied', items: [{ id: 'a', qty: 3 }], updatedAt: 2000 } },
-        kots: [{ kot_id: 'K_DOT_1', status: 'PENDING', updatedAt: 2000 }]
-      });
-      assert.strictEqual(res.success, true);
-      const expectedEncoded = encodeURIComponent('tables.`1`');
-      assert.ok(
-        patchUrl.includes(`updateMask.fieldPaths=${expectedEncoded}`),
-        `Expected backtick-quoted Firestore DocumentMask updateMask.fieldPaths=${expectedEncoded}, got: ${patchUrl}`
-      );
-      assert.ok(
-        !patchUrl.includes('updateMask.fieldPaths=tables&') && !patchUrl.endsWith('updateMask.fieldPaths=tables'),
-        `Must NOT overwrite entire tables map when only Table 1 changed: ${patchUrl}`
-      );
+      const prevKeep = process.env.BILLNAW_KEEP_ROOT_DUPLICATION;
+      process.env.BILLNAW_KEEP_ROOT_DUPLICATION = 'true';
+      try {
+        const res = await syncMod.syncStoreToFirestoreREST('SHOP-P1-DOTMASK', {
+          tables: { '1': { status: 'occupied', items: [{ id: 'a', qty: 3 }], updatedAt: 2000 } },
+          kots: [{ kot_id: 'K_DOT_1', status: 'PENDING', updatedAt: 2000 }]
+        });
+        assert.strictEqual(res.success, true);
+        const expectedEncoded = encodeURIComponent('tables.`1`');
+        assert.ok(
+          patchUrl.includes(`updateMask.fieldPaths=${expectedEncoded}`),
+          `Expected backtick-quoted Firestore DocumentMask updateMask.fieldPaths=${expectedEncoded}, got: ${patchUrl}`
+        );
+        assert.ok(
+          !patchUrl.includes('updateMask.fieldPaths=tables&') && !patchUrl.endsWith('updateMask.fieldPaths=tables'),
+          `Must NOT overwrite entire tables map when only Table 1 changed: ${patchUrl}`
+        );
+      } finally {
+        if (prevKeep === undefined) delete process.env.BILLNAW_KEEP_ROOT_DUPLICATION; else process.env.BILLNAW_KEEP_ROOT_DUPLICATION = prevKeep;
+      }
     } finally {
       global.fetch = origFetch;
     }

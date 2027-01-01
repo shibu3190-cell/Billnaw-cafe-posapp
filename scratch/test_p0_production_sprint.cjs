@@ -69,9 +69,19 @@ async function test(name, fn) {
     };
 
     try {
+      const collisionStore = `SHOP_TEST_P0_COLLISION_${Date.now()}`;
+      const patchedInvoiceIds = [];
+      const { getStoreStateFromPersistentCache, jsonToFirestoreFields } = await import('file://' + path.join(ROOT, 'server/sync-service.js').replace(/\\/g, '/'));
       global.fetch = async (url, opts = {}) => {
         const u = String(url);
-        if ((!opts.method || opts.method === 'GET') && u.includes('/shops/SHOP-P0-COLLISION')) {
+        const m = String(opts.method || 'GET').toUpperCase();
+        if (m === 'GET' && u.includes('/invoices/1796000010001_DEV-A')) {
+          return { ok: true, status: 200, json: async () => ({ fields: jsonToFirestoreFields(existingOrderA) }) };
+        }
+        if (m === 'GET' && u.includes('/invoices/1796000090002_DEV-B')) {
+          return { ok: false, status: 404, json: async () => ({}) };
+        }
+        if (m === 'GET' && u.includes(`/shops/${collisionStore}`)) {
           return {
             ok: true,
             status: 200,
@@ -82,7 +92,11 @@ async function test(name, fn) {
             })
           };
         }
-        if (opts.method === 'PATCH' && u.includes('/shops/SHOP-P0-COLLISION') && !u.includes('/invoices/')) {
+        if (m === 'PATCH' && u.includes(`/shops/${collisionStore}/invoices/`)) {
+          patchedInvoiceIds.push(u.split('/invoices/')[1].split('?')[0]);
+          return { ok: true, status: 200, json: async () => ({}) };
+        }
+        if (m === 'PATCH' && u.includes(`/shops/${collisionStore}`) && !u.includes('/invoices/')) {
           const parsed = JSON.parse(opts.body);
           const { firestoreValueToJson } = await import('file://' + path.join(ROOT, 'server/sync-service.js').replace(/\\/g, '/'));
           patchedHistory = firestoreValueToJson(parsed.fields.history);
@@ -91,17 +105,22 @@ async function test(name, fn) {
         return { ok: true, status: 200, json: async () => ({}) };
       };
 
-      const res = await syncStoreToFirestoreREST('SHOP-P0-COLLISION', {
+      // Seed existingOrderA in persistent cache/subcollection and sync incomingOrderB with colliding billNo
+      await syncStoreToFirestoreREST(collisionStore, { history: [existingOrderA], allowVoidAndEdit: false });
+      const res = await syncStoreToFirestoreREST(collisionStore, {
         history: [incomingOrderB],
         allowVoidAndEdit: false
       });
 
       assert.strictEqual(res.success, true, 'Sync should succeed');
-      assert.ok(Array.isArray(patchedHistory), 'Patched history should be an array');
-      assert.strictEqual(patchedHistory.length, 2, `Expected BOTH colliding bills to be preserved, got ${patchedHistory.length}`);
-      const ids = new Set(patchedHistory.map(o => String(o.id)));
+      const cached = await getStoreStateFromPersistentCache(collisionStore);
+      const finalHist = Array.isArray(patchedHistory) ? patchedHistory : (cached?.history || []);
+      assert.ok(Array.isArray(finalHist), 'Merged history should be an array');
+      assert.strictEqual(finalHist.length, 2, `Expected BOTH colliding bills to be preserved, got ${finalHist.length}`);
+      const ids = new Set(finalHist.map(o => String(o.id)));
       assert.ok(ids.has('1796000010001_DEV-A'), 'Existing Counter A bill must be preserved');
       assert.ok(ids.has('1796000090002_DEV-B'), 'Incoming Counter B bill must be preserved');
+      assert.ok(patchedInvoiceIds.includes('1796000090002_DEV-B'), 'Incoming Counter B bill must be archived under its own doc ID');
     } finally {
       global.fetch = origFetch;
     }

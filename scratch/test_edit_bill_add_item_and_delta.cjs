@@ -96,7 +96,26 @@ async function main() {
       const docKey = u.split('?')[0];
       if (method === 'GET') {
         if (firestoreDocs.has(docKey)) return { ok: true, status: 200, json: async () => firestoreDocs.get(docKey) };
+        if (docKey.endsWith('/invoices') || docKey.endsWith('/tables') || docKey.endsWith('/kots')) {
+          const prefix = `${docKey}/`;
+          const docs = [];
+          for (const [k, v] of firestoreDocs.entries()) {
+            if (k.startsWith(prefix)) docs.push({ name: k, ...v });
+          }
+          return { ok: true, status: 200, json: async () => ({ documents: docs }) };
+        }
         return { ok: false, status: 404, json: async () => ({}) };
+      }
+      if (method === 'POST' && docKey.endsWith(':runQuery')) {
+        const baseDoc = docKey.slice(0, -':runQuery'.length);
+        const bodyObj = JSON.parse(init.body || '{}');
+        const collId = bodyObj?.structuredQuery?.from?.[0]?.collectionId || '';
+        const prefix = `${baseDoc}/${collId}/`;
+        const rows = [];
+        for (const [k, v] of firestoreDocs.entries()) {
+          if (k.startsWith(prefix)) rows.push({ document: { name: k, ...v } });
+        }
+        return { ok: true, status: 200, json: async () => rows };
       }
       if (method === 'PATCH' || method === 'POST') {
         firestorePatchCount++;
@@ -193,9 +212,10 @@ async function main() {
 
     await runTest('BE-EDIT-03: syncStoreToFirestoreREST preserves append-only editHistory and rejects empty/corrupt edited orders', async () => {
       const storeCode = `SHOP_SYNC_EDIT_${Date.now().toString(36).toUpperCase()}`;
-      // Initial settled bill
+      // Initial settled bill (with store profile root doc initialized)
       await syncService.syncStoreToFirestoreREST(storeCode, {
         allowVoidAndEdit: true,
+        profile: { name: 'Edit Test Cafe' },
         history: [{
           id: 'ORD-S1', billNo: '101', amount: 150, status: 'PAID', editVersion: 1,
           rawItems: [{ id: 'M1', name: 'Latte', price: 150, qty: 1 }],

@@ -257,7 +257,7 @@ function makeMockEl(id = '', tag = 'div') {
     yDate.setDate(yDate.getDate() - 1);
     const yesterdayISO = fmt(yDate);
     const monthISO = todayISO.slice(0, 7);
-    const earlierDayInMonth = `${monthISO}-01`;
+    const earlierDayInMonth = (today.getDate() > 1) ? `${monthISO}-01` : `${monthISO}-15`;
 
     const periodBtns = ['today', 'yesterday', 'week', 'month', 'all', 'custom'].map(p => {
       const b = makeMockEl(`pill-${p}`, 'button');

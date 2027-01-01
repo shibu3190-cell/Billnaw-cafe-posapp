@@ -74,6 +74,12 @@ function extractBlock(src, startMarker, endMarker) {
       const u = String(url);
       const method = String(opts.method || 'GET').toUpperCase();
       calls.push({ url: u, method, body: opts.body ? JSON.parse(opts.body) : null });
+      if (method === 'GET' && u.includes(`/shops/${storeCode}/kots/KOT_101`)) {
+        return { ok: true, status: 200, json: async () => ({ fields: jsonToFirestoreFields(kot1) }) };
+      }
+      if (method === 'GET' && u.includes(`/shops/${storeCode}/kots/`)) {
+        return { ok: false, status: 404, json: async () => ({}) };
+      }
       if (method === 'GET' && u.includes(`/shops/${storeCode}`) && !u.includes('/kots/')) {
         return { ok: true, status: 200, json: async () => ({ fields: jsonToFirestoreFields({ storeCode, kots: cloudKots }) }) };
       }
@@ -91,9 +97,18 @@ function extractBlock(src, startMarker, endMarker) {
         'Subdoc KOT must carry canonical numeric updatedAt for orderBy("updatedAt","desc")'
       );
 
-      // Root doc still receives dual-written kots in Phase 2 for live v4.5.14 tabs
-      const rootPatch = calls.find(c => c.method === 'PATCH' && c.url.includes(`/shops/${storeCode}?`));
-      assert.ok(rootPatch && rootPatch.body?.fields?.kots, 'Phase 2 must continue dual-writing root kots for backward compatibility');
+      // Phase 3A omits root kots by default; rollback flag restores dual-write
+      assert.strictEqual(calls.some(c => c.method === 'PATCH' && c.url.includes(`/shops/${storeCode}?`)), false, 'Phase 3A omits root kots dual-write');
+      const prevKeep = process.env.BILLNAW_KEEP_ROOT_DUPLICATION;
+      process.env.BILLNAW_KEEP_ROOT_DUPLICATION = 'true';
+      calls.length = 0;
+      try {
+        await syncStoreToFirestoreREST(storeCode, { kots: [kot1, kot2] });
+        const rootPatch = calls.find(c => c.method === 'PATCH' && c.url.includes(`/shops/${storeCode}?`));
+        assert.ok(rootPatch && rootPatch.body?.fields?.kots, 'Rollback flag must restore dual-writing root kots');
+      } finally {
+        if (prevKeep === undefined) delete process.env.BILLNAW_KEEP_ROOT_DUPLICATION; else process.env.BILLNAW_KEEP_ROOT_DUPLICATION = prevKeep;
+      }
     } finally {
       global.fetch = origFetch;
       setStoreCacheAdapter(null);
@@ -154,6 +169,18 @@ function extractBlock(src, startMarker, endMarker) {
         const u = String(url);
         const method = String(opts.method || 'GET').toUpperCase();
         oldVoidCalls.push({ url: u, method });
+        if (method === 'GET' && u.includes(`/shops/${alreadyVoidStore}/invoices/INV_OLD_V`)) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              fields: jsonToFirestoreFields({ id: 'INV_OLD_V', billNo: 7, status: 'VOID', amount: 50, created_at: '2026-12-28T10:00:00Z' })
+            })
+          };
+        }
+        if (method === 'GET' && u.includes(`/shops/${alreadyVoidStore}/invoices/INV_NEW_P`)) {
+          return { ok: false, status: 404, json: async () => ({}) };
+        }
         if (method === 'GET' && u.includes(`/shops/${alreadyVoidStore}`)) {
           return {
             ok: true,
@@ -576,9 +603,11 @@ function extractBlock(src, startMarker, endMarker) {
         if (prevNet !== undefined) process.env.NETLIFY = prevNet;
       }
 
-      // 4d: Emergency rollback env flag BILLNAW_DISABLE_TABLE_FAST_PATH=true restores root dot-mask path
+      // 4d: Emergency rollback env flags BILLNAW_DISABLE_TABLE_FAST_PATH=true + BILLNAW_KEEP_ROOT_DUPLICATION=true restore root dot-mask path
       const prevFlag = process.env.BILLNAW_DISABLE_TABLE_FAST_PATH;
+      const prevKeep = process.env.BILLNAW_KEEP_ROOT_DUPLICATION;
       process.env.BILLNAW_DISABLE_TABLE_FAST_PATH = 'true';
+      process.env.BILLNAW_KEEP_ROOT_DUPLICATION = 'true';
       calls.length = 0;
       global.fetch = async (url, opts = {}) => {
         const u = String(url);
@@ -595,6 +624,7 @@ function extractBlock(src, startMarker, endMarker) {
         assert.ok(calls.some(c => c.method === 'PATCH' && c.url.includes(`/shops/${storeCode}?`)), 'Rollback flag must re-enable root PATCH');
       } finally {
         if (prevFlag === undefined) delete process.env.BILLNAW_DISABLE_TABLE_FAST_PATH; else process.env.BILLNAW_DISABLE_TABLE_FAST_PATH = prevFlag;
+        if (prevKeep === undefined) delete process.env.BILLNAW_KEEP_ROOT_DUPLICATION; else process.env.BILLNAW_KEEP_ROOT_DUPLICATION = prevKeep;
       }
     } finally {
       global.fetch = origFetch;

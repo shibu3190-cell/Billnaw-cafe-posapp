@@ -317,9 +317,11 @@ async function run() {
     await asyncTest('QUOTA-01: syncStoreToFirestoreREST & getStoreFromFirestoreREST preserve 100% LWW state during 429 and flush dirty fields on 200 recovery', async () => {
       let firestoreOnline = false;
       let recoveredFirestoreFields = {};
+      const recoveredTableDocs = new Map();
 
       global.fetch = async (url, opts = {}) => {
-        const method = opts.method || 'GET';
+        const u = String(url);
+        const method = String(opts.method || 'GET').toUpperCase();
         if (!firestoreOnline) {
           return {
             ok: false,
@@ -327,7 +329,27 @@ async function run() {
             text: async () => JSON.stringify({ error: { code: 429, message: 'Quota exceeded.', status: 'RESOURCE_EXHAUSTED' } })
           };
         }
-        if (method === 'PATCH' && url.includes('/shops/SHOP_QUOTA_429?') && !url.includes('/tables/') && !url.includes('/menu_meta')) {
+        if (method === 'PATCH' && u.includes('/shops/SHOP_QUOTA_429/tables/')) {
+          const tId = decodeURIComponent(u.split('/tables/')[1].split('?')[0]);
+          const body = JSON.parse(opts.body);
+          recoveredTableDocs.set(tId, { name: `projects/p/databases/d/documents/shops/SHOP_QUOTA_429/tables/${tId}`, fields: body.fields || {} });
+          return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+        }
+        if (method === 'GET' && u.includes('/shops/SHOP_QUOTA_429/tables/')) {
+          const tId = decodeURIComponent(u.split('/tables/')[1].split('?')[0]);
+          if (recoveredTableDocs.has(tId)) return { ok: true, status: 200, json: async () => recoveredTableDocs.get(tId), text: async () => '' };
+          return { ok: false, status: 404, json: async () => ({}), text: async () => '' };
+        }
+        if (method === 'GET' && u.includes('/shops/SHOP_QUOTA_429/tables')) {
+          return { ok: true, status: 200, json: async () => ({ documents: Array.from(recoveredTableDocs.values()) }), text: async () => '' };
+        }
+        if (method === 'POST' && u.includes(':runQuery')) {
+          return { ok: true, status: 200, json: async () => ([]), text: async () => '' };
+        }
+        if (method === 'GET' && (u.includes('/kots') || u.includes('/invoices'))) {
+          return { ok: true, status: 200, json: async () => ({ documents: [] }), text: async () => '' };
+        }
+        if (method === 'PATCH' && u.includes('/shops/SHOP_QUOTA_429?') && !u.includes('/tables/') && !u.includes('/menu_meta')) {
           const body = JSON.parse(opts.body);
           recoveredFirestoreFields = { ...recoveredFirestoreFields, ...(body.fields || {}) };
         }

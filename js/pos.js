@@ -3472,7 +3472,9 @@ async function confirmCheckout() {
                 items: itemNames,
                 pointsEarned: ptsEarned
             });
-            persistCustomersFirebase(matchedCustomer);
+            if (pMode !== 'Khata') {
+                persistCustomersFirebase(matchedCustomer);
+            }
             if (typeof renderCustomersUI === 'function') renderCustomersUI();
             if (typeof populateCheckoutCustomerDropdown === 'function') populateCheckoutCustomerDropdown();
             showToast(`⭐ +${ptsEarned} Loyalty Pts added for ${matchedCustomer.name}!`);
@@ -3503,7 +3505,9 @@ async function confirmCheckout() {
                 }]
             };
             customersList.unshift(newCust);
-            persistCustomersFirebase(newCust);
+            if (pMode !== 'Khata') {
+                persistCustomersFirebase(newCust);
+            }
             if (typeof renderCustomersUI === 'function') renderCustomersUI();
             if (typeof populateCheckoutCustomerDropdown === 'function') populateCheckoutCustomerDropdown();
         }
@@ -4963,24 +4967,10 @@ function getNextUnifiedKotNumber(reservedKotNo = null) {
         localStorage.setItem('billnaw_last_kot_no', String(nextKot));
         if (typeof shopProfile !== 'undefined' && shopProfile) {
             shopProfile.lastKotNo = nextKot;
-            // Role Guard: Only Admin/Owner or staff with explicit can_change_settings may dispatch a profile sync;
-            // Cashier, Manager, Floor Server, or locked terminals must NOT enqueue restricted profile writes.
-            const isLockedForKot = Boolean(typeof window !== 'undefined' && window.isTerminalLocked === true);
-            const activeStaffForKot = (typeof currentStaff !== 'undefined' && currentStaff) ? currentStaff : (typeof window !== 'undefined' ? window.currentStaff : null);
-            const kotStaffRole = String(activeStaffForKot?.role || '').trim().toLowerCase();
-            const canPersistKotProfile = Boolean(
-                !isLockedForKot &&
-                activeStaffForKot &&
-                activeStaffForKot.role &&
-                (kotStaffRole === 'admin' ||
-                 kotStaffRole === 'owner' ||
-                 kotStaffRole === 'superadmin' ||
-                 (typeof hasPermission === 'function' && hasPermission(activeStaffForKot, 'can_change_settings')))
-            );
-            if (canPersistKotProfile) {
-                if (typeof persistProfile === 'function') persistProfile();
-                else if (typeof persistShopProfile === 'function') persistShopProfile();
-            }
+            // FinOps Hotfix A: Do not dispatch a full shop profile cloud sync here.
+            // lastKotNo is already derived monotonically from localStorage + active /kots subcollection;
+            // syncing the full shopProfile on every KOT previously wrote the ~121 KiB root doc and
+            // bumped settings/live_meta.profileVersion, waking every station on every single order.
         }
     } catch(e) {
         console.warn('[POS KOT] Failed to persist last KOT number to storage:', e);

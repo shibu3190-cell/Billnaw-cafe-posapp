@@ -1785,16 +1785,27 @@ export async function handler(event, context) {
     const extraHeaders = { ...(gate.extraHeaders || {}), 'Cache-Control': 'no-store' };
     const queryParams = event.queryStringParameters || {};
     const since = typeof queryParams.since === 'string' ? queryParams.since.trim() : null;
+    const rawMetaVersion = Number(queryParams.metaVersion || 0);
+    const metaVersion = (Number.isFinite(rawMetaVersion) && rawMetaVersion > 0 && rawMetaVersion <= Date.now() + 60000)
+      ? Math.floor(rawMetaVersion)
+      : 0;
+    const callerScope = String(gate.auth?.staff?.staffId || gate.auth?.user?.uid || gate.auth?.role || 'anon').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48);
+    const canBypassCache = () => {
+      const callerMetaRate = checkRateLimit({ key: `sync_meta_${String(storeCode).toUpperCase()}_${callerScope}`, limit: 15, windowSeconds: 60 });
+      if (!callerMetaRate.allowed) return false;
+      const storeMetaRate = checkRateLimit({ key: `sync_meta_store_${String(storeCode).toUpperCase()}`, limit: 30, windowSeconds: 60 });
+      return storeMetaRate.allowed;
+    };
     let forceRefresh = queryParams.force === '1' || queryParams.force === 'true';
     if (forceRefresh) {
-      const forceRate = checkRateLimit({ key: `sync_force_${String(storeCode).toUpperCase()}`, limit: 10, windowSeconds: 60 });
+      const forceRate = checkRateLimit({ key: `sync_force_${String(storeCode).toUpperCase()}_${callerScope}`, limit: 10, windowSeconds: 60 });
       if (!forceRate.allowed) forceRefresh = false;
     }
     const fullReportsRbac = verifyEndpointAccess({ authResult: gate.auth, eventOrReq: event, requiredPermission: 'view_reports' });
     const settleRbacRead = verifyEndpointAccess({ authResult: gate.auth, eventOrReq: event, requiredPermission: 'settle_bills' });
     const hydrateInvoices = queryParams.hydrateInvoices === '1' || queryParams.hydrateInvoices === 'true';
     try {
-      const result = await getStoreFromFirestoreREST(storeCode, { since, forceRefresh, hydrateInvoices });
+      const result = await getStoreFromFirestoreREST(storeCode, { since, forceRefresh, hydrateInvoices, metaVersion, canBypassCache });
       const status = result.status || (result.success ? 200 : 500);
       const roleFiltered = result.success
         ? sanitizeStoreDataForRole(result, {
@@ -4612,8 +4623,12 @@ export async function handler(event, context) {
     const verifiedApprovedByName = String(staffClaims?.approvedByName || staffClaims?.staffName || body?.approvedByName || body?.void_audit?.approvedByName || orderObj.void_audit?.approvedByName || verifiedVoidedByName);
     const verifiedApprovedByRole = String(staffClaims?.approvedByRole || gate.auth.role || 'Admin');
 
+    const rawInvoiceIdVal = String(body?.invoiceId || body?.id || body?.billNo || orderObj.id || orderObj.billNo || '').trim();
+    if (!rawInvoiceIdVal || rawInvoiceIdVal === '.' || rawInvoiceIdVal.includes('..') || rawInvoiceIdVal.includes('\\') || rawInvoiceIdVal.includes('%') || rawInvoiceIdVal.length > 80) {
+      return jsonResponse(400, { success: false, error: 'Invalid invoiceId format.' }, gate.extraHeaders);
+    }
     const voidPayload = {
-      invoiceId: body?.invoiceId || body?.id || body?.billNo || orderObj.id || orderObj.billNo,
+      invoiceId: rawInvoiceIdVal,
       voidReason: body?.voidReason || body?.void_reason || body?.void_audit?.void_reason || orderObj.void_reason || orderObj.void_audit?.void_reason,
       voidedAt: body?.voidedAt || body?.voided_at || orderObj.voided_at || new Date().toISOString(),
       voidedByStaffId: verifiedVoidedById,

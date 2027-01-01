@@ -522,9 +522,9 @@ async function runTests() {
     const confirmSlice = posSrc.slice(posSrc.indexOf('async function confirmCheckout('), posSrc.indexOf('async function confirmCheckout(') + 2500);
     assert.ok(!confirmSlice.includes('flushDebouncedTablePersist()'), 'confirmCheckout must NOT flush pre-checkout occupied table immediately before clearing it');
 
-    // Verify getNextUnifiedKotNumber guards persistProfile for Admin/change_settings only
+    // Verify getNextUnifiedKotNumber NEVER dispatches persistProfile/persistShopProfile (Hotfix A: zero root writes on KOTs for all roles)
     const kotNoSlice = posSrc.slice(posSrc.indexOf('function getNextUnifiedKotNumber('), posSrc.indexOf('window.getNextUnifiedKotNumber = getNextUnifiedKotNumber;'));
-    assert.ok(kotNoSlice.includes('admin') || kotNoSlice.includes('change_settings'), 'getNextUnifiedKotNumber must guard persistProfile so Cashier/Waiter KOTs never poison offline queue');
+    assert.ok(!kotNoSlice.includes('persistProfile(') && !kotNoSlice.includes('persistShopProfile('), 'getNextUnifiedKotNumber must NOT call persistProfile/persistShopProfile so KOTs never poison offline queue or trigger root profile fan-out');
 
     // Execute checkAndRolloverStaleTables behavior directly in VM
     const rolloverFnSrc = posSrc.slice(posSrc.indexOf('let _lastStaleTableCheckTime = 0;'), posSrc.indexOf('window.checkAndRolloverStaleTables = checkAndRolloverStaleTables;') + 65);
@@ -637,11 +637,11 @@ async function runTests() {
     )`, sandbox);
     assert.strictEqual(mergedClearNoSess.status, 'cleared', '_mergePendingTableEntry must not drop sessionless checkout clear due to lastOrderId mismatch');
 
-    // 11d: getNextUnifiedKotNumber must exclude Manager & check can_change_settings
+    // 11d: getNextUnifiedKotNumber must NEVER enqueue persistProfile/persistShopProfile (for Manager, Cashier, or Admin)
     const posSrc = fs.readFileSync(path.join(ROOT, 'js', 'pos.js'), 'utf8');
     const kotNoSlice = posSrc.slice(posSrc.indexOf('function getNextUnifiedKotNumber('), posSrc.indexOf('window.getNextUnifiedKotNumber = getNextUnifiedKotNumber;'));
     assert.ok(!kotNoSlice.includes("=== 'manager'"), 'getNextUnifiedKotNumber must NOT allow Manager to enqueue restricted profile writes');
-    assert.ok(kotNoSlice.includes('can_change_settings'), 'getNextUnifiedKotNumber must check canonical can_change_settings permission');
+    assert.ok(!kotNoSlice.includes('persistProfile(') && !kotNoSlice.includes('persistShopProfile('), 'getNextUnifiedKotNumber must NOT dispatch profile sync on KOT generation');
 
     // 11e: Intra-container concurrent saveStoreStateToPersistentCache serialization prevents TOCTOU race
     const raceStore = 'SHOP-LOCK-RACE-' + Date.now();

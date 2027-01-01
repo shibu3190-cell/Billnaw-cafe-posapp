@@ -127,6 +127,9 @@ async function runScalabilityAuditSuite() {
     }
 
     // Invoices Subcollection
+    if (urlStr.includes(`/shops/${storeCode}:runQuery`)) {
+      return { ok: true, status: 200, json: async () => ([]) };
+    }
     if (urlStr.includes(`/shops/${storeCode}/invoices`)) {
       if (urlStr.includes('/invoices/')) {
         const invId = urlStr.split('/invoices/')[1]?.split('?')[0];
@@ -161,6 +164,7 @@ async function runScalabilityAuditSuite() {
     };
   };
 
+  // Phase 3A default retires root history duplication completely (0 root history bytes, subcollection-only!)
   const syncResult = await syncStoreToFirestoreREST(storeCode, {
     profile: { name: 'High-Volume Scalable Cafe' },
     staff: [{ id: 'STAFF_1', name: 'Lead Barista', role: 'Admin' }],
@@ -169,17 +173,29 @@ async function runScalabilityAuditSuite() {
   });
 
   assert.strictEqual(syncResult.success, true, 'syncStoreToFirestoreREST must succeed');
-  assert.strictEqual(syncResult.historyCount, 50, 'Root document history must be strictly capped to 50 items');
   assert.strictEqual(syncResult.archivedInvoicesCount, 500, 'archivedInvoicesCount must report all 500 orders');
+  assert.strictEqual(rootPatchPayload?.fields?.history, undefined, 'Phase 3A default must omit history from root doc completely');
 
-  // Verify Root Document fields in mocked payload
-  const rootHistoryValues = rootPatchPayload.fields.history?.arrayValue?.values || [];
-  assert.strictEqual(rootHistoryValues.length, 50, 'Root document Firestore payload must contain exactly 50 history entries');
+  // Verify rollback mode (BILLNAW_KEEP_ROOT_DUPLICATION=true) still enforces strict 50-item root cap
+  const prevKeepRoot = process.env.BILLNAW_KEEP_ROOT_DUPLICATION;
+  process.env.BILLNAW_KEEP_ROOT_DUPLICATION = 'true';
+  try {
+    const rbSync = await syncStoreToFirestoreREST(storeCode, {
+      profile: { name: 'High-Volume Scalable Cafe' },
+      history: test500Orders
+    });
+    assert.strictEqual(rbSync.success, true);
+    assert.strictEqual(rbSync.historyCount, 50, 'Rollback root document history must be strictly capped to 50 items');
+    const rootHistoryValues = rootPatchPayload.fields.history?.arrayValue?.values || [];
+    assert.strictEqual(rootHistoryValues.length, 50, 'Rollback root document Firestore payload must contain exactly 50 history entries');
+  } finally {
+    if (prevKeepRoot === undefined) delete process.env.BILLNAW_KEEP_ROOT_DUPLICATION; else process.env.BILLNAW_KEEP_ROOT_DUPLICATION = prevKeepRoot;
+  }
 
   const rootPayloadSize = Buffer.byteLength(JSON.stringify(rootPatchPayload), 'utf8');
   console.log(`     Total Root Document REST Payload Size: ${(rootPayloadSize / 1024).toFixed(2)} KB`);
   assert.ok(rootPayloadSize < 100000, 'Total root document REST payload must be strictly under 100KB');
-  pass('T2: syncStoreToFirestoreREST caps root document to 50 items, keeping size under 100KB');
+  pass('T2: syncStoreToFirestoreREST retires root history by default and caps rollback to 50 items (<100KB)');
 
   // ====================================================================
   // TEST 3: Invoices Subcollection Archiving (/invoices/{invoiceId})
